@@ -6,9 +6,10 @@ Rust controls the wording, 96-unit logo size, 12-second rotation, subtle 3-secon
 pulse and 50 ms animation interval. Platform adapters only draw the brand asset.
 No decoder surface is read, copied or post-processed for this UI.
 
-The first successful presentation ends startup permanently for that window;
-on Android the available evidence is an output released to the codec Surface,
-not verified physical scanout. Renegotiation or a later video interruption must
+Startup ends permanently for that window on Windows' successful Present,
+Linux's first queued frame paint, or Android's output release to the codec
+Surface. These are each adapter's available evidence, not verified physical
+scanout. Renegotiation or a later video interruption must
 not restart the startup animation. Existing error/end/cancel paths remove it.
 Each new session/window has its own startup state and deadline.
 
