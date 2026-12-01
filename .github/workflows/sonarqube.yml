@@ -212,21 +212,30 @@ jobs:
           cargo llvm-cov --locked --manifest-path linux/Cargo.toml --target x86_64-unknown-linux-gnu --dep-coverage wgpu-hal --no-report --test video_contract -- --test-threads=1
           cargo llvm-cov --locked --manifest-path linux/Cargo.toml --target x86_64-unknown-linux-gnu --dep-coverage wgpu-hal --no-report --test video_planes -- --ignored --test-threads=1
           mkdir -p coverage
-          cargo llvm-cov report --manifest-path linux/Cargo.toml --target x86_64-unknown-linux-gnu --lcov --output-path coverage/linux-raw.info
+          # A #[path = "../src/..."] production module in an integration test
+          # must not be discarded by the tool's default /tests/ path filter.
+          cargo llvm-cov report --manifest-path linux/Cargo.toml --target x86_64-unknown-linux-gnu --no-default-ignore-filename-regex --lcov --output-path coverage/linux-raw.info
           python3 - <<'PY'
           from pathlib import Path
-          root = str(Path.cwd()) + '/'
+          root = Path.cwd().resolve()
           lines = []
           keep = False
+          current = None
+          executed = set()
           for line in Path('coverage/linux-raw.info').read_text().splitlines():
               if line.startswith('SF:'):
-                  path = line[3:].replace('\\', '/')
-                  keep = path.startswith(root)
+                  path = Path(line[3:]).resolve()
+                  keep = path.is_relative_to(root)
                   if keep:
-                      line = 'SF:' + path[len(root):]
+                      current = path.relative_to(root).as_posix()
+                      line = 'SF:' + current
               if keep:
                   lines.append(line)
+                  if line.startswith('DA:') and int(line.split(',')[1]) > 0:
+                      executed.add(current)
           assert any(line.startswith('SF:linux/src/') for line in lines), 'Missing measured Linux coverage'
+          required = {'linux/src/video_planes.rs', 'linux/src/video_vulkan/hevc_parameters.rs', 'src-native/src/video_format.rs'}
+          assert required <= executed, f'Missing executed production-module coverage: {required - executed}'
           Path('coverage/linux.info').write_text('\n'.join(lines) + '\n')
           PY
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
@@ -276,8 +285,8 @@ jobs:
             -Dsonar.coverageReportPaths=coverage/powershell.xml
             -Dsonar.rust.lcov.reportPaths=coverage/rust.info,coverage/host-interop.info,coverage/dtls.info,coverage/linux.info
             -Dsonar.python.coverage.reportPaths=coverage/python.xml
-            -Dsonar.tests=ci-tests
-            -Dsonar.exclusions=ci-tests/**,coverage/**
+            -Dsonar.tests=ci-tests,linux/tests
+            -Dsonar.exclusions=ci-tests/**,linux/tests/**,coverage/**
         env:
           SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
 
