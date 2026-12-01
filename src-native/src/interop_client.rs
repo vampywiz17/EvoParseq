@@ -341,15 +341,21 @@ mod tests {
             }
         }
         for devices in [(false, false), (true, false), (false, true), (true, true)] {
+            let pcm = DecodedPcm::stereo(50);
+            let receiver = pcm.receiver();
             let mut client = Client::new(
                 Offline::default(),
                 VideoConfig::default(),
-                DecodedPcm::stereo(50),
+                pcm,
                 false,
                 Default::default(),
             )
             .with_hid_devices(devices);
             assert_eq!(Sink::usb_hid_devices(&client), devices);
+            Sink::audio(&mut client, &[42, -42, 73, -73], AudioCodec::Pcm, 4).unwrap();
+            let handoff = receiver.take_native_pcm().unwrap();
+            assert_eq!(handoff.pcm, [42, -42, 73, -73]);
+            assert!(receiver.take_native_pcm().is_none());
             Sink::cursor_image(
                 &mut client,
                 evoparseq_host_interop::CursorImage {
