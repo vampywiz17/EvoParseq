@@ -66,6 +66,14 @@ impl Loading {
         if self.finished {
             return None;
         }
+        // No animation timer means no guaranteed deadline repaint. Show all
+        // actionable waiting/stall guidance immediately and keep it static.
+        if self.animation_unavailable {
+            return Some(Frame {
+                angle: 0., scale: 1., animated: false,
+                text: "Video has not started. Loading animation is unavailable.\nIf the connection is stalled, disconnect and try again.",
+            });
+        }
         let elapsed = now.saturating_duration_since(self.started);
         if elapsed >= MAX_WAIT {
             return Some(Frame {
@@ -73,14 +81,6 @@ impl Loading {
                 scale: 1.,
                 animated: false,
                 text: STALLED,
-            });
-        }
-        if self.animation_unavailable {
-            return Some(Frame {
-                angle: 0.,
-                scale: 1.,
-                animated: false,
-                text: "Waiting for video. Loading animation is unavailable.",
             });
         }
         let seconds = elapsed.as_secs_f32();
@@ -173,11 +173,7 @@ mod tests {
         assert_eq!(frame.angle, 0.);
         assert_eq!(frame.scale, 1.);
         assert!(frame.text.contains("animation is unavailable"));
-        assert!(loading
-            .frame(now + MAX_WAIT)
-            .unwrap()
-            .text
-            .contains("may be stalled"));
+        assert_eq!(loading.frame(now + MAX_WAIT), Some(frame));
         loading.finish();
         assert!(loading.frame(now).is_none());
     }
