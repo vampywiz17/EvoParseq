@@ -1038,6 +1038,7 @@ impl Window {
         }
     }
     pub fn request_stop(&self) {
+        self.closing.store(true, Ordering::Release);
         self.loading
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1045,7 +1046,6 @@ impl Window {
         unsafe {
             PostMessageW(self.handle(), WM_APP + 6, 0, 0);
         }
-        self.closing.store(true, Ordering::Release);
         self.relative_requested.store(false, Ordering::Release);
         self.request_relative_mouse(false, true);
         self.events.stop();
@@ -1276,6 +1276,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
                     None,
                 ) == 0
                 {
+                    let os_error = GetLastError();
                     s.loading
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
@@ -1283,7 +1284,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
                     crate::event_log::record(
                         "WARN",
                         "startup_animation_timer_failed",
-                        serde_json::json!({"os_error":GetLastError()}),
+                        serde_json::json!({"os_error":os_error}),
                     );
                 }
                 return 0;
@@ -1312,12 +1313,12 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
                 let dc = BeginPaint(hwnd, &mut paint);
                 FillRect(dc, &paint.rcPaint, GetStockObject(BLACK_BRUSH) as HBRUSH);
                 if s.online {
-                    if let Some(frame) = s
+                    let frame = s
                         .loading
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
-                        .frame(std::time::Instant::now())
-                    {
+                        .frame(std::time::Instant::now());
+                    if let Some(frame) = frame {
                         let mut rect = RECT::default();
                         GetClientRect(hwnd, &mut rect);
                         crate::loading_windows::paint(dc, rect, frame);
