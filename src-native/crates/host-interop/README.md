@@ -94,7 +94,8 @@ credentials into test sources, command arguments, fixtures or logs.
 
 Select Phaze, open Settings > Network, enter a custom TURN URL and its username
 and password (or use the existing Cloudflare credential provider), choose
-Force TURN relay, save and reconnect. Other routing modes retain direct UDP
+Force TURN relay, save and reconnect. Automatic first tries direct UDP and can
+use configured TURN after a candidate-probing failure; Direct only retains direct UDP
 behavior in this experimental Phaze implementation. No new secrets storage is used.
 
 Supported URL forms are turn:server:3478?transport=udp,

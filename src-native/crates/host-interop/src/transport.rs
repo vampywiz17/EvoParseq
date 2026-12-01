@@ -257,10 +257,12 @@ async fn select_peer(
         .into_iter()
         .filter_map(|a| socket.endpoint(a))
         .collect();
-    ensure!(
-        !targets.is_empty(),
-        "Host answer has no numeric candidate for the selected carrier"
-    );
+    if targets.is_empty() {
+        return Err(crate::route::CandidateUnavailable(
+            "Host answer has no numeric candidate for the selected carrier".into(),
+        )
+        .into());
+    }
     let mut id = [0; 12];
     getrandom::fill(&mut id).map_err(|_| anyhow::anyhow!("OS randomness unavailable"))?;
     let mut req = header(1, id);
@@ -278,7 +280,7 @@ async fn select_peer(
     ) = (0u32, 0u32, 0u32, 0u32, 0u32);
     loop {
         tokio::select! {
-        _=tokio::time::sleep_until(stop)=>bail!("No authenticated STUN response from advertised host candidates (candidates={}, sent={}, unreachable={}, received={}, invalid_stun={}, authenticated_requests={})", targets.len(), sent, unreachable_sends, received, invalid_stun, authenticated_requests),
+        _=tokio::time::sleep_until(stop)=>return Err(crate::route::CandidateUnavailable(format!("No authenticated STUN response from advertised host candidates (candidates={}, sent={}, unreachable={}, received={}, invalid_stun={}, authenticated_requests={})", targets.len(), sent, unreachable_sends, received, invalid_stun, authenticated_requests)).into()),
         _=tick.tick()=>{for target in &targets{match socket.send_to(&req,*target).await{Ok(_)=>{sent+=1;},Err(err)if unreachable(&err)=>{unreachable_sends+=1;},Err(err)=>return Err(err).context("STUN candidate send failed")}}},
         r=socket.recv_from(&mut buf)=>{
         let(n,src)=match r{Ok(v)=>v,Err(err)if unreachable(&err)=>{continue},Err(err)=>return Err(err).context("STUN receive failed")};received+=1;let Some(src)=socket.endpoint(src) else { continue };
@@ -1551,6 +1553,32 @@ mod tests {
                 "Synthetic ServerHello must not authenticate a peer"
             );
         }
+        Ok(())
+    }
+    #[tokio::test]
+    async fn candidate_failure_is_typed_before_any_dtls_session() -> Result<()> {
+        let socket = local_socket()?;
+        let blackhole = UdpSocket::bind("127.0.0.1:0").await?;
+        let mut answer = Answer {
+            ufrag: "host".into(),
+            pwd: zeroize::Zeroizing::new("fixture-secret".into()),
+            cert_hash: "0".repeat(64),
+            cid: 1,
+            candidates: vec![],
+        };
+        let error = select_peer(&socket, "client", "client-secret", &answer)
+            .await
+            .unwrap_err();
+        assert!(error.is::<crate::route::CandidateUnavailable>());
+        answer.candidates.push(super::super::Candidate {
+            addr: "127.0.0.1".into(),
+            port: blackhole.local_addr()?.port(),
+        });
+        let error = select_peer(&socket, "client", "client-secret", &answer)
+            .await
+            .unwrap_err();
+        assert!(error.is::<crate::route::CandidateUnavailable>());
+        assert!(error.to_string().contains("No authenticated STUN response"));
         Ok(())
     }
     #[tokio::test]

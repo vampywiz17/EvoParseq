@@ -77,7 +77,7 @@ impl<P: Platform> Client<P> {
                 sent: 0,
                 rtt: None,
                 audio_bytes: 0,
-                route: "Direct",
+                route: "Unknown",
                 carrier: "direct UDP",
                 hid_devices: (false, false),
             },
@@ -90,32 +90,34 @@ impl<P: Platform> Client<P> {
         self
     }
 
-    pub async fn connect(
+    pub async fn connect<F, Fut>(
         &mut self,
         token: &str,
         peer: &str,
-        servers: Option<Vec<webrtc::ice_transport::ice_server::RTCIceServer>>,
+        mode: evoparseq_host_interop::route::Mode,
+        resolve: F,
         roots: impl Fn() -> Vec<Vec<u8>>,
-    ) -> Result<()> {
+    ) -> Result<()>
+    where
+        F: Fn() -> Fut,
+        Fut: std::future::Future<
+            Output = Result<Vec<webrtc::ice_transport::ice_server::RTCIceServer>>,
+        >,
+    {
         let remote = evoparseq_host_interop::Session::from_token(token)?;
-        if let Some(servers) = servers {
-            interop_session::connect_relay(
-                &remote,
-                peer,
-                self,
-                servers,
-                roots,
-                |client, name, allocated| {
-                    client.state.carrier = name;
-                    if allocated {
-                        client.state.route = "TURN";
-                    }
-                },
-            )
-            .await
-        } else {
-            evoparseq_host_interop::connect(&remote, peer, self).await
-        }
+        interop_session::connect_route(
+            &remote,
+            peer,
+            self,
+            mode,
+            resolve,
+            roots,
+            |client, name, _allocated| {
+                client.state.carrier = name;
+                client.state.route = "Unknown";
+            },
+        )
+        .await
     }
 }
 
@@ -153,6 +155,13 @@ impl<P: Platform> Sink for Client<P> {
         interop_session::log_bandwidth_feedback(lower_rate, upper_rate);
     }
     fn stage(&mut self, stage: &'static str) {
+        if stage == "dtls_authenticated" {
+            self.state.route = if self.state.carrier == "direct UDP" {
+                "Direct"
+            } else {
+                "TURN"
+            };
+        }
         self.platform.stage(stage);
     }
     fn outputs(&mut self, outputs: &[Output]) {
@@ -300,8 +309,8 @@ fn translate(
 mod tests {
     use super::*;
 
-    #[test]
-    fn linux_shared_client_forwards_selected_usb_hid_devices_and_cursor_images() {
+    #[tokio::test]
+    async fn shared_client_preserves_input_and_routes_only_after_authentication() {
         #[derive(Default)]
         struct Offline {
             cursor: Option<Vec<u8>>,
@@ -372,6 +381,41 @@ mod tests {
                 before,
                 "display diagnostics must not change encoder requests"
             );
+            use evoparseq_host_interop::route::Mode;
+            assert_eq!(client.state.route, "Unknown");
+            for mode in [Mode::Automatic, Mode::DirectOnly] {
+                assert!(client
+                    .connect(
+                        "offline-fixture",
+                        "",
+                        mode,
+                        || async { panic!("direct validation cannot provision TURN") },
+                        Vec::new
+                    )
+                    .await
+                    .unwrap_err()
+                    .to_string()
+                    .contains("Invalid Phaze host"));
+                assert_eq!(client.state.route, "Unknown");
+            }
+            assert!(client
+                .connect(
+                    "offline-fixture",
+                    "",
+                    Mode::ForceRelay,
+                    || async { Ok(Vec::new()) },
+                    Vec::new
+                )
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("No configured TURN server"));
+            Sink::stage(&mut client, "dtls_authenticated");
+            assert_eq!(client.state.route, "Direct");
+            client.state.carrier = "TURN / TLS";
+            client.state.route = "Unknown";
+            Sink::stage(&mut client, "dtls_authenticated");
+            assert_eq!(client.state.route, "TURN");
         }
     }
 
