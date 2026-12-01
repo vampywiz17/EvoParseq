@@ -47,11 +47,11 @@ impl Drop for Canvas {
 thread_local! {
     static RENDERER: std::cell::RefCell<Option<Renderer>> = const { std::cell::RefCell::new(None) };
 }
-pub struct Runtime;
+pub struct Runtime(std::marker::PhantomData<std::rc::Rc<()>>);
 impl Runtime {
     pub fn start() -> Self {
         RENDERER.with(|slot| *slot.borrow_mut() = unsafe { Renderer::new() });
-        Self
+        Self(std::marker::PhantomData)
     }
     pub fn available(&self) -> bool {
         RENDERER.with(|slot| {
@@ -70,6 +70,7 @@ struct Renderer {
     token: usize,
     hook: usize,
     image: *mut gdip::GpImage,
+    icon: HICON,
     size: (u32, u32),
 }
 impl Renderer {
@@ -94,21 +95,22 @@ impl Renderer {
             token,
             hook,
             image: std::ptr::null_mut(),
+            icon: std::ptr::null_mut(),
             size: (0, 0),
         };
         // 256 px is the embedded icon's full supported Win32 size. Retain the
         // image once per window rather than decoding/resampling a 96 px icon
         // on every animation frame.
-        let icon = LoadImageW(
+        renderer.icon = LoadImageW(
             GetModuleHandleW(std::ptr::null()),
             std::ptr::without_provenance(1),
             IMAGE_ICON,
             256,
             256,
-            LR_SHARED,
+            0,
         ) as HICON;
         let mut bitmap = std::ptr::null_mut();
-        if gdip::GdipCreateBitmapFromHICON(icon, &mut bitmap) != gdip::Ok {
+        if gdip::GdipCreateBitmapFromHICON(renderer.icon, &mut bitmap) != gdip::Ok {
             return None;
         }
         renderer.image = bitmap.cast();
@@ -120,6 +122,16 @@ impl Renderer {
             return None;
         }
         Some(renderer)
+    }
+    unsafe fn retire_image(&mut self) {
+        if !self.image.is_null() {
+            gdip::GdipDisposeImage(self.image);
+            self.image = std::ptr::null_mut();
+        }
+        if !self.icon.is_null() {
+            DestroyIcon(self.icon);
+            self.icon = std::ptr::null_mut();
+        }
     }
     unsafe fn draw(&self, dc: HDC, center: [f32; 2], frame: Frame) -> bool {
         if self.image.is_null() {
@@ -161,9 +173,7 @@ impl Renderer {
 impl Drop for Renderer {
     fn drop(&mut self) {
         unsafe {
-            if !self.image.is_null() {
-                gdip::GdipDisposeImage(self.image);
-            }
+            self.retire_image();
             gdip::GdiplusNotificationUnhook(self.hook);
             gdip::GdiplusShutdown(self.token);
         }
@@ -183,11 +193,8 @@ impl Drop for Graphics {
 pub fn video_started() {
     RENDERER.with(|slot| {
         if let Some(renderer) = slot.borrow_mut().as_mut() {
-            if !renderer.image.is_null() {
-                unsafe {
-                    gdip::GdipDisposeImage(renderer.image);
-                }
-                renderer.image = std::ptr::null_mut();
+            unsafe {
+                renderer.retire_image();
             }
         }
     });
@@ -266,6 +273,12 @@ mod tests {
     use super::*;
     #[test]
     fn startup_logo_raster_is_centered_rotated_and_resources_can_be_reused() {
+        // Reproduce the real launcher-first order: LR_SHARED may otherwise
+        // hide a small icon in its cache before the startup renderer exists.
+        unsafe {
+            crate::branding::icon();
+            crate::branding::launcher_icon();
+        }
         let _runtime = Runtime::start();
         // Offline logo-only fixture; never reads a live decoded frame.
         unsafe {

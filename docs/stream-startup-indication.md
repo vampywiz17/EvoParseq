@@ -22,8 +22,9 @@ still removes it. Native error UI and Disconnect/window-close remain available.
 The deadline is absolute; repeated status messages do not reset it.
 
 Windows uses documented GDI+ high-quality bicubic interpolation, subpixel geometry,
-and the full 256 px embedded icon for its local startup logo. The decoded icon is
-cached once, released after initial video, and graphics shutdown is paired with
+and a private 256 px embedded icon for its local startup logo (no LR_SHARED cache
+size substitution). The HICON and decoded image are owned together; both are
+retained once, released after initial video, and graphics shutdown is paired with
 the existing UI thread/message loop. GDI+ background-thread creation is suppressed;
 its documented notification hook uses that existing loop. There is no new animation
 worker or global timer-resolution change. The adapter falls back to a static
@@ -68,3 +69,7 @@ it measures callback scheduling, not EvoParseq render FPS or scanout.
 Desktop redraws use the 15 ms interval. Android's status snapshot/JSON polling
 remains independently bounded at 50 ms; it still consumes the same Rust pose
 and deadline, with TV presentation following its existing lifecycle boundary.
+
+The raster regression first warms the shared 32/40 px branding-icon cache, then
+verifies the startup image is still 256 x 256. The UI runtime guard is bound to
+its creating thread; no Send/Sync is implemented for the graphics resources.
