@@ -3,7 +3,7 @@
 Windows, Linux (including additional display windows) and Android TV show the
 existing EvoParseq logo in the centre while waiting for initial video. Shared
 Rust controls the wording, 96-unit logo size, 4-second rotation, subtle 3-second
-pulse and 16 ms requested animation interval (approximately 60 FPS; actual cadence follows OS scheduling). Platform adapters only draw the brand asset.
+pulse and 15 ms requested animation interval (approximately 60 FPS; actual cadence follows OS scheduling). Platform adapters only draw the brand asset.
 No decoder surface is read, copied or post-processed for this UI.
 
 Startup ends permanently for that window on Windows' successful Present,
@@ -29,7 +29,7 @@ its documented notification hook uses that existing loop. There is no new animat
 worker or global timer-resolution change. The adapter falls back to a static
 DrawIconEx if rotated drawing is unavailable. Temporary GDI objects are restored
 and released. Linux uses egui's image transform; Android consumes Rust's pose via
-the existing status polling loop (16 ms requested only during animated startup, 500 ms
+the existing status polling loop (50 ms during animated startup, 500 ms
 otherwise), with no separate animation worker or indefinite Compose animation.
 
 Regression coverage exercises motion/geometry, exact deadline and long waits,
@@ -59,3 +59,12 @@ With no guaranteed deadline repaint, the shared model immediately supplies a
 stationary animation-unavailable message with explicit stall/retry guidance. The
 failure is logged; it never invents a transport failure.
 
+
+A separate local, windowless USER-timer probe observed median intervals of
+61.86 ms (50 ms request), 30.66 ms (16 ms request), and 15.43 ms (15 ms request).
+This motivates the 15 ms request without changing system timer resolution;
+it measures callback scheduling, not EvoParseq render FPS or scanout.
+
+Desktop redraws use the 15 ms interval. Android's status snapshot/JSON polling
+remains independently bounded at 50 ms; it still consumes the same Rust pose
+and deadline, with TV presentation following its existing lifecycle boundary.

@@ -2,8 +2,8 @@
 use std::time::{Duration, Instant};
 
 pub const SIZE: f32 = 96.;
-pub const FRAME_MS: u64 = 16;
-/// Poll interval for the Android loading status boundary.
+pub const FRAME_MS: u64 = 15;
+/// Android status telemetry stays bounded independently of desktop redraws.
 pub const STATUS_POLL_MS: u64 = 50;
 pub const FONT_SIZE: f32 = 14.;
 pub const TEXT_OFFSET: f32 = 88.;
