@@ -3,6 +3,8 @@ use std::time::{Duration, Instant};
 
 pub const SIZE: f32 = 96.;
 pub const FRAME_MS: u64 = 16;
+/// Poll interval for the Android loading status boundary.
+pub const STATUS_POLL_MS: u64 = 50;
 pub const FONT_SIZE: f32 = 14.;
 pub const TEXT_OFFSET: f32 = 88.;
 pub const MAX_WAIT: Duration = Duration::from_secs(120);
@@ -57,7 +59,7 @@ impl Loading {
                     "angle": frame.angle.to_degrees(), "scale": frame.scale,
                     "text": frame.text, "animated": frame.animated,
                     "size": SIZE, "text_offset": TEXT_OFFSET, "font_size": FONT_SIZE,
-                    "poll_ms": if frame.animated { FRAME_MS } else { 500 },
+                    "poll_ms": if frame.animated { STATUS_POLL_MS } else { 500 },
                 })
             })
             .unwrap_or(serde_json::Value::Null);
@@ -143,7 +145,7 @@ mod tests {
         let mut loading = Loading::new(now);
         let mut report = serde_json::json!({"state":"Connecting…", "ended":false});
         loading.annotate_status(&mut report, false, now);
-        assert_eq!(report["loading"]["poll_ms"], FRAME_MS);
+        assert_eq!(report["loading"]["poll_ms"], STATUS_POLL_MS);
         assert_eq!(report["loading"]["size"], SIZE);
         assert_eq!(report["loading"]["font_size"], FONT_SIZE);
         assert_eq!(report["loading"]["text_offset"], TEXT_OFFSET);
