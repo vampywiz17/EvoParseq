@@ -751,7 +751,7 @@ fn linux_phaze_windows_share_latest_cursor_including_late_opened_displays() -> R
 mod loading_tests {
     use super::*;
     #[test]
-    fn first_displayed_video_latches_and_stop_never_restarts_loading() {
+    fn linux_loading_first_displayed_video_latches_and_stop_never_restarts_loading() {
         let playback = Playback::new(eframe::egui::Context::default());
         assert!(playback.loading_frame(false).unwrap().animated);
         assert!(playback.loading_frame(true).is_none());
