@@ -36,7 +36,7 @@ that every compressed stream will decode successfully.
   Win32 input and CurrentUser DPAPI.
 - W3C/IETF WebRTC, ICE, STUN, TURN, DTLS and SCTP; local third-party patches
   retain their upstream licenses and document changes in `EVOPARSEQ.md`.
-  The DTLS 0.13 patch upgrades its NIST curve dependencies without replacing
+  The DTLS 0.13 patch upgrades its NIST and X25519 dependencies without replacing
   the protocol engine; see `src-native/vendor/dtls-0.13.0/EVOPARSEQ.md` for the
   exact scope and omitted, unused binary state export/import. The pinned lowlat
   crypto subset retains its credentials and ring record code while omitting

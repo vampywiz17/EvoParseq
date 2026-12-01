@@ -24,9 +24,13 @@ jobs:
         run: |
           set -euo pipefail
           cargo fmt --manifest-path src-native/vendor/dtls-0.13.0/Cargo.toml -- --check
-          tree=$(cargo tree --locked --manifest-path src-native/tests/turn-integration/Cargo.toml --target x86_64-unknown-linux-gnu -p dtls --edges normal --prefix none)
+          # The harness reaches DTLS through a dev dependency; excluding that
+          # root edge would produce an empty tree and silently skip the guard.
+          tree=$(cargo tree --locked --manifest-path src-native/tests/turn-integration/Cargo.toml --target x86_64-unknown-linux-gnu -p dtls --edges normal,dev --prefix none)
           printf '%s\n' "$tree"
-          if printf '%s\n' "$tree" | grep -Eq '^(p256|p384) v0\.13\.|^elliptic-curve v0\.13\.|^crypto-bigint v0\.5\.'; then
+          printf '%s\n' "$tree" | grep -Eq '^dtls v0\.13\.0'
+          printf '%s\n' "$tree" | grep -Eq '^curve25519-dalek v'
+          if printf '%s\n' "$tree" | grep -Eq '^(p256|p384) v0\.13\.|^elliptic-curve v0\.13\.|^crypto-bigint v0\.5\.|^curve25519-dalek v[1-4]\.|^curve25519-dalek v5\.0\.'; then
             echo 'Legacy curve dependency in the DTLS subtree'
             exit 1
           fi
