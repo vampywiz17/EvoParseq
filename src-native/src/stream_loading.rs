@@ -13,6 +13,7 @@ const STALLED: &str =
 pub struct Loading {
     started: Instant,
     finished: bool,
+    animation_unavailable: bool,
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Frame {
@@ -26,10 +27,14 @@ impl Loading {
         Self {
             started: now,
             finished: false,
+            animation_unavailable: false,
         }
     }
     /// Terminal until a new session owns a new Loading. Renegotiation must not
     /// turn a stalled/failed live stream into a reassuring startup animation.
+    pub fn disable_animation(&mut self) {
+        self.animation_unavailable = true;
+    }
     pub fn finish(&mut self) {
         self.finished = true;
     }
@@ -44,6 +49,14 @@ impl Loading {
                 scale: 1.,
                 animated: false,
                 text: STALLED,
+            });
+        }
+        if self.animation_unavailable {
+            return Some(Frame {
+                angle: 0.,
+                scale: 1.,
+                animated: false,
+                text: "Waiting for video. Loading animation is unavailable.",
             });
         }
         let seconds = elapsed.as_secs_f32();
@@ -93,6 +106,24 @@ mod tests {
         );
         assert_eq!(loading.frame(start + Duration::from_secs(12)), Some(first));
         assert_eq!(loading.frame(start - Duration::from_secs(1)), Some(first));
+    }
+    #[test]
+    fn unavailable_animation_is_static_without_inventing_a_connection_failure() {
+        let now = Instant::now();
+        let mut loading = Loading::new(now);
+        loading.disable_animation();
+        let frame = loading.frame(now).unwrap();
+        assert!(!frame.animated);
+        assert_eq!(frame.angle, 0.);
+        assert_eq!(frame.scale, 1.);
+        assert!(frame.text.contains("animation is unavailable"));
+        assert!(loading
+            .frame(now + MAX_WAIT)
+            .unwrap()
+            .text
+            .contains("may be stalled"));
+        loading.finish();
+        assert!(loading.frame(now).is_none());
     }
     #[test]
     fn deadline_is_static_and_late_video_or_terminal_events_remove_it() {

@@ -1276,7 +1276,15 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
                     None,
                 ) == 0
                 {
-                    return -1;
+                    s.loading
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .disable_animation();
+                    crate::event_log::record(
+                        "WARN",
+                        "startup_animation_timer_failed",
+                        serde_json::json!({"os_error":GetLastError()}),
+                    );
                 }
                 return 0;
             }
