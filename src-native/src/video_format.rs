@@ -41,7 +41,11 @@ impl Format {
         }
     }
     pub fn depth(self) -> u8 {
-        if self.ten_bit { 10 } else { 8 }
+        if self.ten_bit {
+            10
+        } else {
+            8
+        }
     }
     pub fn hevc_profile(self) -> u32 {
         if self.full_chroma {
@@ -53,7 +57,11 @@ impl Format {
         }
     }
     pub fn crop_unit(self) -> u32 {
-        if self.full_chroma { 1 } else { 2 }
+        if self.full_chroma {
+            1
+        } else {
+            2
+        }
     }
     pub fn renderer(self) -> &'static str {
         match (self.full_chroma, self.ten_bit) {

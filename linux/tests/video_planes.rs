@@ -1,4 +1,6 @@
 //! Offline synthetic image readback only. No stream, credentials or user pixels.
+#[path = "../../src-native/src/video_format.rs"]
+mod video_format;
 #[path = "../src/video_planes.rs"]
 mod video_planes;
 use ash::vk;
@@ -267,17 +269,14 @@ unsafe fn exercise(device: &wgpu::Device, queue: &wgpu::Queue, ten_bit: bool) {
     .collect();
     drop(owner);
     assert!(weak.upgrade().is_some());
-    let views: Vec<_> = planes
-        .iter()
-        .map(|t| {
-            t.create_view(&wgpu::TextureViewDescriptor {
-                dimension: Some(wgpu::TextureViewDimension::D2),
-                base_array_layer: 1,
-                array_layer_count: Some(1),
-                ..Default::default()
-            })
-        })
-        .collect();
+    let views = video_planes::views(
+        [&planes[0], &planes[1], &planes[2]],
+        video_format::Format {
+            full_chroma: true,
+            ten_bit,
+        },
+        1,
+    );
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("Production YUV shader, synthetic inputs"),
         source: wgpu::ShaderSource::Wgsl(include_str!("../src/video_vulkan/present.wgsl").into()),

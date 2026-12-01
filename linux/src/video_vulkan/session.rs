@@ -209,41 +209,12 @@ impl Session {
         }
     }
     pub fn views(&self, surface: usize) -> [wgpu::TextureView; 3] {
-        std::array::from_fn(|plane| {
-            let texture = if self.full_chroma {
-                &self.planes[surface][plane]
-            } else {
-                &self.textures[surface]
-            };
-            let scalar = if self.ten_bit {
-                wgpu::TextureFormat::R16Unorm
-            } else {
-                wgpu::TextureFormat::R8Unorm
-            };
-            texture.create_view(&wgpu::TextureViewDescriptor {
-                label: Some("Original decoder plane"),
-                format: Some(if !self.full_chroma && plane == 1 {
-                    if self.ten_bit {
-                        wgpu::TextureFormat::Rg16Unorm
-                    } else {
-                        wgpu::TextureFormat::Rg8Unorm
-                    }
-                } else {
-                    scalar
-                }),
-                aspect: if self.full_chroma {
-                    wgpu::TextureAspect::All
-                } else if plane == 1 {
-                    wgpu::TextureAspect::Plane1
-                } else {
-                    wgpu::TextureAspect::Plane0
-                },
-                dimension: Some(wgpu::TextureViewDimension::D2),
-                base_array_layer: self.output_layer(surface),
-                array_layer_count: Some(1),
-                ..Default::default()
-            })
-        })
+        let textures = if self.full_chroma {
+            self.planes[surface].each_ref()
+        } else {
+            [&self.textures[surface]; 3]
+        };
+        crate::video_planes::views(textures, self.format(), self.output_layer(surface))
     }
     pub fn output_layer(&self, slot: usize) -> u32 {
         self.resources.as_ref().map_or(0, |resources| {
