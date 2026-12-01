@@ -44,8 +44,7 @@ pub struct State {
     pub sent: u64,
     pub rtt: Option<Duration>,
     pub audio_bytes: u64,
-    pub route: &'static str,
-    pub carrier: &'static str,
+    pub routing: interop_session::RouteState,
     /// Selected virtual USB devices, independent of the normal Parsec LOWLAT profile.
     pub hid_devices: (bool, bool),
 }
@@ -77,8 +76,7 @@ impl<P: Platform> Client<P> {
                 sent: 0,
                 rtt: None,
                 audio_bytes: 0,
-                route: "Unknown",
-                carrier: "direct UDP",
+                routing: Default::default(),
                 hid_devices: (false, false),
             },
         }
@@ -104,6 +102,7 @@ impl<P: Platform> Client<P> {
             Output = Result<Vec<webrtc::ice_transport::ice_server::RTCIceServer>>,
         >,
     {
+        self.state.routing = Default::default();
         let remote = evoparseq_host_interop::Session::from_token(token)?;
         interop_session::connect_route(
             &remote,
@@ -112,9 +111,8 @@ impl<P: Platform> Client<P> {
             mode,
             resolve,
             roots,
-            |client, name, _allocated| {
-                client.state.carrier = name;
-                client.state.route = "Unknown";
+            |client, name, allocated| {
+                client.state.routing.select(name, allocated);
             },
         )
         .await
@@ -155,13 +153,7 @@ impl<P: Platform> Sink for Client<P> {
         interop_session::log_bandwidth_feedback(lower_rate, upper_rate);
     }
     fn stage(&mut self, stage: &'static str) {
-        if stage == "dtls_authenticated" {
-            self.state.route = if self.state.carrier == "direct UDP" {
-                "Direct"
-            } else {
-                "TURN"
-            };
-        }
+        self.state.routing.stage(stage);
         self.platform.stage(stage);
     }
     fn outputs(&mut self, outputs: &[Output]) {
@@ -388,7 +380,7 @@ mod tests {
                 "display diagnostics must not change encoder requests"
             );
             use evoparseq_host_interop::route::Mode;
-            assert_eq!(client.state.route, "Unknown");
+            assert_eq!(client.state.routing.route(), "Unknown");
             for mode in [Mode::Automatic, Mode::DirectOnly] {
                 assert!(client
                     .connect(
@@ -402,7 +394,7 @@ mod tests {
                     .unwrap_err()
                     .to_string()
                     .contains("Invalid Phaze host"));
-                assert_eq!(client.state.route, "Unknown");
+                assert_eq!(client.state.routing.route(), "Unknown");
             }
             assert!(client
                 .connect(
@@ -416,12 +408,12 @@ mod tests {
                 .unwrap_err()
                 .to_string()
                 .contains("No configured TURN server"));
+            client.state.routing.select("direct UDP", false);
             Sink::stage(&mut client, "dtls_authenticated");
-            assert_eq!(client.state.route, "Direct");
-            client.state.carrier = "TURN / TLS";
-            client.state.route = "Unknown";
+            assert_eq!(client.state.routing.route(), "Direct");
+            client.state.routing.select("TURN / TLS", true);
             Sink::stage(&mut client, "dtls_authenticated");
-            assert_eq!(client.state.route, "TURN");
+            assert_eq!(client.state.routing.route(), "TURN");
         }
     }
 
