@@ -8,10 +8,13 @@ and forced-relay settings keep their meaning.
 
 Automatic first uses the existing direct UDP connection attempt. If initial
 candidate probing finds no usable numeric endpoint or expires without an
-authenticated STUN response, it ends that attempt and starts a fresh Phaze
+authenticated STUN response, or encounters a probing socket I/O failure, it ends
+that attempt and starts a fresh Phaze
 signaling attempt over configured TURN. Credentials are resolved only at that
 point, from the same settings snapshot. Configure a custom TURN provider or
 Cloudflare for fallback; Automatic cannot invent an unconfigured relay.
+If fallback also fails, the error preserves both the direct-probe diagnostics
+and the relay/provisioning failure, including when TURN is not configured.
 
 Only typed candidate-reachability failures permit this transition. Signaling
 rejections, certificate errors, DTLS errors and failures of an established

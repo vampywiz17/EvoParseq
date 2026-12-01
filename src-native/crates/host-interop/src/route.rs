@@ -47,18 +47,14 @@ pub async fn connect(mode: Mode, connector: &mut impl Connector) -> Result<()> {
         return connector.relay().await;
     }
     let result = connector.direct().await;
-    if mode == Mode::Automatic
-        && result
-            .as_ref()
-            .err()
-            .is_some_and(|e| e.is::<CandidateUnavailable>())
-    {
-        return connector
-            .relay()
-            .await
-            .context("Phaze automatic TURN fallback failed after direct probing");
+    match result {
+        Err(direct) if mode == Mode::Automatic && direct.is::<CandidateUnavailable>() => {
+            connector.relay().await.with_context(|| {
+                format!("Phaze automatic TURN fallback failed after direct probing ({direct:#})")
+            })
+        }
+        other => other,
     }
-    result
 }
 
 #[cfg(test)]
@@ -135,10 +131,9 @@ mod tests {
             relay: Some(Err(anyhow::anyhow!("relay fixture failed"))),
             calls: vec![],
         };
-        assert!(
-            format!("{:#}", connect(Mode::Automatic, &mut f).await.unwrap_err())
-                .contains("relay fixture failed")
-        );
+        let error = format!("{:#}", connect(Mode::Automatic, &mut f).await.unwrap_err());
+        assert!(error.contains("relay fixture failed"));
+        assert!(error.contains("fixture candidate timeout"));
         assert_eq!(f.calls, ["direct", "relay"]);
     }
     #[test]

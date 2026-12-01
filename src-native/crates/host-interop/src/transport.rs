@@ -281,9 +281,9 @@ async fn select_peer(
     loop {
         tokio::select! {
         _=tokio::time::sleep_until(stop)=>return Err(crate::route::CandidateUnavailable(format!("No authenticated STUN response from advertised host candidates (candidates={}, sent={}, unreachable={}, received={}, invalid_stun={}, authenticated_requests={})", targets.len(), sent, unreachable_sends, received, invalid_stun, authenticated_requests)).into()),
-        _=tick.tick()=>{for target in &targets{match socket.send_to(&req,*target).await{Ok(_)=>{sent+=1;},Err(err)if unreachable(&err)=>{unreachable_sends+=1;},Err(err)=>return Err(err).context("STUN candidate send failed")}}},
+        _=tick.tick()=>{for target in &targets{match socket.send_to(&req,*target).await{Ok(_)=>{sent+=1;},Err(err)if unreachable(&err)=>{unreachable_sends+=1;},Err(err)=>return Err(crate::route::CandidateUnavailable(format!("STUN candidate send failed: {err}")).into())}}},
         r=socket.recv_from(&mut buf)=>{
-        let(n,src)=match r{Ok(v)=>v,Err(err)if unreachable(&err)=>{continue},Err(err)=>return Err(err).context("STUN receive failed")};received+=1;let Some(src)=socket.endpoint(src) else { continue };
+        let(n,src)=match r{Ok(v)=>v,Err(err)if unreachable(&err)=>{continue},Err(err)=>return Err(crate::route::CandidateUnavailable(format!("STUN receive failed: {err}")).into())};received+=1;let Some(src)=socket.endpoint(src) else { continue };
         if n<20{invalid_stun+=1;continue}let b=&buf[..n];if b[4..8]!=0x2112a442u32.to_be_bytes(){invalid_stun+=1;continue}
         let username=match check_stun(b,&a.pwd){Ok(u)=>u,Err(_)=>{invalid_stun+=1;continue}};
         let kind=u16::from_be_bytes(b[..2].try_into().unwrap());
@@ -1552,6 +1552,57 @@ mod tests {
                 !client.is_handshake_complete() && client.peer_certificates().is_empty(),
                 "Synthetic ServerHello must not authenticate a peer"
             );
+        }
+        Ok(())
+    }
+    #[tokio::test]
+    async fn probing_io_failures_allow_initial_fallback_without_authentication_downgrade(
+    ) -> Result<()> {
+        struct Broken {
+            send: bool,
+        }
+        impl crate::Datagram for Broken {
+            fn candidates(&self) -> std::io::Result<Vec<SocketAddr>> {
+                Ok(vec![])
+            }
+            fn endpoint(&self, a: SocketAddr) -> Option<SocketAddr> {
+                Some(a)
+            }
+            async fn send_to(&self, b: &[u8], _: SocketAddr) -> std::io::Result<usize> {
+                if self.send {
+                    Err(std::io::ErrorKind::PermissionDenied.into())
+                } else {
+                    Ok(b.len())
+                }
+            }
+            async fn recv_from(&self, _: &mut [u8]) -> std::io::Result<(usize, SocketAddr)> {
+                if self.send {
+                    std::future::pending().await
+                } else {
+                    Err(std::io::ErrorKind::ConnectionAborted.into())
+                }
+            }
+        }
+        let answer = Answer {
+            ufrag: "host".into(),
+            pwd: zeroize::Zeroizing::new("fixture-secret".into()),
+            cert_hash: "0".repeat(64),
+            cid: 1,
+            candidates: vec![super::super::Candidate {
+                addr: "127.0.0.1".into(),
+                port: 9,
+            }],
+        };
+        for send in [false, true] {
+            let error = select_peer(&Broken { send }, "client", "client-secret", &answer)
+                .await
+                .unwrap_err();
+            assert!(error.is::<crate::route::CandidateUnavailable>());
+            assert!(error.to_string().contains(if send {
+                "send failed"
+            } else {
+                "receive failed"
+            }));
         }
         Ok(())
     }
