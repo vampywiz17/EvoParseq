@@ -370,32 +370,9 @@ unsafe fn create_on(instance: &wgpu::Instance, adapter: &wgpu::Adapter) -> Resul
             },
         )
         .is_ok();
-    let formats = crate::video_format::Capabilities {
-        hevc8: hevc,
-        hevc10,
-        full8: hevc
-            && codec_available(
-                raw_instance,
-                physical,
-                true,
-                crate::video_format::Format {
-                    full_chroma: true,
-                    ten_bit: false,
-                },
-            )
-            .is_ok(),
-        full10: hevc10
-            && codec_available(
-                raw_instance,
-                physical,
-                true,
-                crate::video_format::Format {
-                    full_chroma: true,
-                    ten_bit: true,
-                },
-            )
-            .is_ok(),
-    };
+    let formats = crate::video_format::Capabilities::query(hevc, hevc10, |format| {
+        codec_available(raw_instance, physical, true, format).is_ok()
+    });
     if hevc && !required.contains(&ash::khr::video_decode_h265::NAME) {
         required.push(ash::khr::video_decode_h265::NAME);
     }
@@ -511,46 +488,5 @@ fn codec_available(
 ) -> Result<()> {
     let entry = unsafe { ash::Entry::load()? };
     let video = ash::khr::video_queue::Instance::new(&entry, instance);
-    let mut h264 = vk::VideoDecodeH264ProfileInfoKHR::default()
-        .std_profile_idc(vk::native::StdVideoH264ProfileIdc_STD_VIDEO_H264_PROFILE_IDC_HIGH)
-        .picture_layout(vk::VideoDecodeH264PictureLayoutFlagsKHR::PROGRESSIVE);
-    let mut h265 =
-        vk::VideoDecodeH265ProfileInfoKHR::default().std_profile_idc(format.hevc_profile());
-    let mut usage = crate::video_profile::usage();
-    let profile = vk::VideoProfileInfoKHR::default()
-        .video_codec_operation(if hevc {
-            vk::VideoCodecOperationFlagsKHR::DECODE_H265
-        } else {
-            vk::VideoCodecOperationFlagsKHR::DECODE_H264
-        })
-        .chroma_subsampling(crate::video_layout::chroma(format))
-        .luma_bit_depth(crate::video_layout::depth(format))
-        .chroma_bit_depth(crate::video_layout::depth(format))
-        .push_next(&mut usage);
-    let profile = if hevc {
-        profile.push_next(&mut h265)
-    } else {
-        profile.push_next(&mut h264)
-    };
-    let mut h264_caps = vk::VideoDecodeH264CapabilitiesKHR::default();
-    let mut h265_caps = vk::VideoDecodeH265CapabilitiesKHR::default();
-    let mut decode = vk::VideoDecodeCapabilitiesKHR::default();
-    let caps = vk::VideoCapabilitiesKHR::default().push_next(&mut decode);
-    let mut caps = if hevc {
-        caps.push_next(&mut h265_caps)
-    } else {
-        caps.push_next(&mut h264_caps)
-    };
-    unsafe {
-        (video.fp().get_physical_device_video_capabilities_khr)(physical, &profile, &mut caps)
-            .result()?;
-    }
-    let (flags, dpb, references) = (
-        caps.flags,
-        caps.max_dpb_slots,
-        caps.max_active_reference_pictures,
-    );
-    let surfaces = crate::video_profile::original_surfaces(flags, dpb, references, decode.flags)?;
-    unsafe { crate::video_profile::validate_formats(&video, physical, &profile, surfaces)? };
-    Ok(())
+    crate::video_profile::available(&video, physical, hevc, format)
 }

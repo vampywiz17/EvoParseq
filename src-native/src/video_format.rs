@@ -90,6 +90,24 @@ pub struct Capabilities {
     pub full10: bool,
 }
 impl Capabilities {
+    /// Ask for full-chroma layouts only after basic HEVC/depth support exists.
+    /// The adapter must check decode AND presentation for the supplied format.
+    pub fn query(hevc8: bool, hevc10: bool, mut available: impl FnMut(Format) -> bool) -> Self {
+        Self {
+            hevc8,
+            hevc10,
+            full8: hevc8
+                && available(Format {
+                    full_chroma: true,
+                    ten_bit: false,
+                }),
+            full10: hevc10
+                && available(Format {
+                    full_chroma: true,
+                    ten_bit: true,
+                }),
+        }
+    }
     pub fn full_chroma(self, ten_bit: bool) -> bool {
         if ten_bit {
             self.hevc10 && self.full10
@@ -118,6 +136,26 @@ pub struct Selection {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn unsupported_depths_never_reach_the_native_full_chroma_query() {
+        for hevc8 in [false, true] {
+            for hevc10 in [false, true] {
+                for accepted in [false, true] {
+                    let mut queried = Vec::new();
+                    let caps = Capabilities::query(hevc8, hevc10, |format| {
+                        queried.push(format);
+                        accepted
+                    });
+                    assert_eq!(queried.len(), usize::from(hevc8) + usize::from(hevc10));
+                    assert_eq!(queried.iter().any(|f| f.ten_bit), hevc10);
+                    assert_eq!(queried.iter().any(|f| !f.ten_bit), hevc8);
+                    assert!(queried.iter().all(|f| f.full_chroma));
+                    assert_eq!(caps.full8, hevc8 && accepted);
+                    assert_eq!(caps.full10, hevc10 && accepted);
+                }
+            }
+        }
+    }
     #[test]
     fn hevc_layout_rejects_mismatched_profiles_depths_and_separate_planes() {
         for profile in 0..=5 {

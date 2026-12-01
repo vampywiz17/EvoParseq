@@ -578,31 +578,15 @@ impl Session {
                     depth_or_array_layers: layers,
                 };
                 if self.full_chroma {
-                    let mut planes = Vec::with_capacity(3);
-                    for plane in [
-                        vk::ImageAspectFlags::PLANE_0,
-                        vk::ImageAspectFlags::PLANE_1,
-                        vk::ImageAspectFlags::PLANE_2,
-                    ] {
-                        let owner = allocation.clone();
-                        planes.push(unsafe {
-                            crate::video_planes::borrow(
-                                &context.device,
-                                image,
-                                size,
-                                if self.ten_bit {
-                                    wgpu::TextureFormat::R16Unorm
-                                } else {
-                                    wgpu::TextureFormat::R8Unorm
-                                },
-                                Some(plane),
-                                Box::new(move || drop(owner)),
-                            )?
-                        });
-                    }
-                    let planes: [wgpu::Texture; 3] = planes
-                        .try_into()
-                        .map_err(|_| anyhow::anyhow!("Missing video plane"))?;
+                    let planes = unsafe {
+                        crate::video_planes::borrow_444(
+                            &context.device,
+                            image,
+                            size,
+                            self.ten_bit,
+                            allocation,
+                        )?
+                    };
                     self.planes.extend((0..layers).map(|_| planes.clone()));
                 } else {
                     let texture = unsafe {

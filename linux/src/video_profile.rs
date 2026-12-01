@@ -226,3 +226,293 @@ mod tests {
         }
     }
 }
+
+/// Query the exact codec profile and original output/reference image formats.
+/// Both the real adapter and isolated driver-response fixtures use this path.
+pub fn available(
+    video: &ash::khr::video_queue::Instance,
+    physical: vk::PhysicalDevice,
+    hevc: bool,
+    format: crate::video_format::Format,
+) -> anyhow::Result<()> {
+    let mut h264 = vk::VideoDecodeH264ProfileInfoKHR::default()
+        .std_profile_idc(vk::native::StdVideoH264ProfileIdc_STD_VIDEO_H264_PROFILE_IDC_HIGH)
+        .picture_layout(vk::VideoDecodeH264PictureLayoutFlagsKHR::PROGRESSIVE);
+    let mut h265 =
+        vk::VideoDecodeH265ProfileInfoKHR::default().std_profile_idc(format.hevc_profile());
+    let mut usage = crate::video_profile::usage();
+    let profile = vk::VideoProfileInfoKHR::default()
+        .video_codec_operation(if hevc {
+            vk::VideoCodecOperationFlagsKHR::DECODE_H265
+        } else {
+            vk::VideoCodecOperationFlagsKHR::DECODE_H264
+        })
+        .chroma_subsampling(crate::video_layout::chroma(format))
+        .luma_bit_depth(crate::video_layout::depth(format))
+        .chroma_bit_depth(crate::video_layout::depth(format))
+        .push_next(&mut usage);
+    let profile = if hevc {
+        profile.push_next(&mut h265)
+    } else {
+        profile.push_next(&mut h264)
+    };
+    let mut h264_caps = vk::VideoDecodeH264CapabilitiesKHR::default();
+    let mut h265_caps = vk::VideoDecodeH265CapabilitiesKHR::default();
+    let mut decode = vk::VideoDecodeCapabilitiesKHR::default();
+    let caps = vk::VideoCapabilitiesKHR::default().push_next(&mut decode);
+    let mut caps = if hevc {
+        caps.push_next(&mut h265_caps)
+    } else {
+        caps.push_next(&mut h264_caps)
+    };
+    unsafe {
+        (video.fp().get_physical_device_video_capabilities_khr)(physical, &profile, &mut caps)
+            .result()?;
+    }
+    let (flags, dpb, references) = (
+        caps.flags,
+        caps.max_dpb_slots,
+        caps.max_active_reference_pictures,
+    );
+    let surfaces = crate::video_profile::original_surfaces(flags, dpb, references, decode.flags)?;
+    unsafe { crate::video_profile::validate_formats(video, physical, &profile, surfaces)? };
+    Ok(())
+}
+
+#[cfg(test)]
+mod driver_tests {
+    use super::*;
+    use ash::vk::Handle;
+
+    struct Driver {
+        format: crate::video_format::Format,
+        failure: u8,
+        distinct: bool,
+        profiles: Vec<(
+            vk::VideoCodecOperationFlagsKHR,
+            vk::VideoChromaSubsamplingFlagsKHR,
+            vk::VideoComponentBitDepthFlagsKHR,
+            vk::VideoComponentBitDepthFlagsKHR,
+            u32,
+            bool,
+        )>,
+        usages: Vec<vk::ImageUsageFlags>,
+    }
+    impl Default for Driver {
+        fn default() -> Self {
+            Self {
+                format: crate::video_format::Format::NV12,
+                failure: 0,
+                distinct: false,
+                profiles: Vec::new(),
+                usages: Vec::new(),
+            }
+        }
+    }
+
+    // Isolated Vulkan dispatch fixture. The fake physical handle points to the
+    // caller-owned Driver for the synchronous query; no real GPU API is called.
+    unsafe extern "system" fn capabilities(
+        physical: vk::PhysicalDevice,
+        profile: *const vk::VideoProfileInfoKHR<'_>,
+        caps: *mut vk::VideoCapabilitiesKHR<'_>,
+    ) -> vk::Result {
+        let driver = unsafe { &mut *(physical.as_raw() as *mut Driver) };
+        let profile = unsafe { &*profile };
+        let mut header = profile.p_next.cast::<vk::BaseInStructure<'_>>();
+        let mut id = 0;
+        let mut streaming = false;
+        while !header.is_null() {
+            let item = unsafe { &*header };
+            match item.s_type {
+                vk::StructureType::VIDEO_DECODE_H265_PROFILE_INFO_KHR => {
+                    id = unsafe { &*header.cast::<vk::VideoDecodeH265ProfileInfoKHR<'_>>() }
+                        .std_profile_idc;
+                }
+                vk::StructureType::VIDEO_DECODE_USAGE_INFO_KHR => {
+                    streaming = unsafe { &*header.cast::<vk::VideoDecodeUsageInfoKHR<'_>>() }
+                        .video_usage_hints
+                        == vk::VideoDecodeUsageFlagsKHR::STREAMING;
+                }
+                _ => {}
+            }
+            header = item.p_next;
+        }
+        driver.profiles.push((
+            profile.video_codec_operation,
+            profile.chroma_subsampling,
+            profile.luma_bit_depth,
+            profile.chroma_bit_depth,
+            id,
+            streaming,
+        ));
+        if driver.failure == 1 {
+            return vk::Result::ERROR_FORMAT_NOT_SUPPORTED;
+        }
+        let caps = unsafe { &mut *caps };
+        caps.max_dpb_slots = if driver.failure == 2 { 1 } else { 16 };
+        caps.max_active_reference_pictures = 15;
+        let mut header = caps.p_next.cast::<vk::BaseOutStructure<'_>>();
+        while !header.is_null() {
+            let item = unsafe { &mut *header };
+            if item.s_type == vk::StructureType::VIDEO_DECODE_CAPABILITIES_KHR {
+                unsafe { &mut *header.cast::<vk::VideoDecodeCapabilitiesKHR<'_>>() }.flags =
+                    if driver.failure == 3 {
+                        vk::VideoDecodeCapabilityFlagsKHR::empty()
+                    } else if driver.distinct {
+                        vk::VideoDecodeCapabilityFlagsKHR::DPB_AND_OUTPUT_DISTINCT
+                    } else {
+                        vk::VideoDecodeCapabilityFlagsKHR::DPB_AND_OUTPUT_COINCIDE
+                    };
+            }
+            header = item.p_next;
+        }
+        vk::Result::SUCCESS
+    }
+
+    unsafe extern "system" fn formats(
+        physical: vk::PhysicalDevice,
+        info: *const vk::PhysicalDeviceVideoFormatInfoKHR<'_>,
+        count: *mut u32,
+        output: *mut vk::VideoFormatPropertiesKHR<'_>,
+    ) -> vk::Result {
+        let driver = unsafe { &mut *(physical.as_raw() as *mut Driver) };
+        let usage = unsafe { &*info }.image_usage;
+        driver.usages.push(usage);
+        if driver.failure == 4 {
+            return vk::Result::ERROR_FORMAT_NOT_SUPPORTED;
+        }
+        if driver.failure == 5 {
+            unsafe { *count = 0 };
+            return vk::Result::SUCCESS;
+        }
+        unsafe { *count = 1 };
+        if !output.is_null() {
+            let bad_reference =
+                driver.failure == 8 && usage == vk::ImageUsageFlags::VIDEO_DECODE_DPB_KHR;
+            unsafe {
+                *output = vk::VideoFormatPropertiesKHR::default()
+                    .format(if driver.failure == 6 || bad_reference {
+                        vk::Format::R8_UNORM
+                    } else {
+                        crate::video_layout::pixel(driver.format)
+                    })
+                    .image_type(vk::ImageType::TYPE_2D)
+                    .image_tiling(vk::ImageTiling::OPTIMAL)
+                    .image_create_flags(if driver.failure == 7 {
+                        vk::ImageCreateFlags::empty()
+                    } else {
+                        vk::ImageCreateFlags::MUTABLE_FORMAT
+                    });
+            }
+        }
+        vk::Result::SUCCESS
+    }
+
+    unsafe extern "system" fn load(
+        _: vk::Instance,
+        name: *const std::ffi::c_char,
+    ) -> vk::PFN_vkVoidFunction {
+        let name = unsafe { std::ffi::CStr::from_ptr(name) }.to_bytes();
+        // Vulkan's public loader returns erased function pointers. The matching
+        // typed signatures above are restored by ash's generated dispatch table.
+        match name {
+            b"vkGetPhysicalDeviceVideoCapabilitiesKHR" => Some(unsafe {
+                std::mem::transmute::<
+                    vk::PFN_vkGetPhysicalDeviceVideoCapabilitiesKHR,
+                    unsafe extern "system" fn(),
+                >(capabilities)
+            }),
+            b"vkGetPhysicalDeviceVideoFormatPropertiesKHR" => Some(unsafe {
+                std::mem::transmute::<
+                    vk::PFN_vkGetPhysicalDeviceVideoFormatPropertiesKHR,
+                    unsafe extern "system" fn(),
+                >(formats)
+            }),
+            _ => None,
+        }
+    }
+
+    fn query(driver: &mut Driver, hevc: bool) -> anyhow::Result<()> {
+        let entry = unsafe {
+            ash::Entry::from_static_fn(ash::StaticFn {
+                get_instance_proc_addr: load,
+            })
+        };
+        let instance = unsafe { ash::Instance::load(entry.static_fn(), vk::Instance::null()) };
+        let video = ash::khr::video_queue::Instance::new(&entry, &instance);
+        let format = driver.format;
+        available(
+            &video,
+            vk::PhysicalDevice::from_raw(driver as *mut Driver as u64),
+            hevc,
+            format,
+        )
+    }
+
+    #[test]
+    fn linux_exact_profile_queries_require_original_sampleable_output_and_reference_images() {
+        for full_chroma in [false, true] {
+            for ten_bit in [false, true] {
+                let format = crate::video_format::Format {
+                    full_chroma,
+                    ten_bit,
+                };
+                for distinct in [false, true] {
+                    let mut driver = Driver {
+                        format,
+                        distinct,
+                        ..Default::default()
+                    };
+                    query(&mut driver, true).unwrap();
+                    assert_eq!(
+                        driver.profiles,
+                        [(
+                            vk::VideoCodecOperationFlagsKHR::DECODE_H265,
+                            crate::video_layout::chroma(format),
+                            crate::video_layout::depth(format),
+                            crate::video_layout::depth(format),
+                            format.hevc_profile(),
+                            true
+                        )]
+                    );
+                    let surfaces = Surfaces {
+                        layered: true,
+                        distinct,
+                    };
+                    let mut expected = vec![surfaces.output_usage(); 2];
+                    if distinct {
+                        expected.extend([surfaces.reference_usage(); 2]);
+                    }
+                    assert_eq!(driver.usages, expected);
+                }
+            }
+        }
+        let mut baseline = Driver::default();
+        query(&mut baseline, false).unwrap();
+        assert_eq!(
+            baseline.profiles[0].0,
+            vk::VideoCodecOperationFlagsKHR::DECODE_H264
+        );
+        assert!(baseline.profiles[0].5);
+    }
+
+    #[test]
+    fn linux_unusable_driver_responses_never_advertise_full_chroma() {
+        for failure in 1..=8 {
+            let mut driver = Driver {
+                format: crate::video_format::Format {
+                    full_chroma: true,
+                    ten_bit: true,
+                },
+                distinct: true,
+                failure,
+                ..Default::default()
+            };
+            assert!(query(&mut driver, true).is_err(), "response {failure}");
+            if failure <= 3 {
+                assert!(driver.usages.is_empty());
+            }
+        }
+    }
+}

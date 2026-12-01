@@ -301,31 +301,8 @@ unsafe fn exercise(device: &wgpu::Device, queue: &wgpu::Queue, ten_bit: bool) {
         height: 4,
         depth_or_array_layers: 2,
     };
-    let planes: Vec<_> = [
-        vk::ImageAspectFlags::PLANE_0,
-        vk::ImageAspectFlags::PLANE_1,
-        vk::ImageAspectFlags::PLANE_2,
-    ]
-    .into_iter()
-    .map(|plane| {
-        let lease = owner.clone();
-        unsafe {
-            video_planes::borrow(
-                device,
-                image,
-                size,
-                if ten_bit {
-                    wgpu::TextureFormat::R16Unorm
-                } else {
-                    wgpu::TextureFormat::R8Unorm
-                },
-                Some(plane),
-                Box::new(move || drop(lease)),
-            )
-        }
-        .unwrap()
-    })
-    .collect();
+    let planes =
+        unsafe { video_planes::borrow_444(device, image, size, ten_bit, owner.clone()) }.unwrap();
     drop(owner);
     assert!(weak.upgrade().is_some());
     let views = video_planes::views(

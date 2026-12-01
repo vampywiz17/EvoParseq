@@ -35,6 +35,12 @@ and capability/request combinations. Linux tests adapt the existing MIT lowlat
 4:4:4 SPS fixture (see `src-native/crates/video/fixtures/README.md`), preserve
 native profile/chroma/depth and reject malformed metadata.
 
+Isolated Vulkan dispatch fixtures exercise the production capability query for
+all four HEVC layouts and H.264. They check exact profile/depth/chroma, streaming
+usage, combined/distinct reference surfaces, driver errors, missing formats,
+insufficient DPB capacity and non-mutable output rejection. These are driver
+response tests, not evidence that a physical GPU supports a profile.
+
 The required Linux coverage job also runs an isolated Mesa software-Vulkan test
 which fills synthetic multi-planar images, imports their original plane views,
 renders through the production shader and reads back only the synthetic output.

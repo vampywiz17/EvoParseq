@@ -2,6 +2,40 @@
 use anyhow::{Context, Result};
 use ash::vk;
 
+/// # Safety
+/// Same native image/layout contract as `borrow`; all three views borrow the
+/// same original 4:4:4 allocation. Partial errors release already borrowed views.
+pub unsafe fn borrow_444<T: Send + Sync + 'static>(
+    device: &wgpu::Device,
+    image: vk::Image,
+    size: wgpu::Extent3d,
+    ten_bit: bool,
+    owner: std::sync::Arc<T>,
+) -> Result<[wgpu::Texture; 3]> {
+    let plane = |aspect| {
+        let lease = owner.clone();
+        unsafe {
+            borrow(
+                device,
+                image,
+                size,
+                if ten_bit {
+                    wgpu::TextureFormat::R16Unorm
+                } else {
+                    wgpu::TextureFormat::R8Unorm
+                },
+                Some(aspect),
+                Box::new(move || drop(lease)),
+            )
+        }
+    };
+    Ok([
+        plane(vk::ImageAspectFlags::PLANE_0)?,
+        plane(vk::ImageAspectFlags::PLANE_1)?,
+        plane(vk::ImageAspectFlags::PLANE_2)?,
+    ])
+}
+
 /// Sample the decoder's original planes, including layered DPB outputs. The
 /// synthetic Vulkan test calls this exact production view construction path.
 pub fn views(
