@@ -1305,10 +1305,22 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
                 if !frame.is_some_and(|frame| frame.animated) {
                     KillTimer(hwnd, crate::loading_windows::TIMER);
                 }
-                InvalidateRect(hwnd, std::ptr::null(), 0);
+                let mut rect = RECT::default();
+                GetClientRect(hwnd, &mut rect);
+                let tile = crate::loading_windows::region(rect);
+                InvalidateRect(hwnd, &tile, 0);
                 return 0;
             }
             WM_ERASEBKGND => {
+                if s.online
+                    && s.loading
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .frame(std::time::Instant::now())
+                        .is_some()
+                {
+                    return 1; // The complete startup tile is committed by WM_PAINT.
+                }
                 let mut rect = std::mem::zeroed();
                 GetClientRect(hwnd, &mut rect);
                 FillRect(wp as HDC, &rect, GetStockObject(BLACK_BRUSH) as HBRUSH);
@@ -1318,7 +1330,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
             WM_PAINT => {
                 let mut paint: PAINTSTRUCT = std::mem::zeroed();
                 let dc = BeginPaint(hwnd, &mut paint);
-                FillRect(dc, &paint.rcPaint, GetStockObject(BLACK_BRUSH) as HBRUSH);
+                let mut drawn = false;
                 if s.online {
                     let frame = s
                         .loading
@@ -1328,8 +1340,25 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
                     if let Some(frame) = frame {
                         let mut rect = RECT::default();
                         GetClientRect(hwnd, &mut rect);
-                        crate::loading_windows::paint(dc, rect, frame);
+                        let buffered = crate::loading_windows::paint(dc, rect, frame);
+                        drawn = true;
+                        if !buffered && frame.animated {
+                            s.loading
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .disable_animation();
+                            KillTimer(hwnd, crate::loading_windows::TIMER);
+                            crate::event_log::record(
+                                "WARN",
+                                "startup_ui_buffer_unavailable",
+                                serde_json::json!({}),
+                            );
+                            InvalidateRect(hwnd, std::ptr::null(), 0);
+                        }
                     }
+                }
+                if !drawn {
+                    FillRect(dc, &paint.rcPaint, GetStockObject(BLACK_BRUSH) as HBRUSH);
                 }
                 EndPaint(hwnd, &paint);
                 return 0;

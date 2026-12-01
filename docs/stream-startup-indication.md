@@ -81,3 +81,16 @@ A fresh-process regression initializes the standard GDI+ engine first, then
 verifies the startup renderer still draws through its normal-mode fallback.
 Normal-mode operation is a documented Windows backend choice; it does not add
 an application animation worker or change any transport timer.
+
+Windows composes the black background, logo and label in a reusable memory-DC
+tile and copies the completed tile with one BitBlt. Startup WM_ERASEBKGND does
+not clear the visible tile between frames. Animation invalidates only this
+region; the tile is bounded at 640 x 320 pixels, recreated only when its required
+size changes, and released after initial video or window shutdown. This buffer
+contains only local UI artwork/text, never decoded video. No WS_EX_COMPOSITED
+style or extra video copy/conversion is introduced. Allocation/blit failure
+stops animation and schedules one static fallback; it cannot start a repaint
+loop. Offline regressions compare buffered/unbuffered composition across poses
+and resize, verify cache reuse/release and the erase contract.
+
+Memory-DC/BitBlt support: https://learn.microsoft.com/en-us/windows/win32/gdi/memory-device-contexts

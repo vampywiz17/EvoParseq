@@ -8,13 +8,12 @@ use windows_sys::Win32::{
 };
 pub const TIMER: usize = 0x4556;
 
-#[cfg(test)]
 struct Canvas {
     dc: HDC,
     bitmap: HBITMAP,
     old: HGDIOBJ,
+    size: (i32, i32),
 }
-#[cfg(test)]
 impl Canvas {
     unsafe fn new(reference: HDC, width: i32, height: i32) -> Option<Self> {
         let dc = CreateCompatibleDC(reference);
@@ -27,10 +26,19 @@ impl Canvas {
             return None;
         }
         let old = SelectObject(dc, bitmap);
-        Some(Self { dc, bitmap, old })
+        if old.is_null() {
+            DeleteObject(bitmap);
+            DeleteDC(dc);
+            return None;
+        }
+        Some(Self {
+            dc,
+            bitmap,
+            old,
+            size: (width, height),
+        })
     }
 }
-#[cfg(test)]
 impl Drop for Canvas {
     fn drop(&mut self) {
         unsafe {
@@ -46,6 +54,7 @@ impl Drop for Canvas {
 // the documented notification hook on that same loop.
 thread_local! {
     static RENDERER: std::cell::RefCell<Option<Renderer>> = const { std::cell::RefCell::new(None) };
+    static PAINT_CANVAS: std::cell::RefCell<Option<Canvas>> = const { std::cell::RefCell::new(None) };
 }
 pub struct Runtime(std::marker::PhantomData<std::rc::Rc<()>>);
 impl Runtime {
@@ -63,6 +72,7 @@ impl Runtime {
 }
 impl Drop for Runtime {
     fn drop(&mut self) {
+        PAINT_CANVAS.with(|slot| drop(slot.borrow_mut().take()));
         RENDERER.with(|slot| drop(slot.borrow_mut().take()));
     }
 }
@@ -225,6 +235,7 @@ impl Drop for Graphics {
 /// Release the cached branding image after initial video, keeping notification
 /// hook/shutdown paired with the lifetime of the existing UI message loop.
 pub fn video_started() {
+    PAINT_CANVAS.with(|slot| drop(slot.borrow_mut().take()));
     RENDERER.with(|slot| {
         if let Some(renderer) = slot.borrow_mut().as_mut() {
             unsafe {
@@ -256,7 +267,68 @@ unsafe fn logo(dc: HDC, center: [f32; 2], frame: Frame) -> bool {
     }
     drawn
 }
-pub unsafe fn paint(dc: HDC, rect: RECT, frame: Frame) {
+/// Bounded local UI tile: never a decoded-frame surface or whole-screen buffer.
+/// Its full width accommodates every current startup label at the shared font.
+pub fn region(rect: RECT) -> RECT {
+    let x = (rect.left + rect.right) / 2;
+    let y = (rect.top + rect.bottom) / 2;
+    RECT {
+        left: (x - 320).max(rect.left),
+        top: (y - 160).max(rect.top),
+        right: (x + 320).min(rect.right),
+        bottom: (y + 160).min(rect.bottom),
+    }
+}
+/// Compose the black background, smooth logo and text off-screen, then perform
+/// one visible tile blit. Reuse its bounded bitmap until resize/first video/end.
+pub unsafe fn paint(dc: HDC, rect: RECT, frame: Frame) -> bool {
+    let tile = region(rect);
+    let size = (tile.right - tile.left, tile.bottom - tile.top);
+    if size.0 <= 0 || size.1 <= 0 {
+        return true;
+    }
+    let saved = SaveDC(dc);
+    if saved != 0 {
+        ExcludeClipRect(dc, tile.left, tile.top, tile.right, tile.bottom);
+        FillRect(dc, &rect, GetStockObject(BLACK_BRUSH) as HBRUSH);
+        RestoreDC(dc, saved);
+        let committed = PAINT_CANVAS.with(|slot| {
+            let mut cached = slot.borrow_mut();
+            if cached.as_ref().is_none_or(|canvas| canvas.size != size) {
+                *cached = Canvas::new(dc, size.0, size.1);
+            }
+            let Some(canvas) = cached.as_ref() else {
+                return false;
+            };
+            let local = RECT {
+                left: 0,
+                top: 0,
+                right: size.0,
+                bottom: size.1,
+            };
+            FillRect(canvas.dc, &local, GetStockObject(BLACK_BRUSH) as HBRUSH);
+            let layout = RECT {
+                left: rect.left - tile.left,
+                top: rect.top - tile.top,
+                right: rect.right - tile.left,
+                bottom: rect.bottom - tile.top,
+            };
+            contents(canvas.dc, layout, frame);
+            BitBlt(
+                dc, tile.left, tile.top, size.0, size.1, canvas.dc, 0, 0, SRCCOPY,
+            ) != 0
+        });
+        if committed {
+            return true;
+        }
+    }
+    // Allocation/blit failure is cosmetic. The caller stops animation and
+    // schedules one explicit static unavailable message, never a repaint loop.
+    FillRect(dc, &rect, GetStockObject(BLACK_BRUSH) as HBRUSH);
+    contents(dc, rect, frame);
+    false
+}
+unsafe fn contents(dc: HDC, rect: RECT, frame: Frame) {
     let center = [
         (rect.left + rect.right) as f32 / 2.,
         (rect.top + rect.bottom) as f32 / 2.,
@@ -305,6 +377,100 @@ pub unsafe fn paint(dc: HDC, rect: RECT, frame: Frame) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn buffered_tile_matches_complete_composition_and_reuses_bounded_storage() {
+        let _runtime = Runtime::start();
+        unsafe {
+            let screen = GetDC(std::ptr::null_mut());
+            let target = Canvas::new(screen, 900, 700).unwrap();
+            let reference = Canvas::new(screen, 900, 700).unwrap();
+            ReleaseDC(std::ptr::null_mut(), screen);
+            let start = std::time::Instant::now();
+            let loading = stream_loading::Loading::new(start);
+            let mut unavailable = stream_loading::Loading::new(start);
+            unavailable.disable_animation();
+            let frames = [
+                loading.frame(start).unwrap(),
+                loading
+                    .frame(start + std::time::Duration::from_millis(1500))
+                    .unwrap(),
+                loading.frame(start + stream_loading::MAX_WAIT).unwrap(),
+                unavailable.frame(start).unwrap(),
+            ];
+            for (width, height) in [(900, 700), (400, 240)] {
+                let rect = RECT {
+                    left: 0,
+                    top: 0,
+                    right: width,
+                    bottom: height,
+                };
+                let mut cached = None;
+                for frame in frames {
+                    FillRect(reference.dc, &rect, GetStockObject(BLACK_BRUSH) as HBRUSH);
+                    contents(reference.dc, rect, frame);
+                    assert!(paint(target.dc, rect, frame));
+                    for y in (0..height).step_by(8) {
+                        for x in (0..width).step_by(8) {
+                            let expected = GetPixel(reference.dc, x, y);
+                            let actual = GetPixel(target.dc, x, y);
+                            for shift in [0, 8, 16] {
+                                assert!(
+                                    ((expected >> shift) & 255).abs_diff((actual >> shift) & 255)
+                                        <= 2,
+                                    "Buffered composition differs at ({x},{y})"
+                                );
+                            }
+                        }
+                    }
+                    let (bitmap, size) = PAINT_CANVAS.with(|slot| {
+                        let borrow = slot.borrow();
+                        let canvas = borrow.as_ref().unwrap();
+                        (canvas.bitmap as usize, canvas.size)
+                    });
+                    assert!(size.0 <= 640 && size.1 <= 320);
+                    if let Some(previous) = cached {
+                        assert_eq!(bitmap, previous);
+                    }
+                    cached = Some(bitmap);
+                }
+            }
+            SetPixelV(target.dc, 5, 5, 0x0000ff);
+            assert!(paint(target.dc, RECT::default(), frames[0]));
+            assert_eq!(GetPixel(target.dc, 5, 5), 0x0000ff);
+            video_started();
+            assert!(PAINT_CANVAS.with(|slot| slot.borrow().is_none()));
+        }
+    }
+    #[test]
+    fn startup_erase_keeps_the_previous_frame_visible_until_composition() {
+        struct Close(std::sync::Arc<crate::window::Window>);
+        impl Drop for Close {
+            fn drop(&mut self) {
+                self.0.close();
+            }
+        }
+        let window = crate::window::Window::create_native().unwrap();
+        let _close = Close(window.clone());
+        unsafe {
+            // Only a private synthetic logo canvas is read, never the desktop.
+            let screen = GetDC(std::ptr::null_mut());
+            let canvas = Canvas::new(screen, 8, 8).unwrap();
+            ReleaseDC(std::ptr::null_mut(), screen);
+            SetPixelV(canvas.dc, 4, 4, 0x0000ff);
+            assert_eq!(
+                SendMessageW(window.handle(), WM_ERASEBKGND, canvas.dc as usize, 0),
+                1
+            );
+            assert_eq!(
+                GetPixel(canvas.dc, 4, 4),
+                0x0000ff,
+                "Erase must not flash black between startup frames"
+            );
+            window.request_stop();
+            SendMessageW(window.handle(), WM_ERASEBKGND, canvas.dc as usize, 0);
+            assert_eq!(GetPixel(canvas.dc, 4, 4), 0);
+        }
+    }
     #[test]
     fn existing_default_notification_engine_is_supported() {
         // A fresh test process establishes the default engine first, independent
@@ -396,7 +562,7 @@ mod tests {
                     .frame(start + std::time::Duration::from_millis(elapsed))
                     .unwrap();
                 assert!(logo(canvas.dc, [240., 200.], frame));
-                paint(canvas.dc, rect, frame);
+                assert!(paint(canvas.dc, rect, frame));
                 assert_eq!(GetPixel(canvas.dc, 20, 20), 0);
                 let mut colored = 0;
                 let mut signature = 0u64;
