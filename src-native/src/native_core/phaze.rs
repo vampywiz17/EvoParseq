@@ -524,6 +524,11 @@ impl evoparseq_host_interop::Sink for View {
     fn stage(&mut self, stage: &'static str) {
         if stage == "dtls_authenticated" {
             self.authenticated = true;
+            self.route = if self.carrier == "direct UDP" {
+                "Direct"
+            } else {
+                "TURN"
+            };
             crate::event_log::record(
                 "INFO",
                 "phaze_route_selected",
@@ -1014,14 +1019,13 @@ async fn connect(
     manager: &Manager,
     view: &mut View,
 ) -> Result<()> {
-    if !manager.view().0.force_relay {
-        return evoparseq_host_interop::connect(remote, peer, view).await;
-    }
-    interop_session::connect_relay(
+    let settings = manager.view().0;
+    interop_session::connect_route(
         remote,
         peer,
         view,
-        manager.resolve_configuration().await?.ice_servers,
+        settings.phaze_route(),
+        || manager.resolve_settings(&settings),
         || {
             rustls_native_certs::load_native_certs()
                 .certs
@@ -1029,11 +1033,10 @@ async fn connect(
                 .map(|cert| cert.as_ref().to_vec())
                 .collect()
         },
-        |view, name, allocated| {
+        |view, name, _allocated| {
             view.carrier = name;
-            if allocated {
-                view.route = "TURN";
-            }
+            view.route = "Unknown";
+            view.authenticated = false;
         },
     )
     .await

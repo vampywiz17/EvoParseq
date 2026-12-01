@@ -166,6 +166,9 @@ pub struct Settings {
     pub extra: BTreeMap<String, serde_json::Value>,
 }
 impl Settings {
+    pub fn phaze_route(&self) -> evoparseq_host_interop::route::Mode {
+        evoparseq_host_interop::route::Mode::from_flags(self.stun_only, self.force_relay)
+    }
     pub fn ai_upscale_quality(&self, vendor: Option<u32>) -> u8 {
         if cfg!(feature = "vendor-video")
             && vendor == Some(0x8086)
@@ -576,7 +579,7 @@ impl Manager {
             ..Default::default()
         })
     }
-    async fn resolve_settings(&self, settings: &Settings) -> Result<Vec<RTCIceServer>> {
+    pub(crate) async fn resolve_settings(&self, settings: &Settings) -> Result<Vec<RTCIceServer>> {
         use sha2::{Digest, Sha256};
         settings.validate()?;
         if settings.stun_only || settings.provider == "custom" {
@@ -1127,11 +1130,7 @@ pub enum RouteMode {
 }
 impl RouteMode {
     pub const ALL: [Self; 3] = [Self::Automatic, Self::DirectOnly, Self::ForceRelay];
-    pub const LABELS: [&'static str; 3] = [
-        "Automatic (direct or TURN)",
-        "Direct only (STUN / LAN / VPN)",
-        "Force TURN relay",
-    ];
+    pub const LABELS: [&'static str; 3] = evoparseq_host_interop::route::Mode::LABELS;
     pub fn current(s: &Settings) -> Self {
         if s.stun_only {
             Self::DirectOnly

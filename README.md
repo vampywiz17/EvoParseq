@@ -251,7 +251,7 @@ active routes in **Connection stats**.
 | Service | Routing behavior |
 | --- | --- |
 | Parsec | WebRTC or lowlat can use the configured TURN service. Enable **Force TURN relay** to require a relay. |
-| Phaze | Direct UDP by default. Select **Force TURN relay** to use TURN. A failed forced relay ends the connection attempt. |
+| Phaze | **Automatic** tries direct UDP, then configured TURN if initial candidate probing fails. **Direct only** and **Force TURN relay** remain explicit choices. See [Phaze automatic route](docs/phaze-automatic-route.md). |
 
 ### Set up Cloudflare Realtime TURN
 

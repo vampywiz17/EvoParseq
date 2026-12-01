@@ -10,6 +10,7 @@ pub mod display_layout;
 pub mod display_refresh;
 mod input;
 mod parallel_display_probe;
+pub mod route;
 mod transport;
 pub mod turn;
 mod usb_hid;

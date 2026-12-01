@@ -54,11 +54,6 @@ pub fn run(request: Request, stop: &AtomicBool, status: &Mutex<Value>) -> Result
     );
     let network = crate::network::current();
     let result = account::phaze_runtime(async {
-        let servers = if network.force_relay {
-            Some(network.servers().await?)
-        } else {
-            None
-        };
         let stopped = async {
             while !stop.load(Ordering::Acquire) {
                 tokio::time::sleep(Duration::from_millis(50)).await;
@@ -67,7 +62,7 @@ pub fn run(request: Request, stop: &AtomicBool, status: &Mutex<Value>) -> Result
         };
         tokio::select! {
             biased;
-            result = client.connect(session.token(), &peer, servers, Vec::new) => result,
+            result = client.connect(session.token(), &peer, network.phaze_route(), || network.servers(), Vec::new) => result,
             result = stopped => result,
         }
     });

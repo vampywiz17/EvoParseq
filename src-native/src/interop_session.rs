@@ -331,6 +331,181 @@ impl PhazePeers {
     }
 }
 
+pub const ROUTE_HELP: &str = "Automatic: direct UDP, then TURN if probing fails.\nDirect only never uses TURN. Next connection.";
+pub const ROUTE_NOTICE: &str =
+    "Phaze: Automatic tries direct UDP, then configured TURN. No live route switching.";
+pub const PROVIDER_HELP: &str = "Used by Automatic fallback and Force TURN relay.\nThe host-facing relay connection remains UDP.";
+
+#[cfg(all(test, not(target_os = "android")))]
+mod route_tests {
+    use super::*;
+    use evoparseq_host_interop::{
+        route::{Connector as _, Mode},
+        AudioCodec, ClientControl, InputBatch, Output, Sink,
+    };
+    use std::cell::Cell;
+    #[derive(Default)]
+    struct Recorder {
+        stages: Vec<&'static str>,
+        carrier: Option<&'static str>,
+    }
+    impl Sink for Recorder {
+        fn stage(&mut self, stage: &'static str) {
+            self.stages.push(stage);
+        }
+        fn outputs(&mut self, _: &[Output]) {
+            panic!("no established session");
+        }
+        fn video(&mut self, _: &[u8], _: bool) -> Result<()> {
+            panic!("no video");
+        }
+        fn audio(&mut self, _: &[i16], _: AudioCodec, _: usize) -> Result<()> {
+            panic!("no audio");
+        }
+        fn poll(
+            &mut self,
+            _: Option<u32>,
+            _: &mut InputBatch,
+            _: &mut Vec<ClientControl>,
+        ) -> Result<bool> {
+            panic!("no input");
+        }
+    }
+    #[tokio::test]
+    async fn direct_validation_does_not_resolve_relay_credentials() -> Result<()> {
+        let remote = evoparseq_host_interop::Session::from_token("offline-fixture")?;
+        for mode in [Mode::Automatic, Mode::DirectOnly] {
+            let mut sink = Recorder::default();
+            let result = connect_route(
+                &remote,
+                "",
+                &mut sink,
+                mode,
+                || async { panic!("direct validation must not provision TURN") },
+                || panic!("TLS roots are lazy"),
+                |sink, carrier, _| sink.carrier = Some(carrier),
+            )
+            .await;
+            assert!(result
+                .unwrap_err()
+                .to_string()
+                .contains("Invalid Phaze host"));
+            assert_eq!(sink.carrier, Some("direct UDP"));
+        }
+        Ok(())
+    }
+    #[tokio::test]
+    async fn relay_provisioning_runs_once_and_preserves_no_server_errors() -> Result<()> {
+        let remote = evoparseq_host_interop::Session::from_token("offline-fixture")?;
+        let calls = Cell::new(0);
+        let mut sink = Recorder::default();
+        let error = connect_route(
+            &remote,
+            "",
+            &mut sink,
+            Mode::ForceRelay,
+            || {
+                calls.set(calls.get() + 1);
+                async { Ok(Vec::new()) }
+            },
+            || panic!("no TLS allocation"),
+            |_, _, _| panic!("no carrier allocated"),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("No configured TURN server"));
+        assert_eq!(calls.get(), 1);
+        assert!(sink.stages.is_empty());
+        let mut connector = RouteConnector {
+            remote: &remote,
+            peer: "",
+            sink: &mut sink,
+            mode: Mode::Automatic,
+            resolve: || async { anyhow::bail!("fixture credential error") },
+            roots: Vec::new,
+            set_carrier: |_: &mut Recorder, _, _| {},
+        };
+        assert!(connector
+            .relay()
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("fixture credential error"));
+        assert_eq!(sink.stages, ["automatic_turn_fallback"]);
+        Ok(())
+    }
+}
+
+/// All platforms share the initial route decision and lazy relay provisioning.
+pub async fn connect_route<S, F, Fut, R, C>(
+    remote: &evoparseq_host_interop::Session,
+    peer: &str,
+    sink: &mut S,
+    mode: evoparseq_host_interop::route::Mode,
+    resolve: F,
+    roots: R,
+    set_carrier: C,
+) -> Result<()>
+where
+    S: evoparseq_host_interop::Sink,
+    F: Fn() -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<webrtc::ice_transport::ice_server::RTCIceServer>>>,
+    R: Fn() -> Vec<Vec<u8>>,
+    C: Fn(&mut S, &'static str, bool),
+{
+    evoparseq_host_interop::route::connect(
+        mode,
+        &mut RouteConnector {
+            remote,
+            peer,
+            sink,
+            mode,
+            resolve,
+            roots,
+            set_carrier,
+        },
+    )
+    .await
+}
+
+struct RouteConnector<'a, S, F, R, C> {
+    remote: &'a evoparseq_host_interop::Session,
+    peer: &'a str,
+    sink: &'a mut S,
+    mode: evoparseq_host_interop::route::Mode,
+    resolve: F,
+    roots: R,
+    set_carrier: C,
+}
+impl<S, F, Fut, R, C> evoparseq_host_interop::route::Connector for RouteConnector<'_, S, F, R, C>
+where
+    S: evoparseq_host_interop::Sink,
+    F: Fn() -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<webrtc::ice_transport::ice_server::RTCIceServer>>>,
+    R: Fn() -> Vec<Vec<u8>>,
+    C: Fn(&mut S, &'static str, bool),
+{
+    async fn direct(&mut self) -> Result<()> {
+        (self.set_carrier)(self.sink, "direct UDP", false);
+        evoparseq_host_interop::connect(self.remote, self.peer, self.sink).await
+    }
+    async fn relay(&mut self) -> Result<()> {
+        if self.mode == evoparseq_host_interop::route::Mode::Automatic {
+            self.sink.stage("automatic_turn_fallback");
+        }
+        let servers = (self.resolve)().await?;
+        connect_relay(
+            self.remote,
+            self.peer,
+            self.sink,
+            servers,
+            &self.roots,
+            &self.set_carrier,
+        )
+        .await
+    }
+}
+
 /// Try configured relay servers in order. Once allocated, the Phaze session
 /// uses that relay exclusively. The platform supplies its optional TLS roots.
 pub async fn connect_relay<S: evoparseq_host_interop::Sink>(

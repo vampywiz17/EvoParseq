@@ -59,11 +59,6 @@ pub fn run(
     )
     .with_hid_devices(saved.phaze_input_mode.devices());
     let result = account::phaze_runtime(async {
-        let servers = if saved.force_relay {
-            Some(manager.resolve_configuration().await?.ice_servers)
-        } else {
-            None
-        };
         let stopped = async {
             while !playback.stopped() {
                 tokio::time::sleep(Duration::from_millis(50)).await;
@@ -72,7 +67,7 @@ pub fn run(
         };
         tokio::select! {
             biased;
-            result = client.connect(account.token(), peer, servers, || {
+            result = client.connect(account.token(), peer, saved.phaze_route(), || manager.resolve_settings(&saved), || {
                 rustls_native_certs::load_native_certs()
                     .certs.into_iter().map(|cert| cert.as_ref().to_vec()).collect()
             }) => result,

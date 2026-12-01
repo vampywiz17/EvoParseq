@@ -67,11 +67,7 @@ pub mod desktop {
 
 pub mod settings {
     pub const PHAZE_AUDIO_FORMATS: [&str; 2] = ["AAC-LC", "Uncompressed PCM"];
-    pub const PHAZE_ROUTES: [&str; 3] = [
-        "Direct UDP (default)",
-        "Direct UDP (LAN / VPN)",
-        "Force TURN relay",
-    ];
+    pub const PHAZE_ROUTES: [&str; 3] = crate::connection_settings::RouteMode::LABELS;
     /// Compact the service's Network page when Parsec-only rows are absent.
     pub fn phaze_network_y(y: i32, transport_extra: i32) -> i32 {
         if y >= 938 + transport_extra {
