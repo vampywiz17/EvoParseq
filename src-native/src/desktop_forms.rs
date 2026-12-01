@@ -238,7 +238,7 @@ pub const VIDEO_PRESENTATION: SettingRow = SettingRow {
     group: 0,
     label: "Video presentation",
     help: if cfg!(target_os = "linux") {
-        "Vulkan renders original NV12/P010 decoder surfaces.\nA color-conversion pass is required; Zero copy is unavailable."
+        "Vulkan renders original decoder surfaces.\nA color-conversion pass is required; Zero copy is unavailable."
     } else {
         "HEVC 4:2:0: NV12 (8-bit) or P010 (10-bit).\nRequires driver support; otherwise MF. Reconnect after changing."
     },
@@ -462,7 +462,7 @@ pub struct VideoCapabilities {
 }
 
 pub const VIDEO_CAPABILITIES: VideoCapabilities = VideoCapabilities {
-    full_chroma: cfg!(windows),
+    full_chroma: cfg!(any(windows, target_os = "linux")),
     original_surfaces: cfg!(windows),
 };
 

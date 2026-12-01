@@ -971,6 +971,33 @@ fn linux_hevc_444_native_sps_keeps_full_chroma_profile_depth_and_crop() {
 }
 
 #[test]
+fn linux_chroma_selection_reaches_additional_outputs_for_both_protocols() {
+    use std::sync::{Arc, atomic::Ordering};
+    for full in [false, true] {
+        let displays = Arc::new(display_routes::Displays::default());
+        displays.hevc.store(true, Ordering::Release);
+        displays.ten_bit.store(true, Ordering::Release);
+        displays.full_chroma.store(full, Ordering::Release);
+        assert_eq!(displays.flags(), 8 | 1 | 16 | if full { 2 } else { 0 });
+        let ctx = eframe::egui::Context::default();
+        displays.open(1, &ctx).unwrap();
+        let parsec = displays.get(1).unwrap();
+        assert!(parsec.playback.hevc());
+        assert!(parsec.playback.ten_bit());
+        assert_eq!(parsec.playback.full_chroma(), full);
+        displays.ten_bit.store(false, Ordering::Release);
+        displays.open_phaze(2, 77, &ctx, true).unwrap();
+        let phaze = displays.get(2).unwrap();
+        assert_eq!(phaze.phaze_output, Some(77));
+        assert!(phaze.playback.hevc());
+        assert!(!phaze.playback.ten_bit());
+        assert_eq!(phaze.playback.full_chroma(), full);
+        displays.close(1);
+        displays.close(2);
+    }
+}
+
+#[test]
 fn linux_large_hevc_access_unit_uses_video_budget_without_growing_the_queue() {
     let playback = playback::Playback::new(eframe::egui::Context::default());
     let fixture = include_bytes!("data/hevc-main10-lowlat-8-frames.bin");
