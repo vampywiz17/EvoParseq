@@ -45,57 +45,7 @@ struct Frame {
 impl Decoder {
     pub fn new(context: Arc<Context>, format: wgpu::TextureFormat) -> Self {
         let device = &context.device;
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("Original NV12 planes"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 3,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 4,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-            ],
-        });
+        let layout = crate::video_planes::layout(device);
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("H.264 presentation"),
             bind_group_layouts: &[&layout],
@@ -323,16 +273,15 @@ impl Decoder {
             };
             for surface in 0..count {
                 let [y, uv, v] = session.views(surface);
-                let values = [
-                    visible.0 as f32 / session.size.0 as f32,
-                    visible.1 as f32 / session.size.1 as f32,
-                    (crop[0] * session.format().crop_unit()) as f32 / session.size.0 as f32,
-                    (crop[2] * session.format().crop_unit()) as f32 / session.size.1 as f32,
-                    if full_range { 1.0 } else { 0.0 },
-                    if self.srgb { 1.0 } else { 0.0 },
-                    f32::from(rotation),
-                    f32::from(u8::from(session.ten_bit) | (u8::from(session.full_chroma) << 1)),
-                ];
+                let values = crate::video_layout::presentation(
+                    session.format(),
+                    session.size,
+                    visible,
+                    crop,
+                    full_range,
+                    self.srgb,
+                    rotation,
+                );
                 use wgpu::util::DeviceExt;
                 let constants: Vec<u8> = values
                     .iter()
@@ -346,35 +295,13 @@ impl Decoder {
                             contents: &constants,
                             usage: wgpu::BufferUsages::UNIFORM,
                         });
-                let bindings = self
-                    .context
-                    .device
-                    .create_bind_group(&wgpu::BindGroupDescriptor {
-                        label: Some("Original decoder output"),
-                        layout: &self.layout,
-                        entries: &[
-                            wgpu::BindGroupEntry {
-                                binding: 0,
-                                resource: wgpu::BindingResource::TextureView(&y),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 1,
-                                resource: wgpu::BindingResource::TextureView(&uv),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 2,
-                                resource: wgpu::BindingResource::Sampler(&self.sampler),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 3,
-                                resource: uniform.as_entire_binding(),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 4,
-                                resource: wgpu::BindingResource::TextureView(&v),
-                            },
-                        ],
-                    });
+                let bindings = crate::video_planes::bindings(
+                    &self.context.device,
+                    &self.layout,
+                    [&y, &uv, &v],
+                    &self.sampler,
+                    &uniform,
+                );
                 self.frames.push(Arc::new(Frame {
                     pipeline: self.pipeline.clone(),
                     bindings,

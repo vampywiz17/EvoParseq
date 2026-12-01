@@ -44,8 +44,10 @@ response tests, not evidence that a physical GPU supports a profile.
 The required Linux coverage job also runs an isolated Mesa software-Vulkan test
 which fills synthetic multi-planar images, imports their original plane views,
 renders through the production shader and reads back only the synthetic output.
-It checks 8/10-bit normalization, plane order, array layer selection and resource
-retirement. This does not establish hardware video decode on an NVIDIA GPU.
+It uses the production binding layout, plane bindings and shader uniforms, and
+checks 8/10-bit normalization, plane order, array layer selection and resource
+retirement. Separate settings tests cover crop units, range and orientation.
+This does not establish hardware video decode on an NVIDIA GPU.
 
 For live testing, use a driver/GPU reporting the requested profile in the Linux
 capability diagnostic. Select HEVC and Prefer 4:4:4, reconnect to each host

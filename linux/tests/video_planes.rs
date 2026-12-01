@@ -1,6 +1,8 @@
 //! Offline synthetic image readback only. No stream, credentials or user pixels.
 #[path = "../../src-native/src/video_format.rs"]
 mod video_format;
+#[path = "../src/video_layout.rs"]
+mod video_layout;
 #[path = "../src/video_planes.rs"]
 mod video_planes;
 use ash::vk;
@@ -317,9 +319,15 @@ unsafe fn exercise(device: &wgpu::Device, queue: &wgpu::Queue, ten_bit: bool) {
         label: Some("Production YUV shader, synthetic inputs"),
         source: wgpu::ShaderSource::Wgsl(include_str!("../src/video_vulkan/present.wgsl").into()),
     });
+    let layout = video_planes::layout(device);
+    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: None,
+        bind_group_layouts: &[&layout],
+        push_constant_ranges: &[],
+    });
     let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: None,
-        layout: None,
+        layout: Some(&pipeline_layout),
         vertex: wgpu::VertexState {
             module: &shader,
             entry_point: Some("vertex"),
@@ -342,7 +350,18 @@ unsafe fn exercise(device: &wgpu::Device, queue: &wgpu::Queue, ten_bit: bool) {
         multiview: None,
         cache: None,
     });
-    let values = [1f32, 1., 0., 0., 1., 0., 0., if ten_bit { 3. } else { 2. }];
+    let values = video_layout::presentation(
+        video_format::Format {
+            full_chroma: true,
+            ten_bit,
+        },
+        (4, 4),
+        (4, 4),
+        [0; 4],
+        true,
+        false,
+        0,
+    );
     let constants: Vec<_> = values.into_iter().flat_map(f32::to_ne_bytes).collect();
     let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: None,
@@ -350,32 +369,7 @@ unsafe fn exercise(device: &wgpu::Device, queue: &wgpu::Queue, ten_bit: bool) {
         usage: wgpu::BufferUsages::UNIFORM,
     });
     let sampler = device.create_sampler(&Default::default());
-    let bindings = device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: None,
-        layout: &pipeline.get_bind_group_layout(0),
-        entries: &[
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: wgpu::BindingResource::TextureView(&views[0]),
-            },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: wgpu::BindingResource::TextureView(&views[1]),
-            },
-            wgpu::BindGroupEntry {
-                binding: 2,
-                resource: wgpu::BindingResource::Sampler(&sampler),
-            },
-            wgpu::BindGroupEntry {
-                binding: 3,
-                resource: uniform.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 4,
-                resource: wgpu::BindingResource::TextureView(&views[2]),
-            },
-        ],
-    });
+    let bindings = video_planes::bindings(device, &layout, views.each_ref(), &sampler, &uniform);
     let output = device.create_texture(&wgpu::TextureDescriptor {
         label: None,
         size: wgpu::Extent3d {
