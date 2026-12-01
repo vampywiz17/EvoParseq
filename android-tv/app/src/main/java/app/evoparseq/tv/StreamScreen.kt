@@ -132,7 +132,7 @@ internal fun StreamScreen(model: TvModel, host: Host, close: () -> Unit) {
                 })
             }
         }, update = { view -> timing.apply(view.holder.surface, frameRateHint) })
-        status?.optJSONObject("loading")?.let { loading ->
+        status?.optJSONObject("loading")?.takeIf { model.lastStreamStopReason.isEmpty() }?.let { loading ->
             Image(painterResource(R.drawable.evoparseq_symbol), null,
                 Modifier.align(Alignment.Center).size(loading.optDouble("size").toFloat().dp)
                     .graphicsLayer {
