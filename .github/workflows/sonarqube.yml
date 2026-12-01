@@ -208,11 +208,11 @@ jobs:
           echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
       - name: Measure Linux parsing, capabilities, lifecycle and actual plane sampling
         run: |
-          cargo llvm-cov --locked --manifest-path linux/Cargo.toml --dep-coverage wgpu-hal --no-report --bin evoparseq-linux -- linux_ --test-threads=1
-          cargo llvm-cov --locked --manifest-path linux/Cargo.toml --dep-coverage wgpu-hal --no-report --test video_contract -- --test-threads=1
-          cargo llvm-cov --locked --manifest-path linux/Cargo.toml --dep-coverage wgpu-hal --no-report --test video_planes -- --ignored --test-threads=1
+          cargo llvm-cov --locked --manifest-path linux/Cargo.toml --target x86_64-unknown-linux-gnu --dep-coverage wgpu-hal --no-report --bin evoparseq-linux -- linux_ --test-threads=1
+          cargo llvm-cov --locked --manifest-path linux/Cargo.toml --target x86_64-unknown-linux-gnu --dep-coverage wgpu-hal --no-report --test video_contract -- --test-threads=1
+          cargo llvm-cov --locked --manifest-path linux/Cargo.toml --target x86_64-unknown-linux-gnu --dep-coverage wgpu-hal --no-report --test video_planes -- --ignored --test-threads=1
           mkdir -p coverage
-          cargo llvm-cov report --manifest-path linux/Cargo.toml --lcov --output-path coverage/linux-raw.info
+          cargo llvm-cov report --manifest-path linux/Cargo.toml --target x86_64-unknown-linux-gnu --lcov --output-path coverage/linux-raw.info
           python3 - <<'PY'
           from pathlib import Path
           root = str(Path.cwd()) + '/'
