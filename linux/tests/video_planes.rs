@@ -22,6 +22,20 @@ impl Drop for Image {
     }
 }
 
+struct Upload {
+    raw: ash::Device,
+    buffer: vk::Buffer,
+    memory: vk::DeviceMemory,
+}
+impl Drop for Upload {
+    fn drop(&mut self) {
+        unsafe {
+            self.raw.destroy_buffer(self.buffer, None);
+            self.raw.free_memory(self.memory, None);
+        }
+    }
+}
+
 #[test]
 #[ignore = "required separately in CI with the isolated Mesa software Vulkan driver"]
 fn linux_original_444_planes_render_the_shared_shader_without_an_intermediate_image() {
@@ -134,13 +148,58 @@ unsafe fn exercise(device: &wgpu::Device, queue: &wgpu::Queue, ten_bit: bool) {
             }
         }
     }
-    let input = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("Synthetic offline YUV"),
-        contents: &bytes,
-        usage: wgpu::BufferUsages::COPY_SRC,
-    });
-    let native_input = unsafe { input.as_hal::<wgpu::hal::api::Vulkan>() }.unwrap();
-    let buffer = unsafe { native_input.raw_handle() };
+    // The pinned HAL has no public raw-buffer accessor. Keep this synthetic
+    // upload entirely in documented Vulkan APIs instead of exposing internals.
+    let buffer = unsafe {
+        raw.create_buffer(
+            &vk::BufferCreateInfo::default()
+                .size(bytes.len() as u64)
+                .usage(vk::BufferUsageFlags::TRANSFER_SRC),
+            None,
+        )
+    }
+    .unwrap();
+    let mut native_input = Upload {
+        raw: raw.clone(),
+        buffer,
+        memory: vk::DeviceMemory::null(),
+    };
+    let requirement = unsafe { raw.get_buffer_memory_requirements(buffer) };
+    let index = properties
+        .memory_types_as_slice()
+        .iter()
+        .enumerate()
+        .find(|(i, m)| {
+            requirement.memory_type_bits & (1 << i) != 0
+                && m.property_flags.contains(
+                    vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+                )
+        })
+        .unwrap()
+        .0 as u32;
+    native_input.memory = unsafe {
+        raw.allocate_memory(
+            &vk::MemoryAllocateInfo::default()
+                .allocation_size(requirement.size)
+                .memory_type_index(index),
+            None,
+        )
+    }
+    .unwrap();
+    unsafe {
+        raw.bind_buffer_memory(buffer, native_input.memory, 0)
+            .unwrap();
+        let mapped = raw
+            .map_memory(
+                native_input.memory,
+                0,
+                bytes.len() as u64,
+                vk::MemoryMapFlags::empty(),
+            )
+            .unwrap();
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), mapped.cast(), bytes.len());
+        raw.unmap_memory(native_input.memory);
+    }
     let pool = unsafe {
         raw.create_command_pool(
             &vk::CommandPoolCreateInfo::default().queue_family_index(family),

@@ -1,4 +1,4 @@
-//! Read-only Vulkan image borrowing. No allocation, conversion or pixel copy.
+//! Read-only Vulkan image borrowing. No pixel allocation, conversion or copy.
 use anyhow::{Context, Result};
 use ash::vk;
 
