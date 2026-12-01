@@ -331,7 +331,7 @@ impl PhazePeers {
     }
 }
 
-pub const ROUTE_HELP: &str = "Automatic tries direct UDP, then configured TURN if direct probing fails.\nDirect only never uses TURN; changes apply to the next connection.";
+pub const ROUTE_HELP: &str = "Automatic: direct UDP, then TURN if probing fails.\nDirect only never uses TURN. Next connection.";
 pub const ROUTE_NOTICE: &str =
     "Phaze: Automatic tries direct UDP, then configured TURN. No live route switching.";
 pub const PROVIDER_HELP: &str = "Used by Automatic fallback and Force TURN relay.\nThe host-facing relay connection remains UDP.";
