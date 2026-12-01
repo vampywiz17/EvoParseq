@@ -2,7 +2,9 @@
 
 Network / Connection route now uses the same three shared Rust labels as Parsec:
 Automatic (direct or TURN), Direct only (STUN / LAN / VPN), and Force TURN relay.
-The saved `stun_only` and `force_relay` flags and their precedence are unchanged.
+The saved `stun_only` and `force_relay` flags keep their existing meanings.
+Conflicting flags retain Force TURN's fail-closed validation; they cannot permit
+a direct connection.
 The old Phaze default entry becomes a real Automatic mode; explicit direct-only
 and forced-relay settings keep their meaning.
 

@@ -14,10 +14,12 @@ impl Mode {
         "Force TURN relay",
     ];
     pub fn from_flags(direct_only: bool, force_relay: bool) -> Self {
-        if direct_only {
-            Self::DirectOnly
-        } else if force_relay {
+        // A contradictory saved direct-only flag must not bypass Force TURN's
+        // existing validation and accidentally permit a direct connection.
+        if force_relay {
             Self::ForceRelay
+        } else if direct_only {
+            Self::DirectOnly
         } else {
             Self::Automatic
         }
@@ -137,11 +139,11 @@ mod tests {
         assert_eq!(f.calls, ["direct", "relay"]);
     }
     #[test]
-    fn persisted_flags_keep_direct_only_precedence_and_existing_label_order() {
+    fn persisted_flags_keep_explicit_modes_and_fail_closed_on_conflicts() {
         assert_eq!(Mode::from_flags(false, false), Mode::Automatic);
         assert_eq!(Mode::from_flags(true, false), Mode::DirectOnly);
         assert_eq!(Mode::from_flags(false, true), Mode::ForceRelay);
-        assert_eq!(Mode::from_flags(true, true), Mode::DirectOnly);
+        assert_eq!(Mode::from_flags(true, true), Mode::ForceRelay);
         assert_eq!(Mode::LABELS.len(), 3);
         assert_eq!(unreachable().to_string(), "fixture candidate timeout");
     }
