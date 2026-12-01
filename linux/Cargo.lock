@@ -1440,7 +1440,7 @@ dependencies = [
 
 [[package]]
 name = "evoparseq-linux"
-version = "0.9.9-dev.2"
+version = "0.9.9-dev.3"
 dependencies = [
  "anyhow",
  "ash",
@@ -1453,6 +1453,7 @@ dependencies = [
  "evoparseq-socket-qos",
  "futures-util",
  "getrandom 0.3.4",
+ "image",
  "libc",
  "libopus_sys",
  "log",
