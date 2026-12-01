@@ -92,9 +92,6 @@ version = "1.6"
 [dependencies.rand]
 version = "0.9"
 
-[dependencies.rand_core]
-version = "0.6"
-
 [dependencies.rcgen]
 version = "0.13"
 
@@ -148,8 +145,8 @@ default-features = false
 package = "webrtc-util"
 
 [dependencies.x25519-dalek]
-version = "2"
-features = ["static_secrets"]
+version = "3"
+features = ["static_secrets", "getrandom"]
 
 [dependencies.x509-parser]
 version = "0.16"
