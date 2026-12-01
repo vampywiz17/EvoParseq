@@ -1822,10 +1822,11 @@ mod tests {
         let window = Window::create_native().unwrap();
         let _close = Close(window.clone());
         let now = std::time::Instant::now();
+        assert!(window.loading.lock().unwrap().frame(now).unwrap().animated,
+            "A normal new stream window must initialize its startup graphics; see the API-stage diagnostic");
         unsafe {
             let hwnd = window.handle();
-            // The UI thread may already have retired the startup timer when
-            // animation is unavailable; seed an active fixture and re-arm it.
+            // Timer lifecycle is exercised with an explicitly active fixture.
             *window.loading.lock().unwrap() = crate::stream_loading::Loading::new(now);
             assert_eq!(SendMessageW(hwnd, WM_CREATE, 0, 0), 0);
             SendMessageW(hwnd, WM_TIMER, crate::loading_windows::TIMER, 0);

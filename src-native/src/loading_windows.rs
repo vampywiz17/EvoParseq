@@ -74,6 +74,16 @@ struct Renderer {
     size: (u32, u32),
 }
 impl Renderer {
+    fn unavailable(stage: &'static str, status: i32) -> Option<Self> {
+        crate::event_log::record(
+            "WARN",
+            "startup_logo_renderer_unavailable",
+            serde_json::json!({"stage":stage,"status":status}),
+        );
+        #[cfg(test)]
+        eprintln!("Startup graphics unavailable: {stage}, status {status}");
+        None
+    }
     unsafe fn new() -> Option<Self> {
         let input = gdip::GdiplusStartupInput {
             GdiplusVersion: 1,
@@ -83,13 +93,15 @@ impl Renderer {
         };
         let mut token = 0;
         let mut output = gdip::GdiplusStartupOutput::default();
-        if gdip::GdiplusStartup(&mut token, &input, &mut output) != gdip::Ok {
-            return None;
+        let status = gdip::GdiplusStartup(&mut token, &input, &mut output);
+        if status != gdip::Ok {
+            return Self::unavailable("startup", status);
         }
         let mut hook = 0;
-        if gdip::GdiplusNotificationHook(&mut hook) != gdip::Ok {
+        let status = gdip::GdiplusNotificationHook(&mut hook);
+        if status != gdip::Ok {
             gdip::GdiplusShutdown(token);
-            return None;
+            return Self::unavailable("notification_hook", status);
         }
         let mut renderer = Self {
             token,
@@ -110,8 +122,9 @@ impl Renderer {
             0,
         ) as HICON;
         let mut bitmap = std::ptr::null_mut();
-        if gdip::GdipCreateBitmapFromHICON(renderer.icon, &mut bitmap) != gdip::Ok {
-            return None;
+        let status = gdip::GdipCreateBitmapFromHICON(renderer.icon, &mut bitmap);
+        if status != gdip::Ok {
+            return Self::unavailable("icon_bitmap", status);
         }
         renderer.image = bitmap.cast();
         if gdip::GdipGetImageWidth(renderer.image, &mut renderer.size.0) != gdip::Ok
@@ -119,7 +132,7 @@ impl Renderer {
             || renderer.size.0 == 0
             || renderer.size.1 == 0
         {
-            return None;
+            return Self::unavailable("image_dimensions", -1);
         }
         Some(renderer)
     }
