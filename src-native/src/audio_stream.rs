@@ -189,13 +189,13 @@ pub struct NativeReceiver {
 }
 
 /// Input for audio that the session protocol already decoded.
-#[cfg(not(windows))]
+#[cfg(any(not(windows), test))]
 pub struct DecodedPcm {
     receiver: NativeReceiver,
     budget: usize,
 }
 
-#[cfg(not(windows))]
+#[cfg(any(not(windows), test))]
 impl DecodedPcm {
     pub fn stereo(maximum_ms: u32) -> Self {
         Self {
@@ -219,12 +219,15 @@ impl DecodedPcm {
             .state
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let mut buffer = state
+        #[cfg(not(windows))]
+        let recycled = state
             .callback
             .as_mut()
             .and_then(|callback| callback.recycled())
-            .or_else(|| state.free_pcm.pop())
-            .unwrap_or_default();
+            .or_else(|| state.free_pcm.pop());
+        #[cfg(windows)]
+        let recycled = state.free_pcm.pop();
+        let mut buffer = recycled.unwrap_or_default();
         buffer.clear();
         buffer.extend_from_slice(samples);
         state.report.layout = Some(Layout::STEREO);
