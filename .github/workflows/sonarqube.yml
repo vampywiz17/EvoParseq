@@ -74,7 +74,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Merged Rust coverage export failed' }
           cargo llvm-cov --locked --manifest-path src-native/crates/host-interop/Cargo.toml --target x86_64-pc-windows-msvc --lcov --output-path coverage/host-interop-raw.info -- --test-threads=1
           if ($LASTEXITCODE -ne 0) { throw 'Instrumented host interoperability tests failed' }
-          cargo llvm-cov --locked --manifest-path src-native/tests/turn-integration/Cargo.toml --target x86_64-pc-windows-msvc -p dtls --lib --dep-coverage dtls --lcov --output-path coverage/dtls-raw.info -- evoparseq_tests --test-threads=1
+          cargo llvm-cov --locked --manifest-path src-native/vendor/dtls-0.13.0/Cargo.toml --target x86_64-pc-windows-msvc -p dtls --lib --dep-coverage dtls --lcov --output-path coverage/dtls-raw.info -- evoparseq_tests --test-threads=1
           if ($LASTEXITCODE -ne 0) { throw 'Instrumented DTLS crypto regression tests failed' }
           # The package must contain the normal executable, never an instrumented build.
           cargo clean --manifest-path src-native/Cargo.toml --release -p libopus_sys
