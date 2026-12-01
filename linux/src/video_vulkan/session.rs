@@ -10,9 +10,11 @@ const MAX_INPUT: u64 = crate::video_output::MAX_BYTES as u64;
 pub struct Session {
     resources: Option<Box<Resources>>,
     pub textures: Vec<wgpu::Texture>,
+    pub planes: Vec<[wgpu::Texture; 3]>,
     pub sync: Option<Arc<super::sync::Sync>>,
     pub size: (u32, u32),
     pub ten_bit: bool,
+    pub full_chroma: bool,
     alignment: u64,
     initialized: bool,
     slot_ids: [Option<u32>; MAX_FRAMES],
@@ -194,11 +196,55 @@ impl Drop for Session {
                 return;
             }
             self.textures.clear();
+            self.planes.clear();
         }
     }
 }
 
 impl Session {
+    pub fn format(&self) -> crate::video_format::Format {
+        crate::video_format::Format {
+            full_chroma: self.full_chroma,
+            ten_bit: self.ten_bit,
+        }
+    }
+    pub fn views(&self, surface: usize) -> [wgpu::TextureView; 3] {
+        std::array::from_fn(|plane| {
+            let texture = if self.full_chroma {
+                &self.planes[surface][plane]
+            } else {
+                &self.textures[surface]
+            };
+            let scalar = if self.ten_bit {
+                wgpu::TextureFormat::R16Unorm
+            } else {
+                wgpu::TextureFormat::R8Unorm
+            };
+            texture.create_view(&wgpu::TextureViewDescriptor {
+                label: Some("Original decoder plane"),
+                format: Some(if !self.full_chroma && plane == 1 {
+                    if self.ten_bit {
+                        wgpu::TextureFormat::Rg16Unorm
+                    } else {
+                        wgpu::TextureFormat::Rg8Unorm
+                    }
+                } else {
+                    scalar
+                }),
+                aspect: if self.full_chroma {
+                    wgpu::TextureAspect::All
+                } else if plane == 1 {
+                    wgpu::TextureAspect::Plane1
+                } else {
+                    wgpu::TextureAspect::Plane0
+                },
+                dimension: Some(wgpu::TextureViewDimension::D2),
+                base_array_layer: self.output_layer(surface),
+                array_layer_count: Some(1),
+                ..Default::default()
+            })
+        })
+    }
     pub fn output_layer(&self, slot: usize) -> u32 {
         self.resources.as_ref().map_or(0, |resources| {
             if resources.surfaces.layered && !resources.surfaces.distinct {
@@ -229,8 +275,10 @@ impl Session {
             sync: resources.sync.clone(),
             resources: Some(resources),
             textures: Vec::new(),
+            planes: Vec::new(),
             size: (sps.coded_width(), sps.coded_height()),
             ten_bit: false,
+            full_chroma: false,
             alignment: 1,
             initialized: false,
             slot_ids: [None; MAX_FRAMES],
@@ -255,8 +303,10 @@ impl Session {
             sync: resources.sync.clone(),
             resources: Some(resources),
             textures: Vec::new(),
+            planes: Vec::new(),
             size: (sps.width, sps.height),
             ten_bit: sps.bit_depth_luma_minus8 == 2,
+            full_chroma: sps.chroma_format_idc == 3,
             alignment: 1,
             initialized: false,
             slot_ids: [None; MAX_FRAMES],
@@ -272,11 +322,11 @@ impl Session {
         Ok(result)
     }
     unsafe fn initialize(&mut self, sequence: Sequence<'_>) -> Result<()> {
-        let pixel = if self.ten_bit {
-            vk::Format::G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16
-        } else {
-            vk::Format::G8_B8R8_2PLANE_420_UNORM
+        let format = crate::video_format::Format {
+            full_chroma: self.full_chroma,
+            ten_bit: self.ten_bit,
         };
+        let pixel = crate::video_layout::pixel(format);
         let texture_format = if self.ten_bit {
             wgpu::TextureFormat::P010
         } else {
@@ -292,11 +342,11 @@ impl Session {
         let raw = &context.raw;
         let mut h264 = vk::VideoDecodeH264ProfileInfoKHR::default()
             .picture_layout(vk::VideoDecodeH264PictureLayoutFlagsKHR::PROGRESSIVE);
-        let mut h265 = vk::VideoDecodeH265ProfileInfoKHR::default()
-            .std_profile_idc(if self.ten_bit { 2 } else { 1 });
+        let mut h265 =
+            vk::VideoDecodeH265ProfileInfoKHR::default().std_profile_idc(format.hevc_profile());
         let mut usage = crate::video_profile::usage();
         let mut profile = vk::VideoProfileInfoKHR::default()
-            .chroma_subsampling(vk::VideoChromaSubsamplingFlagsKHR::TYPE_420)
+            .chroma_subsampling(crate::video_layout::chroma(format))
             .luma_bit_depth(depth)
             .chroma_bit_depth(depth)
             .push_next(&mut usage);
@@ -315,6 +365,10 @@ impl Session {
                 ensure!(
                     context.hevc && (!self.ten_bit || context.hevc10),
                     "HEVC Vulkan Video is unavailable on the selected device/queue"
+                );
+                ensure!(
+                    !self.full_chroma || context.formats.full_chroma(self.ten_bit),
+                    "HEVC 4:4:4 original-surface Vulkan decoding is unavailable"
                 );
                 h265.std_profile_idc = sps.profile_idc.into();
                 profile.video_codec_operation = vk::VideoCodecOperationFlagsKHR::DECODE_H265;
@@ -547,49 +601,51 @@ impl Session {
                 if !sampled {
                     continue;
                 }
-                let hal = unsafe { context.device.as_hal::<wgpu::hal::api::Vulkan>() }
-                    .context("Vulkan texture interop unavailable")?;
                 let size = wgpu::Extent3d {
                     width: extent.width,
                     height: extent.height,
                     depth_or_array_layers: layers,
                 };
-                let texture = unsafe {
-                    hal.texture_from_raw(
-                        image,
-                        &wgpu::hal::TextureDescriptor {
-                            label: Some("Original NV12 decode surface"),
-                            size,
-                            mip_level_count: 1,
-                            sample_count: 1,
-                            dimension: wgpu::TextureDimension::D2,
-                            format: texture_format,
-                            usage: wgpu::TextureUses::RESOURCE,
-                            memory_flags: wgpu::hal::MemoryFlags::empty(),
-                            view_formats: Vec::new(),
-                        },
-                        Some(Box::new(move || drop(allocation))),
-                    )
-                };
-                drop(hal);
-                let texture = unsafe {
-                    context
-                        .device
-                        .create_texture_from_hal::<wgpu::hal::api::Vulkan>(
-                            texture,
-                            &wgpu::TextureDescriptor {
-                                label: Some("Original NV12 decode surface"),
+                if self.full_chroma {
+                    let mut planes = Vec::with_capacity(3);
+                    for plane in [
+                        vk::ImageAspectFlags::PLANE_0,
+                        vk::ImageAspectFlags::PLANE_1,
+                        vk::ImageAspectFlags::PLANE_2,
+                    ] {
+                        let owner = allocation.clone();
+                        planes.push(unsafe {
+                            crate::video_planes::borrow(
+                                &context.device,
+                                image,
                                 size,
-                                mip_level_count: 1,
-                                sample_count: 1,
-                                dimension: wgpu::TextureDimension::D2,
-                                format: texture_format,
-                                usage: wgpu::TextureUsages::TEXTURE_BINDING,
-                                view_formats: &[],
-                            },
-                        )
-                };
-                self.textures.extend((0..layers).map(|_| texture.clone()));
+                                if self.ten_bit {
+                                    wgpu::TextureFormat::R16Unorm
+                                } else {
+                                    wgpu::TextureFormat::R8Unorm
+                                },
+                                Some(plane),
+                                Box::new(move || drop(owner)),
+                            )?
+                        });
+                    }
+                    let planes: [wgpu::Texture; 3] = planes
+                        .try_into()
+                        .map_err(|_| anyhow::anyhow!("Missing video plane"))?;
+                    self.planes.extend((0..layers).map(|_| planes.clone()));
+                } else {
+                    let texture = unsafe {
+                        crate::video_planes::borrow(
+                            &context.device,
+                            image,
+                            size,
+                            texture_format,
+                            None,
+                            Box::new(move || drop(allocation)),
+                        )?
+                    };
+                    self.textures.extend((0..layers).map(|_| texture.clone()));
+                }
             }
         }
         // Establish wgpu's RESOURCE state before the first native decode.
@@ -693,7 +749,7 @@ impl Session {
             "vulkan_video_initialized",
             serde_json::json!({
                 "codec": if hevc { "HEVC" } else { "H.264" },
-                "decoded_bit_depth": if self.ten_bit { 10 } else { 8 },
+                "decoded_bit_depth": format.depth(), "decoded_chroma": format.chroma(),
                 "max_encoded_bytes": MAX_INPUT,
                 "gpu_timeline_sync": self.sync.is_some(),
                 "surface_tracking": self.sync.is_some(),
@@ -1186,6 +1242,8 @@ impl Session {
                             } else {
                                 vk::ImageLayout::UNDEFINED
                             }
+                        } else if self.full_chroma && !resources.reference_initialized[*slot] {
+                            vk::ImageLayout::UNDEFINED
                         } else {
                             vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
                         })
@@ -1212,7 +1270,13 @@ impl Session {
                         .subresource_range(range)
                         .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                         .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                        .old_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                        .old_layout(
+                            if self.full_chroma && !resources.reference_initialized[slot] {
+                                vk::ImageLayout::UNDEFINED
+                            } else {
+                                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+                            },
+                        )
                         .new_layout(vk::ImageLayout::VIDEO_DECODE_DST_KHR)
                         .src_access_mask(vk::AccessFlags::MEMORY_READ)
                         .dst_access_mask(vk::AccessFlags::MEMORY_WRITE),

@@ -13,6 +13,7 @@ pub struct Context {
     pub decode_family: u32,
     pub hevc: bool,
     pub hevc10: bool,
+    pub formats: crate::video_format::Capabilities,
     pub decode_status: bool,
     pub timeline_sync: bool,
     pub decode_queue: vk::Queue,
@@ -338,17 +339,63 @@ unsafe fn create_on(instance: &wgpu::Instance, adapter: &wgpu::Adapter) -> Resul
         })
         .or_else(|| (0..families.len()).find(|&i| h264_queue(i)))
         .context("H.264 decode queue unavailable")? as u32;
-    codec_available(raw_instance, physical, false, false)
-        .context("H.264 original-surface path unavailable")?;
+    codec_available(
+        raw_instance,
+        physical,
+        false,
+        crate::video_format::Format::NV12,
+    )
+    .context("H.264 original-surface path unavailable")?;
     let hevc = available(ash::khr::video_decode_h265::NAME)
-        && codec_available(raw_instance, physical, true, false).is_ok()
+        && codec_available(
+            raw_instance,
+            physical,
+            true,
+            crate::video_format::Format::NV12,
+        )
+        .is_ok()
         && operations[decode_family as usize]
             .video_codec_operations
             .contains(vk::VideoCodecOperationFlagsKHR::DECODE_H265);
     let hevc10 =
         hevc && features.contains(
             wgpu::Features::TEXTURE_FORMAT_P010 | wgpu::Features::TEXTURE_FORMAT_16BIT_NORM,
-        ) && codec_available(raw_instance, physical, true, true).is_ok();
+        ) && codec_available(
+            raw_instance,
+            physical,
+            true,
+            crate::video_format::Format {
+                full_chroma: false,
+                ten_bit: true,
+            },
+        )
+        .is_ok();
+    let formats = crate::video_format::Capabilities {
+        hevc8: hevc,
+        hevc10,
+        full8: hevc
+            && codec_available(
+                raw_instance,
+                physical,
+                true,
+                crate::video_format::Format {
+                    full_chroma: true,
+                    ten_bit: false,
+                },
+            )
+            .is_ok(),
+        full10: hevc10
+            && codec_available(
+                raw_instance,
+                physical,
+                true,
+                crate::video_format::Format {
+                    full_chroma: true,
+                    ten_bit: true,
+                },
+            )
+            .is_ok(),
+    };
     if hevc && !required.contains(&ash::khr::video_decode_h265::NAME) {
         required.push(ash::khr::video_decode_h265::NAME);
     }
@@ -420,6 +467,7 @@ unsafe fn create_on(instance: &wgpu::Instance, adapter: &wgpu::Adapter) -> Resul
         decode_family,
         hevc,
         hevc10,
+        formats,
         timeline_sync,
         decode_status: statuses[decode_family as usize].query_result_status_support != 0,
         decode_queue: unsafe { raw.get_device_queue(decode_family, 0) },
@@ -459,7 +507,7 @@ fn codec_available(
     instance: &ash::Instance,
     physical: vk::PhysicalDevice,
     hevc: bool,
-    ten_bit: bool,
+    format: crate::video_format::Format,
 ) -> Result<()> {
     let entry = unsafe { ash::Entry::load()? };
     let video = ash::khr::video_queue::Instance::new(&entry, instance);
@@ -467,7 +515,7 @@ fn codec_available(
         .std_profile_idc(vk::native::StdVideoH264ProfileIdc_STD_VIDEO_H264_PROFILE_IDC_HIGH)
         .picture_layout(vk::VideoDecodeH264PictureLayoutFlagsKHR::PROGRESSIVE);
     let mut h265 =
-        vk::VideoDecodeH265ProfileInfoKHR::default().std_profile_idc(if ten_bit { 2 } else { 1 });
+        vk::VideoDecodeH265ProfileInfoKHR::default().std_profile_idc(format.hevc_profile());
     let mut usage = crate::video_profile::usage();
     let profile = vk::VideoProfileInfoKHR::default()
         .video_codec_operation(if hevc {
@@ -475,17 +523,9 @@ fn codec_available(
         } else {
             vk::VideoCodecOperationFlagsKHR::DECODE_H264
         })
-        .chroma_subsampling(vk::VideoChromaSubsamplingFlagsKHR::TYPE_420)
-        .luma_bit_depth(if ten_bit {
-            vk::VideoComponentBitDepthFlagsKHR::TYPE_10
-        } else {
-            vk::VideoComponentBitDepthFlagsKHR::TYPE_8
-        })
-        .chroma_bit_depth(if ten_bit {
-            vk::VideoComponentBitDepthFlagsKHR::TYPE_10
-        } else {
-            vk::VideoComponentBitDepthFlagsKHR::TYPE_8
-        })
+        .chroma_subsampling(crate::video_layout::chroma(format))
+        .luma_bit_depth(crate::video_layout::depth(format))
+        .chroma_bit_depth(crate::video_layout::depth(format))
         .push_next(&mut usage);
     let profile = if hevc {
         profile.push_next(&mut h265)

@@ -49,7 +49,7 @@ pub fn run(
         },
         VideoConfig {
             hevc: playback.hevc(),
-            chroma_444: false, // The existing Vulkan Video path supports 4:2:0.
+            chroma_444: playback.full_chroma(),
             fps: saved.native_core.video.fps.unwrap_or(60),
             mbps: saved.native_core.video.bandwidth_mbps.unwrap_or(10),
         },

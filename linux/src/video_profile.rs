@@ -81,11 +81,7 @@ pub unsafe fn validate_formats(
     profile: &vk::VideoProfileInfoKHR<'_>,
     surfaces: Surfaces,
 ) -> anyhow::Result<()> {
-    let pixel = if profile.luma_bit_depth == vk::VideoComponentBitDepthFlagsKHR::TYPE_10 {
-        vk::Format::G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16
-    } else {
-        vk::Format::G8_B8R8_2PLANE_420_UNORM
-    };
+    let pixel = crate::video_layout::pixel(crate::video_layout::from_profile(profile));
     let output = unsafe { formats(video, gpu, profile, surfaces.output_usage())? };
     anyhow::ensure!(
         output.iter().any(|f| compatible_format(f, pixel, true)),
@@ -207,6 +203,8 @@ mod tests {
         for pixel in [
             vk::Format::G8_B8R8_2PLANE_420_UNORM,
             vk::Format::G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16,
+            vk::Format::G8_B8_R8_3PLANE_444_UNORM,
+            vk::Format::G10X6_B10X6_R10X6_3PLANE_444_UNORM_3PACK16,
         ] {
             let mut format = vk::VideoFormatPropertiesKHR::default()
                 .format(pixel)

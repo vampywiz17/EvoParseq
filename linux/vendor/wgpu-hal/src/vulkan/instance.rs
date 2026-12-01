@@ -1,6 +1,6 @@
 use alloc::{borrow::ToOwned as _, boxed::Box, ffi::CString, string::String, sync::Arc, vec::Vec};
 use core::{
-    ffi::{c_void, CStr},
+    ffi::{CStr, c_void},
     marker::PhantomData,
     slice,
     str::FromStr,
@@ -1181,6 +1181,7 @@ impl crate::Surface for super::Surface {
         let texture = super::SurfaceTexture {
             index,
             texture: super::Texture {
+                sampled_plane: None,
                 raw: swapchain.images[index as usize],
                 drop_guard: None,
                 block: None,

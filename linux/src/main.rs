@@ -116,8 +116,12 @@ mod session_overlay;
 pub mod signaling;
 #[path = "../../src-native/src/transport.rs"]
 pub mod transport;
+#[path = "../../src-native/src/video_format.rs"]
+pub mod video_format;
+mod video_layout;
 #[path = "../../src-native/src/video_output.rs"]
 pub mod video_output;
+mod video_planes;
 mod video_probe;
 mod video_profile;
 #[path = "../../src-native/src/video_stream.rs"]

@@ -70,19 +70,20 @@ impl Desktop {
             } else {
                 self.transport
             };
-            let hevc = saved.prefer_hevc && context.hevc;
+            let selected = context.formats.select(
+                saved.prefer_hevc,
+                !phaze && saved.experimental_ten_bit,
+                saved.experimental_chroma_444,
+            );
+            let hevc = selected.hevc;
             self.decoder = Some(crate::video_vulkan::Decoder::new(
                 context,
                 self.output_format,
             ));
             let playback = crate::playback::Playback::new(ctx.clone());
             playback.set_hevc(hevc);
-            playback.set_ten_bit(
-                !phaze
-                    && hevc
-                    && saved.experimental_ten_bit
-                    && self.video_context.as_ref().is_some_and(|c| c.hevc10),
-            );
+            playback.set_ten_bit(selected.format.ten_bit);
+            playback.set_full_chroma(selected.format.full_chroma);
             self.desktop_input.session(&playback);
             playback.immersive.store(
                 self.settings.native_video().immersive,
@@ -103,6 +104,10 @@ impl Desktop {
                 .displays
                 .ten_bit
                 .store(playback.ten_bit(), std::sync::atomic::Ordering::Release);
+            telemetry
+                .displays
+                .full_chroma
+                .store(playback.full_chroma(), std::sync::atomic::Ordering::Release);
             *telemetry
                 .displays
                 .primary

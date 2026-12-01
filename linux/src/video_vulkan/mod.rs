@@ -84,6 +84,16 @@ impl Decoder {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -306,42 +316,22 @@ impl Decoder {
         let key = (visible, crop, full_range, rotation);
         if self.presentation != Some(key) {
             self.frames.clear();
-            for (surface, texture) in session.textures.iter().enumerate() {
-                let y = texture.create_view(&wgpu::TextureViewDescriptor {
-                    label: Some("Decode Y plane"),
-                    format: Some(if session.ten_bit {
-                        wgpu::TextureFormat::R16Unorm
-                    } else {
-                        wgpu::TextureFormat::R8Unorm
-                    }),
-                    aspect: wgpu::TextureAspect::Plane0,
-                    dimension: Some(wgpu::TextureViewDimension::D2),
-                    base_array_layer: session.output_layer(surface),
-                    array_layer_count: Some(1),
-                    ..Default::default()
-                });
-                let uv = texture.create_view(&wgpu::TextureViewDescriptor {
-                    label: Some("Decode UV plane"),
-                    format: Some(if session.ten_bit {
-                        wgpu::TextureFormat::Rg16Unorm
-                    } else {
-                        wgpu::TextureFormat::Rg8Unorm
-                    }),
-                    aspect: wgpu::TextureAspect::Plane1,
-                    dimension: Some(wgpu::TextureViewDimension::D2),
-                    base_array_layer: session.output_layer(surface),
-                    array_layer_count: Some(1),
-                    ..Default::default()
-                });
+            let count = if session.full_chroma {
+                session.planes.len()
+            } else {
+                session.textures.len()
+            };
+            for surface in 0..count {
+                let [y, uv, v] = session.views(surface);
                 let values = [
                     visible.0 as f32 / session.size.0 as f32,
                     visible.1 as f32 / session.size.1 as f32,
-                    (crop[0] * 2) as f32 / session.size.0 as f32,
-                    (crop[2] * 2) as f32 / session.size.1 as f32,
+                    (crop[0] * session.format().crop_unit()) as f32 / session.size.0 as f32,
+                    (crop[2] * session.format().crop_unit()) as f32 / session.size.1 as f32,
                     if full_range { 1.0 } else { 0.0 },
                     if self.srgb { 1.0 } else { 0.0 },
                     f32::from(rotation),
-                    if session.ten_bit { 1.0 } else { 0.0 },
+                    f32::from(u8::from(session.ten_bit) | (u8::from(session.full_chroma) << 1)),
                 ];
                 use wgpu::util::DeviceExt;
                 let constants: Vec<u8> = values
@@ -378,6 +368,10 @@ impl Decoder {
                             wgpu::BindGroupEntry {
                                 binding: 3,
                                 resource: uniform.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 4,
+                                resource: wgpu::BindingResource::TextureView(&v),
                             },
                         ],
                     });
@@ -429,23 +423,19 @@ impl Decoder {
             crate::video_stream::Codec::H264 => "Vulkan Video H.264",
             crate::video_stream::Codec::Hevc => "Vulkan Video HEVC",
         });
-        report.renderer = Some(if self.session.as_ref().is_some_and(|s| s.ten_bit) {
-            "Vulkan / P010 conversion"
-        } else {
-            "Vulkan / NV12 conversion"
-        });
-        report.native_decoder_surface = Some(if self.session.as_ref().is_some_and(|s| s.ten_bit) {
-            "Original Vulkan P010 decoder image"
-        } else {
-            "Original Vulkan NV12 decoder image"
-        });
+        let format = self
+            .session
+            .as_ref()
+            .map_or(crate::video_format::Format::NV12, |s| s.format());
+        report.renderer = Some(format.renderer());
+        report.native_decoder_surface = Some(format.surface());
         report.hardware_decode = None;
         report.gpu_surface_output = self.session.is_some();
         report.decoded_bit_depth = self
             .session
             .as_ref()
             .map(|s| if s.ten_bit { 10 } else { 8 });
-        report.decoded_chroma = self.session.as_ref().map(|_| "4:2:0");
+        report.decoded_chroma = self.session.as_ref().map(|s| s.format().chroma());
         report.display_rgb_bit_depth = self.output_depth;
         report.codec = Some(self.codec);
         report.adapter = Some(self.context.adapter_name.clone());

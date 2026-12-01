@@ -353,17 +353,37 @@ impl Desktop {
                             }
                         });
                 });
-            } else if row.label == f::VIDEO_PRESENTATION.label || row.label == f::CHROMA.label {
-                let value = if row.label == f::CHROMA.label {
-                    crate::connection_settings::BinaryChoice::Chroma.labels()[0]
-                } else {
-                    crate::connection_settings::BinaryChoice::Rendering.labels()[0]
-                };
-                let enabled = if row.label == f::CHROMA.label {
-                    f::VIDEO_CAPABILITIES.chroma_enabled(draft.values.prefer_hevc, None)
-                } else {
-                    f::VIDEO_CAPABILITIES.original_surfaces
-                };
+            } else if row.label == f::CHROMA.label {
+                let labels = crate::connection_settings::BinaryChoice::Chroma.labels();
+                let ten_bit = !phaze && draft.values.experimental_ten_bit;
+                let supported = draft.values.prefer_hevc
+                    && self
+                        .video_context
+                        .as_ref()
+                        .is_some_and(|c| c.formats.full_chroma(ten_bit));
+                let selected = usize::from(draft.values.experimental_chroma_444);
+                ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+                    egui::ComboBox::from_id_salt(row.label)
+                        .width(400.)
+                        .selected_text(labels[selected])
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(
+                                &mut draft.values.experimental_chroma_444,
+                                false,
+                                labels[0],
+                            );
+                            ui.add_enabled_ui(supported, |ui| {
+                                ui.selectable_value(
+                                    &mut draft.values.experimental_chroma_444,
+                                    true,
+                                    labels[1],
+                                );
+                            });
+                        });
+                });
+            } else if row.label == f::VIDEO_PRESENTATION.label {
+                let value = crate::connection_settings::BinaryChoice::Rendering.labels()[0];
+                let enabled = f::VIDEO_CAPABILITIES.original_surfaces;
                 ui.add_enabled_ui(enabled, |ui| {
                     ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
                         egui::ComboBox::from_id_salt(row.label)

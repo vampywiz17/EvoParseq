@@ -123,7 +123,7 @@ fn run_webrtc(
         },
         allow_hevc: playback.hevc(),
         ten_bit: playback.ten_bit(),
-        chroma_444: false,
+        chroma_444: playback.full_chroma(),
     };
     let audio_config =
         audio_pipewire::Config::new(&settings.view().0, crate::audio_layout::Layout::STEREO);
@@ -350,7 +350,7 @@ fn run_lowlat(
     let mut session = crate::lowlat_ingress::session(
         playback.hevc(),
         playback.ten_bit(),
-        false,
+        playback.full_chroma(),
         preferences.allow_raw_audio,
         layout,
     )?;
@@ -366,8 +366,11 @@ fn run_lowlat(
     );
     let audio = audio_stream::Pipeline::start_with_layout(Some(audio_config.maximum_ms), layout);
     let sender = audio.sender().context("Audio pipeline unavailable")?;
-    let mut ingress =
-        crate::lowlat_ingress::VideoState::new(playback.hevc(), playback.ten_bit(), false);
+    let mut ingress = crate::lowlat_ingress::VideoState::new(
+        playback.hevc(),
+        playback.ten_bit(),
+        playback.full_chroma(),
+    );
     let mut established = false;
     let mut input = Input::default();
     let mut hid_previous = [(false, 0); 2];
@@ -485,7 +488,7 @@ fn run_lowlat(
                 session = crate::lowlat_ingress::session(
                     playback.hevc(),
                     playback.ten_bit(),
-                    false,
+                    playback.full_chroma(),
                     preferences.allow_raw_audio,
                     layout,
                 )?;

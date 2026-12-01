@@ -45,6 +45,7 @@ pub struct Playback {
     video_started: AtomicBool,
     hevc: AtomicBool,
     ten_bit: AtomicBool,
+    full_chroma: AtomicBool,
     packets: Mutex<Pending>,
     ui: eframe::egui::Context,
     pub(crate) input: crate::input_handoff::Inbox,
@@ -113,6 +114,7 @@ impl Playback {
             video_started: AtomicBool::new(false),
             hevc: AtomicBool::new(false),
             ten_bit: AtomicBool::new(false),
+            full_chroma: AtomicBool::new(false),
             packets: Mutex::new(Pending::default()),
             ui,
             input: Default::default(),
@@ -160,6 +162,12 @@ impl Playback {
     }
     pub fn set_ten_bit(&self, enabled: bool) {
         self.ten_bit.store(enabled, Ordering::Relaxed);
+    }
+    pub fn set_full_chroma(&self, enabled: bool) {
+        self.full_chroma.store(enabled, Ordering::Relaxed);
+    }
+    pub fn full_chroma(&self) -> bool {
+        self.full_chroma.load(Ordering::Relaxed)
     }
     pub fn ten_bit(&self) -> bool {
         self.ten_bit.load(Ordering::Relaxed)
