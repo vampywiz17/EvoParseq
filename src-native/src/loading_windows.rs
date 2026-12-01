@@ -1,16 +1,20 @@
-//! Win32 startup-only GDI drawing. No access to decoder surfaces or video pixels.
+//! Startup-only GDI+ image rendering; no decoder surfaces or video pixels.
 use crate::stream_loading::{self, Frame};
 use windows_sys::Win32::{
-    Foundation::*, Graphics::Gdi::*, System::LibraryLoader::GetModuleHandleW,
+    Foundation::*,
+    Graphics::{Gdi::*, GdiPlus as gdip},
+    System::LibraryLoader::GetModuleHandleW,
     UI::WindowsAndMessaging::*,
 };
 pub const TIMER: usize = 0x4556;
 
+#[cfg(test)]
 struct Canvas {
     dc: HDC,
     bitmap: HBITMAP,
     old: HGDIOBJ,
 }
+#[cfg(test)]
 impl Canvas {
     unsafe fn new(reference: HDC, width: i32, height: i32) -> Option<Self> {
         let dc = CreateCompatibleDC(reference);
@@ -26,6 +30,7 @@ impl Canvas {
         Some(Self { dc, bitmap, old })
     }
 }
+#[cfg(test)]
 impl Drop for Canvas {
     fn drop(&mut self) {
         unsafe {
@@ -36,60 +41,171 @@ impl Drop for Canvas {
     }
 }
 
-/// Returns false when rotated drawing is unavailable; the unrotated shared icon
-/// remains a supported fallback. All temporary GDI objects are restored/freed.
-unsafe fn logo(dc: HDC, center: [f32; 2], frame: Frame) -> bool {
-    let size = stream_loading::SIZE as i32;
-    let icon = LoadImageW(
-        GetModuleHandleW(std::ptr::null()),
-        std::ptr::without_provenance(1),
-        IMAGE_ICON,
-        size,
-        size,
-        LR_SHARED,
-    ) as HICON;
-    let drawn = Canvas::new(dc, size, size).is_some_and(|source| {
-        let rect = RECT {
-            left: 0,
-            top: 0,
-            right: size,
-            bottom: size,
+// Thread-local graphics remain on the existing window UI thread. The guard
+// surrounds its message loop, replacing GDI+'s optional background thread with
+// the documented notification hook on that same loop.
+thread_local! {
+    static RENDERER: std::cell::RefCell<Option<Renderer>> = const { std::cell::RefCell::new(None) };
+}
+pub struct Runtime;
+impl Runtime {
+    pub fn start() -> Self {
+        RENDERER.with(|slot| *slot.borrow_mut() = unsafe { Renderer::new() });
+        Self
+    }
+    pub fn available(&self) -> bool {
+        RENDERER.with(|slot| {
+            slot.borrow()
+                .as_ref()
+                .is_some_and(|renderer| !renderer.image.is_null())
+        })
+    }
+}
+impl Drop for Runtime {
+    fn drop(&mut self) {
+        RENDERER.with(|slot| drop(slot.borrow_mut().take()));
+    }
+}
+struct Renderer {
+    token: usize,
+    hook: usize,
+    image: *mut gdip::GpImage,
+    size: (u32, u32),
+}
+impl Renderer {
+    unsafe fn new() -> Option<Self> {
+        let input = gdip::GdiplusStartupInput {
+            GdiplusVersion: 1,
+            SuppressBackgroundThread: 1,
+            SuppressExternalCodecs: 1,
+            ..Default::default()
         };
-        FillRect(source.dc, &rect, GetStockObject(BLACK_BRUSH) as HBRUSH);
-        DrawIconEx(
-            source.dc,
-            0,
-            0,
-            icon,
-            size,
-            size,
-            0,
-            std::ptr::null_mut(),
-            DI_NORMAL,
-        );
-        let points = frame.corners(center).map(|[x, y]| POINT {
-            x: x.round() as i32,
-            y: y.round() as i32,
-        });
-        PlgBlt(
-            dc,
+        let mut token = 0;
+        let mut output = gdip::GdiplusStartupOutput::default();
+        if gdip::GdiplusStartup(&mut token, &input, &mut output) != gdip::Ok {
+            return None;
+        }
+        let mut hook = 0;
+        if gdip::GdiplusNotificationHook(&mut hook) != gdip::Ok {
+            gdip::GdiplusShutdown(token);
+            return None;
+        }
+        let mut renderer = Self {
+            token,
+            hook,
+            image: std::ptr::null_mut(),
+            size: (0, 0),
+        };
+        // 256 px is the embedded icon's full supported Win32 size. Retain the
+        // image once per window rather than decoding/resampling a 96 px icon
+        // on every animation frame.
+        let icon = LoadImageW(
+            GetModuleHandleW(std::ptr::null()),
+            std::ptr::without_provenance(1),
+            IMAGE_ICON,
+            256,
+            256,
+            LR_SHARED,
+        ) as HICON;
+        let mut bitmap = std::ptr::null_mut();
+        if gdip::GdipCreateBitmapFromHICON(icon, &mut bitmap) != gdip::Ok {
+            return None;
+        }
+        renderer.image = bitmap.cast();
+        if gdip::GdipGetImageWidth(renderer.image, &mut renderer.size.0) != gdip::Ok
+            || gdip::GdipGetImageHeight(renderer.image, &mut renderer.size.1) != gdip::Ok
+            || renderer.size.0 == 0
+            || renderer.size.1 == 0
+        {
+            return None;
+        }
+        Some(renderer)
+    }
+    unsafe fn draw(&self, dc: HDC, center: [f32; 2], frame: Frame) -> bool {
+        if self.image.is_null() {
+            return false;
+        }
+        let mut raw = std::ptr::null_mut();
+        if gdip::GdipCreateFromHDC(dc, &mut raw) != gdip::Ok {
+            return false;
+        }
+        let graphics = Graphics(raw);
+        let configured =
+            gdip::GdipSetInterpolationMode(graphics.0, gdip::InterpolationModeHighQualityBicubic)
+                == gdip::Ok
+                && gdip::GdipSetPixelOffsetMode(graphics.0, gdip::PixelOffsetModeHighQuality)
+                    == gdip::Ok
+                && gdip::GdipSetSmoothingMode(graphics.0, gdip::SmoothingModeAntiAlias) == gdip::Ok;
+        if !configured {
+            return false;
+        }
+        let points = frame
+            .corners(center)
+            .map(|[x, y]| gdip::PointF { X: x, Y: y });
+        gdip::GdipDrawImagePointsRect(
+            graphics.0,
+            self.image,
             points.as_ptr(),
-            source.dc,
+            3,
+            0.,
+            0.,
+            self.size.0 as f32,
+            self.size.1 as f32,
+            gdip::UnitPixel,
+            std::ptr::null(),
             0,
-            0,
-            size,
-            size,
             std::ptr::null_mut(),
-            0,
-            0,
-        ) != 0
+        ) == gdip::Ok
+    }
+}
+impl Drop for Renderer {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.image.is_null() {
+                gdip::GdipDisposeImage(self.image);
+            }
+            gdip::GdiplusNotificationUnhook(self.hook);
+            gdip::GdiplusShutdown(self.token);
+        }
+    }
+}
+struct Graphics(*mut gdip::GpGraphics);
+impl Drop for Graphics {
+    fn drop(&mut self) {
+        unsafe {
+            gdip::GdipDeleteGraphics(self.0);
+        }
+    }
+}
+
+/// Release the cached branding image after initial video, keeping notification
+/// hook/shutdown paired with the lifetime of the existing UI message loop.
+pub fn video_started() {
+    RENDERER.with(|slot| {
+        if let Some(renderer) = slot.borrow_mut().as_mut() {
+            if !renderer.image.is_null() {
+                unsafe {
+                    gdip::GdipDisposeImage(renderer.image);
+                }
+                renderer.image = std::ptr::null_mut();
+            }
+        }
+    });
+}
+unsafe fn logo(dc: HDC, center: [f32; 2], frame: Frame) -> bool {
+    let drawn = RENDERER.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .is_some_and(|renderer| renderer.draw(dc, center, frame))
     });
     if !drawn {
+        // Cosmetic graphics failure must not prevent connecting or presenting.
+        let size = stream_loading::SIZE as i32;
         DrawIconEx(
             dc,
             center[0] as i32 - size / 2,
             center[1] as i32 - size / 2,
-            icon,
+            crate::branding::icon(),
             size,
             size,
             0,
@@ -99,7 +215,6 @@ unsafe fn logo(dc: HDC, center: [f32; 2], frame: Frame) -> bool {
     }
     drawn
 }
-
 pub unsafe fn paint(dc: HDC, rect: RECT, frame: Frame) {
     let center = [
         (rect.left + rect.right) as f32 / 2.,
@@ -151,6 +266,7 @@ mod tests {
     use super::*;
     #[test]
     fn startup_logo_raster_is_centered_rotated_and_resources_can_be_reused() {
+        let _runtime = Runtime::start();
         // Offline logo-only fixture; never reads a live decoded frame.
         unsafe {
             let screen = GetDC(std::ptr::null_mut());
@@ -164,6 +280,12 @@ mod tests {
                 right: 480,
                 bottom: 400,
             };
+            let cached = RENDERER.with(|slot| {
+                let borrow = slot.borrow();
+                let renderer = borrow.as_ref().unwrap();
+                assert_eq!(renderer.size, (256, 256));
+                renderer.image as usize
+            });
             let mut signatures = Vec::new();
             for elapsed in [0, 1500, 3000, 120000] {
                 FillRect(canvas.dc, &rect, GetStockObject(BLACK_BRUSH) as HBRUSH);
@@ -189,6 +311,36 @@ mod tests {
             }
             assert_ne!(signatures[0], signatures[1]);
             assert_ne!(signatures[1], signatures[2]);
+            let frame = Frame {
+                angle: 0.,
+                scale: 1.,
+                ..loading.frame(start).unwrap()
+            };
+            let samples: Vec<_> = [0.1, 0.2]
+                .into_iter()
+                .map(|offset| {
+                    FillRect(canvas.dc, &rect, GetStockObject(BLACK_BRUSH) as HBRUSH);
+                    assert!(logo(canvas.dc, [240. + offset, 200. + offset], frame));
+                    (180..300)
+                        .map(|x| GetPixel(canvas.dc, x, 200))
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+            assert_ne!(
+                samples[0], samples[1],
+                "Subpixel geometry must retain fractional-pixel sampling"
+            );
+            assert_eq!(
+                RENDERER.with(|slot| slot.borrow().as_ref().unwrap().image as usize),
+                cached
+            );
+            video_started();
+            assert!(!logo(
+                canvas.dc,
+                [240., 200.],
+                loading.frame(start).unwrap()
+            ));
+            video_started(); // Idempotent release; Runtime still owns its hook.
         }
     }
 }

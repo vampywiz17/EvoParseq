@@ -2,7 +2,7 @@
 use std::time::{Duration, Instant};
 
 pub const SIZE: f32 = 96.;
-pub const FRAME_MS: u64 = 50;
+pub const FRAME_MS: u64 = 16;
 pub const FONT_SIZE: f32 = 14.;
 pub const TEXT_OFFSET: f32 = 88.;
 pub const MAX_WAIT: Duration = Duration::from_secs(120);
@@ -85,7 +85,7 @@ impl Loading {
         }
         let seconds = elapsed.as_secs_f32();
         Some(Frame {
-            angle: seconds.rem_euclid(12.) / 12. * std::f32::consts::TAU,
+            angle: seconds.rem_euclid(4.) / 4. * std::f32::consts::TAU,
             scale: 1. - 0.06 * (seconds / 3. * std::f32::consts::TAU).cos(),
             animated: true,
             text: LOADING,
@@ -93,7 +93,7 @@ impl Loading {
     }
 }
 impl Frame {
-    /// Top-left, top-right and bottom-left for the documented GDI PlgBlt API.
+    /// Top-left, top-right and bottom-left for the documented image transform.
     /// Desktop adapters use the same logical size, centre and rotation.
     pub fn corners(self, center: [f32; 2]) -> [[f32; 2]; 3] {
         let half = SIZE * self.scale / 2.;
@@ -127,6 +127,12 @@ mod tests {
                 .unwrap()
                 .scale
                 > first.scale
+        );
+        assert!(
+            (loading.frame(start + Duration::from_secs(1)).unwrap().angle
+                - std::f32::consts::FRAC_PI_2)
+                .abs()
+                < 0.0001
         );
         assert_eq!(loading.frame(start + Duration::from_secs(12)), Some(first));
         assert_eq!(loading.frame(start - Duration::from_secs(1)), Some(first));

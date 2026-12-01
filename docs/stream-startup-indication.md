@@ -2,8 +2,8 @@
 
 Windows, Linux (including additional display windows) and Android TV show the
 existing EvoParseq logo in the centre while waiting for initial video. Shared
-Rust controls the wording, 96-unit logo size, 12-second rotation, subtle 3-second
-pulse and 50 ms animation interval. Platform adapters only draw the brand asset.
+Rust controls the wording, 96-unit logo size, 4-second rotation, subtle 3-second
+pulse and 16 ms requested animation interval (approximately 60 FPS; actual cadence follows OS scheduling). Platform adapters only draw the brand asset.
 No decoder surface is read, copied or post-processed for this UI.
 
 Startup ends permanently for that window on Windows' successful Present,
@@ -21,10 +21,15 @@ signaling, direct/relay policy, retries or transport timers. A late first pictur
 still removes it. Native error UI and Disconnect/window-close remain available.
 The deadline is absolute; repeated status messages do not reset it.
 
-Windows uses documented GDI PlgBlt for the local logo and falls back to a static
+Windows uses documented GDI+ high-quality bicubic interpolation, subpixel geometry,
+and the full 256 px embedded icon for its local startup logo. The decoded icon is
+cached once, released after initial video, and graphics shutdown is paired with
+the existing UI thread/message loop. GDI+ background-thread creation is suppressed;
+its documented notification hook uses that existing loop. There is no new animation
+worker or global timer-resolution change. The adapter falls back to a static
 DrawIconEx if rotated drawing is unavailable. Temporary GDI objects are restored
 and released. Linux uses egui's image transform; Android consumes Rust's pose via
-the existing status polling loop (50 ms only during animated startup, 500 ms
+the existing status polling loop (16 ms requested only during animated startup, 500 ms
 otherwise), with no separate animation worker or indefinite Compose animation.
 
 Regression coverage exercises motion/geometry, exact deadline and long waits,
@@ -45,7 +50,7 @@ Live checks:
 5. Disconnect before video; reconnect; create a secondary display. Each new
    window starts independently. A later interruption after video must not spin.
 
-Documented adapter APIs: https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-plgblt,
+Documented adapter APIs: https://learn.microsoft.com/en-us/windows/win32/gdiplus/-gdiplus-using-interpolation-mode-to-control-image-quality-during-scaling-use,
 https://docs.rs/egui/latest/egui/widgets/struct.Image.html,
 https://developer.android.com/develop/ui/compose/graphics/draw/modifiers.
 

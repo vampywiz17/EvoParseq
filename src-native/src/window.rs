@@ -230,6 +230,13 @@ impl Window {
         std::thread::spawn(move || {
             // SAFETY: all window creation/destruction and message dispatch run
             // on this thread. Arc keeps the userdata alive until dispatch ends.
+            let loading_graphics = crate::loading_windows::Runtime::start();
+            if !loading_graphics.available() {
+                ui.loading
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .disable_animation();
+            }
             let outcome = unsafe { create_window(&ui) };
             match outcome {
                 Ok(hwnd) => {
@@ -1582,6 +1589,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
                     .frame(std::time::Instant::now())
                     .is_none()
                 {
+                    crate::loading_windows::video_started();
                     KillTimer(hwnd, crate::loading_windows::TIMER);
                     InvalidateRect(hwnd, std::ptr::null(), 0);
                 }
