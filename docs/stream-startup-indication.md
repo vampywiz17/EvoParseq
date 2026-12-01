@@ -25,8 +25,11 @@ Windows uses documented GDI+ high-quality bicubic interpolation, subpixel geomet
 and a private 256 px embedded icon for its local startup logo (no LR_SHARED cache
 size substitution). The HICON and decoded image are owned together; both are
 retained once, released after initial video, and graphics shutdown is paired with
-the existing UI thread/message loop. GDI+ background-thread creation is suppressed;
-its documented notification hook uses that existing loop. There is no new animation
+the existing UI thread/message loop. The preferred mode suppresses the GDI+
+notification thread and uses its documented hook on that existing loop. If the
+process already uses the normal GDI+ notification mode (or the hook fails), it
+releases that initialization lease and retries the supported normal Windows
+mode, which may use GDI+'s own native notification helper. There is no new animation
 worker or global timer-resolution change. The adapter falls back to a static
 DrawIconEx if rotated drawing is unavailable. Temporary GDI objects are restored
 and released. Linux uses egui's image transform; Android consumes Rust's pose via
@@ -73,3 +76,8 @@ and deadline, with TV presentation following its existing lifecycle boundary.
 The raster regression first warms the shared 32/40 px branding-icon cache, then
 verifies the startup image is still 256 x 256. The UI runtime guard is bound to
 its creating thread; no Send/Sync is implemented for the graphics resources.
+
+A fresh-process regression initializes the standard GDI+ engine first, then
+verifies the startup renderer still draws through its normal-mode fallback.
+Normal-mode operation is a documented Windows backend choice; it does not add
+an application animation worker or change any transport timer.

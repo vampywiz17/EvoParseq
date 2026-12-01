@@ -68,7 +68,7 @@ impl Drop for Runtime {
 }
 struct Renderer {
     token: usize,
-    hook: usize,
+    hook: Option<usize>,
     image: *mut gdip::GpImage,
     icon: HICON,
     size: (u32, u32),
@@ -99,10 +99,29 @@ impl Renderer {
         }
         let mut hook = 0;
         let status = gdip::GdiplusNotificationHook(&mut hook);
-        if status != gdip::Ok {
+        let hook = if status == gdip::Ok {
+            Some(hook)
+        } else {
+            // Other Windows components may have initialized the process-wide
+            // GDI+ engine with its standard notification mechanism already.
+            // Release our suppressed lease and use the supported normal mode;
+            // do not infer that a failed hook means graphics are unavailable.
             gdip::GdiplusShutdown(token);
-            return Self::unavailable("notification_hook", status);
-        }
+            crate::event_log::record(
+                "INFO",
+                "startup_logo_notification_fallback",
+                serde_json::json!({"hook_status":status}),
+            );
+            let normal = gdip::GdiplusStartupInput {
+                SuppressBackgroundThread: 0,
+                ..input
+            };
+            let status = gdip::GdiplusStartup(&mut token, &normal, &mut output);
+            if status != gdip::Ok {
+                return Self::unavailable("notification_fallback_startup", status);
+            }
+            None
+        };
         let mut renderer = Self {
             token,
             hook,
@@ -187,7 +206,9 @@ impl Drop for Renderer {
     fn drop(&mut self) {
         unsafe {
             self.retire_image();
-            gdip::GdiplusNotificationUnhook(self.hook);
+            if let Some(hook) = self.hook {
+                gdip::GdiplusNotificationUnhook(hook);
+            }
             gdip::GdiplusShutdown(self.token);
         }
     }
@@ -284,6 +305,62 @@ pub unsafe fn paint(dc: HDC, rect: RECT, frame: Frame) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn existing_default_notification_engine_is_supported() {
+        // A fresh test process establishes the default engine first, independent
+        // of other GUI fixtures' initialization order. No account/profile/session.
+        const FIXTURE: &str = "EVOPARSEQ_TEST_GDIPLUS_DEFAULT_ENGINE";
+        if std::env::var_os(FIXTURE).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "loading_windows::tests::existing_default_notification_engine_is_supported",
+                    "--nocapture",
+                ])
+                .env(FIXTURE, "1")
+                .status()
+                .unwrap();
+            assert!(
+                status.success(),
+                "Existing default GDI+ engine must remain usable"
+            );
+            return;
+        }
+        struct Engine(usize);
+        impl Drop for Engine {
+            fn drop(&mut self) {
+                unsafe {
+                    gdip::GdiplusShutdown(self.0);
+                }
+            }
+        }
+        unsafe {
+            let normal = gdip::GdiplusStartupInput {
+                GdiplusVersion: 1,
+                SuppressExternalCodecs: 1,
+                ..Default::default()
+            };
+            let mut token = 0;
+            let mut output = gdip::GdiplusStartupOutput::default();
+            assert_eq!(
+                gdip::GdiplusStartup(&mut token, &normal, &mut output),
+                gdip::Ok
+            );
+            let _existing = Engine(token);
+            let runtime = Runtime::start();
+            assert!(runtime.available());
+            assert!(RENDERER.with(|slot| slot.borrow().as_ref().unwrap().hook.is_none()));
+            let screen = GetDC(std::ptr::null_mut());
+            let canvas = Canvas::new(screen, 200, 200).unwrap();
+            ReleaseDC(std::ptr::null_mut(), screen);
+            let frame = stream_loading::Loading::new(std::time::Instant::now())
+                .frame(std::time::Instant::now())
+                .unwrap();
+            assert!(logo(canvas.dc, [100., 100.], frame));
+            video_started();
+            assert!(!runtime.available());
+        }
+    }
     #[test]
     fn startup_logo_raster_is_centered_rotated_and_resources_can_be_reused() {
         // Reproduce the real launcher-first order: LR_SHARED may otherwise
