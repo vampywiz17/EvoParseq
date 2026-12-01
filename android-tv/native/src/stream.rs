@@ -146,23 +146,16 @@ pub fn status() -> Value {
         .lock()
         .ok()
         .and_then(|s| {
-            s.as_ref()
-                .map(|r| {
-                    let mut report = r.status.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                    let mut loading = r.loading.lock().unwrap_or_else(|e| e.into_inner());
-                    if r.stop.load(Ordering::Acquire) || report["ended"] == true || report.get("error").is_some() || report["state"] == "Streaming" {
-                        loading.finish();
-                    }
-                    report["loading"] = loading.frame(Instant::now()).map(|frame| json!({
-                        "angle": frame.angle.to_degrees(), "scale": frame.scale,
-                        "text": frame.text, "animated": frame.animated,
-                        "size": crate::stream_loading::SIZE,
-                        "text_offset": crate::stream_loading::TEXT_OFFSET,
-                        "font_size": crate::stream_loading::FONT_SIZE,
-                        "poll_ms": if frame.animated { crate::stream_loading::FRAME_MS } else { 500 },
-                    })).unwrap_or(Value::Null);
-                    report
-                })
+            s.as_ref().map(|r| {
+                let mut report = r.status.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                let mut loading = r.loading.lock().unwrap_or_else(|e| e.into_inner());
+                loading.annotate_status(
+                    &mut report,
+                    r.stop.load(Ordering::Acquire),
+                    Instant::now(),
+                );
+                report
+            })
         })
         .unwrap_or_else(|| json!({"state":"Disconnected","ended":true}))
 }

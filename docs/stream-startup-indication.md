@@ -47,3 +47,8 @@ Live checks:
 Documented adapter APIs: https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-plgblt,
 https://docs.rs/egui/latest/egui/widgets/struct.Image.html,
 https://developer.android.com/develop/ui/compose/graphics/draw/modifiers.
+
+If Windows cannot allocate an animation timer, session creation still continues.
+The shared model supplies a stationary animation-unavailable message and the
+failure is logged; it never invents a transport failure.
+
