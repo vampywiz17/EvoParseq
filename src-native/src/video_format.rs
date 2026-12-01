@@ -1,6 +1,6 @@
 //! Protocol-independent decoded sample layout and negotiated HEVC preferences.
 //! Native image formats and graphics operations belong to the target adapter.
-use anyhow::{Result, ensure};
+use anyhow::{ensure, Result};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Format {
@@ -34,10 +34,18 @@ impl Format {
         })
     }
     pub fn chroma(self) -> &'static str {
-        if self.full_chroma { "4:4:4" } else { "4:2:0" }
+        if self.full_chroma {
+            "4:4:4"
+        } else {
+            "4:2:0"
+        }
     }
     pub fn depth(self) -> u8 {
-        if self.ten_bit { 10 } else { 8 }
+        if self.ten_bit {
+            10
+        } else {
+            8
+        }
     }
     pub fn hevc_profile(self) -> u32 {
         if self.full_chroma {
@@ -49,7 +57,11 @@ impl Format {
         }
     }
     pub fn crop_unit(self) -> u32 {
-        if self.full_chroma { 1 } else { 2 }
+        if self.full_chroma {
+            1
+        } else {
+            2
+        }
     }
     pub fn renderer(self) -> &'static str {
         match (self.full_chroma, self.ten_bit) {
