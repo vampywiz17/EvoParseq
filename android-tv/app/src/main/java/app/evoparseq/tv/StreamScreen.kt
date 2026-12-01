@@ -7,6 +7,10 @@ import android.media.AudioManager
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.Image
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.foundation.background
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.rememberScrollState
@@ -128,6 +132,18 @@ internal fun StreamScreen(model: TvModel, host: Host, close: () -> Unit) {
                 })
             }
         }, update = { view -> timing.apply(view.holder.surface, frameRateHint) })
+        status?.optJSONObject("loading")?.takeIf { model.lastStreamStopReason.isEmpty() }?.let { loading ->
+            Image(painterResource(R.drawable.evoparseq_symbol), null,
+                Modifier.align(Alignment.Center).size(loading.optDouble("size").toFloat().dp)
+                    .graphicsLayer {
+                        rotationZ = loading.optDouble("angle").toFloat()
+                        scaleX = loading.optDouble("scale").toFloat()
+                        scaleY = scaleX
+                    })
+            Text(loading.optString("text"), color=Color.White,
+                fontSize=loading.optDouble("font_size").toFloat().sp, textAlign=TextAlign.Center,
+                modifier=Modifier.align(Alignment.Center).offset(y=loading.optDouble("text_offset").toFloat().dp))
+        }
         if (visible) Column(Modifier.align(Alignment.TopStart).padding(16.dp)
             .widthIn(max=400.dp).heightIn(max=(maxHeight-32.dp).coerceAtLeast(0.dp))
             .background(Color(0xE6171D26),RoundedCornerShape(12.dp))

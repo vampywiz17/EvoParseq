@@ -40,6 +40,8 @@ pub mod rtc_configuration;
 pub mod session_preferences;
 #[path = "../../../src-native/src/signaling.rs"]
 pub mod signaling;
+#[path = "../../../src-native/src/stream_loading.rs"]
+pub mod stream_loading;
 #[path = "../../../src-native/src/transport.rs"]
 pub mod transport;
 #[path = "../../../src-native/src/video_output.rs"]

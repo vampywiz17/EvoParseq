@@ -23,6 +23,7 @@ struct Running {
     thread: thread::Thread,
     status: Arc<Mutex<Value>>,
     controllers: Arc<crate::input_handoff::Inbox>,
+    loading: Mutex<crate::stream_loading::Loading>,
 }
 static RUNNING: Mutex<Option<Running>> = Mutex::new(None);
 pub(super) struct Request {
@@ -111,6 +112,7 @@ pub fn start(
         thread: handle.thread().clone(),
         status,
         controllers,
+        loading: Mutex::new(crate::stream_loading::Loading::new(Instant::now())),
     });
     Ok(())
 }
@@ -144,8 +146,16 @@ pub fn status() -> Value {
         .lock()
         .ok()
         .and_then(|s| {
-            s.as_ref()
-                .map(|r| r.status.lock().unwrap_or_else(|e| e.into_inner()).clone())
+            s.as_ref().map(|r| {
+                let mut report = r.status.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                let mut loading = r.loading.lock().unwrap_or_else(|e| e.into_inner());
+                loading.annotate_status(
+                    &mut report,
+                    r.stop.load(Ordering::Acquire),
+                    Instant::now(),
+                );
+                report
+            })
         })
         .unwrap_or_else(|| json!({"state":"Disconnected","ended":true}))
 }

@@ -28,6 +28,7 @@ mod host_displays;
 #[path = "../../src-native/src/native_core/host_video.rs"]
 mod host_video;
 mod information_linux;
+mod loading_linux;
 #[path = "../../src-native/src/lowlat_ingress.rs"]
 mod lowlat_ingress;
 #[path = "../../src-native/src/bud_routes.rs"]
@@ -55,6 +56,8 @@ mod stats;
 mod stats_recent;
 #[path = "../../src-native/src/stats_view.rs"]
 mod stats_view;
+#[path = "../../src-native/src/stream_loading.rs"]
+pub mod stream_loading;
 mod telemetry;
 #[path = "../../src-native/src/turn_configuration.rs"]
 mod turn_configuration;
@@ -489,6 +492,7 @@ impl eframe::App for Desktop {
                     self.launcher(ui, ctx);
                 } else if let Some(playback) = self.playback.clone() {
                     let area = self.decoder.as_ref().and_then(|decoder| decoder.show(ui));
+                    loading_linux::show(ui, ctx, &self.logo, &playback, area.is_some());
                     self.desktop_input.video = area.map(|(rect, _)| rect);
                     playback.set_video_rect(self.desktop_input.video);
                     if let Some((_, source)) = area {

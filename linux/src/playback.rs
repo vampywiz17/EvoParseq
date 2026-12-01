@@ -41,6 +41,8 @@ pub struct Playback {
     displays: OnceLock<(std::sync::Weak<crate::display_routes::Displays>, usize)>,
     gpu_wakeup: Mutex<Option<GpuWake>>,
     stopped: AtomicBool,
+    loading: crate::stream_loading::Loading,
+    video_started: AtomicBool,
     hevc: AtomicBool,
     ten_bit: AtomicBool,
     packets: Mutex<Pending>,
@@ -68,6 +70,15 @@ pub struct Playback {
 }
 
 impl Playback {
+    pub fn loading_frame(&self, ready: bool) -> Option<crate::stream_loading::Frame> {
+        if ready {
+            self.video_started.store(true, Ordering::Relaxed);
+        }
+        if self.stopped() || self.video_started.load(Ordering::Relaxed) {
+            return None;
+        }
+        self.loading.frame(Instant::now())
+    }
     pub fn has_queued_video(&self) -> bool {
         self.packets
             .lock()
@@ -98,6 +109,8 @@ impl Playback {
             displays: OnceLock::new(),
             gpu_wakeup: Mutex::new(None),
             stopped: AtomicBool::new(false),
+            loading: crate::stream_loading::Loading::new(Instant::now()),
+            video_started: AtomicBool::new(false),
             hevc: AtomicBool::new(false),
             ten_bit: AtomicBool::new(false),
             packets: Mutex::new(Pending::default()),
@@ -732,4 +745,19 @@ fn linux_phaze_windows_share_latest_cursor_including_late_opened_displays() -> R
     displays.close(1);
     assert!(peer.stopped());
     Ok(())
+}
+
+#[cfg(test)]
+mod loading_tests {
+    use super::*;
+    #[test]
+    fn linux_loading_first_displayed_video_latches_and_stop_never_restarts_loading() {
+        let playback = Playback::new(eframe::egui::Context::default());
+        assert!(playback.loading_frame(false).unwrap().animated);
+        assert!(playback.loading_frame(true).is_none());
+        assert!(playback.loading_frame(false).is_none());
+        let cancelled = Playback::new(eframe::egui::Context::default());
+        cancelled.stop();
+        assert!(cancelled.loading_frame(false).is_none());
+    }
 }

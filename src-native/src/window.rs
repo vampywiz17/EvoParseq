@@ -48,6 +48,7 @@ pub struct Window {
     video_hwnd: AtomicUsize,
     video_create_failed: AtomicBool,
     video_ready: AtomicBool,
+    loading: Mutex<crate::stream_loading::Loading>,
     video_generation: Mutex<u64>,
     video_visible: AtomicBool,
 
@@ -180,6 +181,9 @@ impl Window {
             video_hwnd: AtomicUsize::new(0),
             video_create_failed: AtomicBool::new(false),
             video_ready: AtomicBool::new(false),
+            loading: Mutex::new(crate::stream_loading::Loading::new(
+                std::time::Instant::now(),
+            )),
             video_generation: Mutex::new(0),
             video_visible: AtomicBool::new(true),
 
@@ -226,6 +230,13 @@ impl Window {
         std::thread::spawn(move || {
             // SAFETY: all window creation/destruction and message dispatch run
             // on this thread. Arc keeps the userdata alive until dispatch ends.
+            let loading_graphics = crate::loading_windows::Runtime::start();
+            if !loading_graphics.available() {
+                ui.loading
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .disable_animation();
+            }
             let outcome = unsafe { create_window(&ui) };
             match outcome {
                 Ok(hwnd) => {
@@ -451,6 +462,12 @@ impl Window {
     }
     fn set_video_ready(&self, ready: bool) {
         if self.video_ready.swap(ready, Ordering::AcqRel) != ready {
+            if ready {
+                self.loading
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .finish();
+            }
             unsafe {
                 PostMessageW(self.handle(), WM_APP + 6, 0, 0);
             }
@@ -1029,6 +1046,13 @@ impl Window {
     }
     pub fn request_stop(&self) {
         self.closing.store(true, Ordering::Release);
+        self.loading
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .finish();
+        unsafe {
+            PostMessageW(self.handle(), WM_APP + 6, 0, 0);
+        }
         self.relative_requested.store(false, Ordering::Release);
         self.request_relative_mouse(false, true);
         self.events.stop();
@@ -1251,7 +1275,52 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
     if !ptr.is_null() {
         let s = &*ptr;
         match message {
+            WM_CREATE if s.online => {
+                if SetTimer(
+                    hwnd,
+                    crate::loading_windows::TIMER,
+                    crate::stream_loading::FRAME_MS as u32,
+                    None,
+                ) == 0
+                {
+                    let os_error = GetLastError();
+                    s.loading
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .disable_animation();
+                    crate::event_log::record(
+                        "WARN",
+                        "startup_animation_timer_failed",
+                        serde_json::json!({"os_error":os_error}),
+                    );
+                }
+                return 0;
+            }
+            WM_TIMER if wp == crate::loading_windows::TIMER => {
+                let frame = s
+                    .loading
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .frame(std::time::Instant::now());
+                if !frame.is_some_and(|frame| frame.animated) {
+                    KillTimer(hwnd, crate::loading_windows::TIMER);
+                }
+                let mut rect = RECT::default();
+                GetClientRect(hwnd, &mut rect);
+                let tile = crate::loading_windows::region(rect);
+                InvalidateRect(hwnd, &tile, 0);
+                return 0;
+            }
             WM_ERASEBKGND => {
+                if s.online
+                    && s.loading
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .frame(std::time::Instant::now())
+                        .is_some()
+                {
+                    return 1; // The complete startup tile is committed by WM_PAINT.
+                }
                 let mut rect = std::mem::zeroed();
                 GetClientRect(hwnd, &mut rect);
                 FillRect(wp as HDC, &rect, GetStockObject(BLACK_BRUSH) as HBRUSH);
@@ -1261,7 +1330,36 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
             WM_PAINT => {
                 let mut paint: PAINTSTRUCT = std::mem::zeroed();
                 let dc = BeginPaint(hwnd, &mut paint);
-                FillRect(dc, &paint.rcPaint, GetStockObject(BLACK_BRUSH) as HBRUSH);
+                let mut drawn = false;
+                if s.online {
+                    let frame = s
+                        .loading
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .frame(std::time::Instant::now());
+                    if let Some(frame) = frame {
+                        let mut rect = RECT::default();
+                        GetClientRect(hwnd, &mut rect);
+                        let buffered = crate::loading_windows::paint(dc, rect, frame);
+                        drawn = true;
+                        if !buffered && frame.animated {
+                            s.loading
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .disable_animation();
+                            KillTimer(hwnd, crate::loading_windows::TIMER);
+                            crate::event_log::record(
+                                "WARN",
+                                "startup_ui_buffer_unavailable",
+                                serde_json::json!({}),
+                            );
+                            InvalidateRect(hwnd, std::ptr::null(), 0);
+                        }
+                    }
+                }
+                if !drawn {
+                    FillRect(dc, &paint.rcPaint, GetStockObject(BLACK_BRUSH) as HBRUSH);
+                }
                 EndPaint(hwnd, &paint);
                 return 0;
             }
@@ -1388,6 +1486,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
                 return 0;
             }
             WM_DESTROY => {
+                KillTimer(hwnd, crate::loading_windows::TIMER);
                 s.info_pages.close();
                 // Each stream window owns this thread's message loop. Destroying
                 // its HWND must also let GetMessage finish and release the Arc.
@@ -1513,6 +1612,16 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
                 return 0;
             }
             m if m == WM_APP + 6 => {
+                if s.loading
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .frame(std::time::Instant::now())
+                    .is_none()
+                {
+                    crate::loading_windows::video_started();
+                    KillTimer(hwnd, crate::loading_windows::TIMER);
+                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                }
                 s.show_video_surface();
                 s.queue_clipboard();
                 return 0;
@@ -1731,6 +1840,52 @@ unsafe extern "system" fn video_surface_proc(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn loading_deadline_first_frame_and_cancellation_stop_the_ui_timer() {
+        struct Close(Arc<Window>);
+        impl Drop for Close {
+            fn drop(&mut self) {
+                self.0.close();
+            }
+        }
+        let window = Window::create_native().unwrap();
+        let _close = Close(window.clone());
+        let now = std::time::Instant::now();
+        assert!(window.loading.lock().unwrap().frame(now).unwrap().animated,
+            "A normal new stream window must initialize its startup graphics; see the API-stage diagnostic");
+        unsafe {
+            let hwnd = window.handle();
+            // Timer lifecycle is exercised with an explicitly active fixture.
+            *window.loading.lock().unwrap() = crate::stream_loading::Loading::new(now);
+            assert_eq!(SendMessageW(hwnd, WM_CREATE, 0, 0), 0);
+            SendMessageW(hwnd, WM_TIMER, crate::loading_windows::TIMER, 0);
+            assert_ne!(KillTimer(hwnd, crate::loading_windows::TIMER), 0);
+            assert_eq!(SendMessageW(hwnd, WM_CREATE, 0, 0), 0);
+            *window.loading.lock().unwrap() =
+                crate::stream_loading::Loading::new(now - crate::stream_loading::MAX_WAIT);
+            InvalidateRect(hwnd, std::ptr::null(), 0);
+            UpdateWindow(hwnd);
+            SendMessageW(hwnd, WM_TIMER, crate::loading_windows::TIMER, 0);
+            assert_eq!(KillTimer(hwnd, crate::loading_windows::TIMER), 0);
+            assert!(!window.loading.lock().unwrap().frame(now).unwrap().animated);
+            let old = window.begin_video();
+            let new = window.begin_video();
+            window.set_video_ready_for(old, true);
+            assert!(window.loading.lock().unwrap().frame(now).is_some());
+            window.set_video_ready_for(new, true);
+            SendMessageW(hwnd, WM_APP + 6, 0, 0);
+            assert!(window.loading.lock().unwrap().frame(now).is_none());
+            window.finish_video(new);
+            assert!(window.loading.lock().unwrap().frame(now).is_none());
+            // A separate fresh session may animate; stop cancels before video.
+            *window.loading.lock().unwrap() = crate::stream_loading::Loading::new(now);
+            SendMessageW(hwnd, WM_CREATE, 0, 0);
+            window.request_stop();
+            SendMessageW(hwnd, WM_APP + 6, 0, 0);
+            assert!(window.loading.lock().unwrap().frame(now).is_none());
+            assert_eq!(KillTimer(hwnd, crate::loading_windows::TIMER), 0);
+        }
+    }
     #[test]
     fn native_input_boundary_keeps_signed_axes_and_focus_release_order() {
         struct Close(Arc<Window>);

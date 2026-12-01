@@ -318,7 +318,7 @@ internal class TvModel(application: Application) : AndroidViewModel(application)
             main.post {
                 if (generation == streamGeneration && !disposed.get()) {
                     streamStatus = status
-                    if (!status.optBoolean("ended")) main.postDelayed({ pollStream(generation) }, 500)
+                    if (!status.optBoolean("ended")) main.postDelayed({ pollStream(generation) }, status.optJSONObject("loading")?.optLong("poll_ms", 500) ?: 500)
                 }
             }
         }
