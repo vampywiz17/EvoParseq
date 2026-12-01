@@ -10,6 +10,8 @@ mod display_routes;
 mod display_stream;
 #[path = "../../src-native/src/lowlat_ingress.rs"]
 mod lowlat_ingress;
+#[path = "../../src-native/src/stream_loading.rs"]
+mod stream_loading;
 
 #[path = "../../src-native/src/cursor_pixels.rs"]
 mod cursor_pixels;
