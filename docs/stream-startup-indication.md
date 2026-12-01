@@ -1,0 +1,49 @@
+# Stream startup indication
+
+Windows, Linux (including additional display windows) and Android TV show the
+existing EvoParseq logo in the centre while waiting for initial video. Shared
+Rust controls the wording, 96-unit logo size, 12-second rotation, subtle 3-second
+pulse and 50 ms animation interval. Platform adapters only draw the brand asset.
+No decoder surface is read, copied or post-processed for this UI.
+
+The first successful presentation ends startup permanently for that window;
+on Android the available evidence is an output released to the codec Surface,
+not verified physical scanout. Renegotiation or a later video interruption must
+not restart the startup animation. Existing error/end/cancel paths remove it.
+Each new session/window has its own startup state and deadline.
+
+After 120 seconds without initial video the logo becomes stationary and the
+shared text explicitly says that video has not started and the connection may
+be stalled. Animation wakeups stop. This is a bounded presentation watchdog, not
+proof of a network failure: it neither cancels a valid connection nor alters
+signaling, direct/relay policy, retries or transport timers. A late first picture
+still removes it. Native error UI and Disconnect/window-close remain available.
+The deadline is absolute; repeated status messages do not reset it.
+
+Windows uses documented GDI PlgBlt for the local logo and falls back to a static
+DrawIconEx if rotated drawing is unavailable. Temporary GDI objects are restored
+and released. Linux uses egui's image transform; Android consumes Rust's pose via
+the existing status polling loop (50 ms only during animated startup, 500 ms
+otherwise), with no separate animation worker or indefinite Compose animation.
+
+Regression coverage exercises motion/geometry, exact deadline and long waits,
+late success, cancellation, terminal latching, independent restart, native UI
+timer shutdown and offline logo raster rendering. The raster fixture reads only
+its synthetic GDI logo canvas, never live video. Linux also checks first-picture
+latching and cancellation without a GPU or account.
+
+Live checks:
+
+1. Connect directly: centred slow rotation/pulse, then immediate removal when
+   video starts. Resize the waiting window and check centring.
+2. Automatic Phaze with unavailable direct UDP and usable configured TURN:
+   indication remains during initial route selection and disappears on video.
+3. Invalid/unavailable host or relay: existing error/disconnect UI ends animation.
+4. Delay video beyond two minutes: stationary logo and explicit stalled message;
+   retry/close works, and a late first picture removes the message.
+5. Disconnect before video; reconnect; create a secondary display. Each new
+   window starts independently. A later interruption after video must not spin.
+
+Documented adapter APIs: https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-plgblt,
+https://docs.rs/egui/latest/egui/widgets/struct.Image.html,
+https://developer.android.com/develop/ui/compose/graphics/draw/modifiers.

@@ -23,6 +23,7 @@ struct Running {
     thread: thread::Thread,
     status: Arc<Mutex<Value>>,
     controllers: Arc<crate::input_handoff::Inbox>,
+    loading: Mutex<crate::stream_loading::Loading>,
 }
 static RUNNING: Mutex<Option<Running>> = Mutex::new(None);
 pub(super) struct Request {
@@ -111,6 +112,7 @@ pub fn start(
         thread: handle.thread().clone(),
         status,
         controllers,
+        loading: Mutex::new(crate::stream_loading::Loading::new(Instant::now())),
     });
     Ok(())
 }
@@ -145,7 +147,22 @@ pub fn status() -> Value {
         .ok()
         .and_then(|s| {
             s.as_ref()
-                .map(|r| r.status.lock().unwrap_or_else(|e| e.into_inner()).clone())
+                .map(|r| {
+                    let mut report = r.status.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    let mut loading = r.loading.lock().unwrap_or_else(|e| e.into_inner());
+                    if r.stop.load(Ordering::Acquire) || report["ended"] == true || report.get("error").is_some() || report["state"] == "Streaming" {
+                        loading.finish();
+                    }
+                    report["loading"] = loading.frame(Instant::now()).map(|frame| json!({
+                        "angle": frame.angle.to_degrees(), "scale": frame.scale,
+                        "text": frame.text, "animated": frame.animated,
+                        "size": crate::stream_loading::SIZE,
+                        "text_offset": crate::stream_loading::TEXT_OFFSET,
+                        "font_size": crate::stream_loading::FONT_SIZE,
+                        "poll_ms": if frame.animated { crate::stream_loading::FRAME_MS } else { 500 },
+                    })).unwrap_or(Value::Null);
+                    report
+                })
         })
         .unwrap_or_else(|| json!({"state":"Disconnected","ended":true}))
 }

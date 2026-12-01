@@ -1,0 +1,194 @@
+//! Win32 startup-only GDI drawing. No access to decoder surfaces or video pixels.
+use crate::stream_loading::{self, Frame};
+use windows_sys::Win32::{
+    Foundation::*, Graphics::Gdi::*, System::LibraryLoader::GetModuleHandleW,
+    UI::WindowsAndMessaging::*,
+};
+pub const TIMER: usize = 0x4556;
+
+struct Canvas {
+    dc: HDC,
+    bitmap: HBITMAP,
+    old: HGDIOBJ,
+}
+impl Canvas {
+    unsafe fn new(reference: HDC, width: i32, height: i32) -> Option<Self> {
+        let dc = CreateCompatibleDC(reference);
+        if dc.is_null() {
+            return None;
+        }
+        let bitmap = CreateCompatibleBitmap(reference, width, height);
+        if bitmap.is_null() {
+            DeleteDC(dc);
+            return None;
+        }
+        let old = SelectObject(dc, bitmap);
+        Some(Self { dc, bitmap, old })
+    }
+}
+impl Drop for Canvas {
+    fn drop(&mut self) {
+        unsafe {
+            SelectObject(self.dc, self.old);
+            DeleteObject(self.bitmap);
+            DeleteDC(self.dc);
+        }
+    }
+}
+
+/// Returns false when rotated drawing is unavailable; the unrotated shared icon
+/// remains a supported fallback. All temporary GDI objects are restored/freed.
+unsafe fn logo(dc: HDC, center: [f32; 2], frame: Frame) -> bool {
+    let size = stream_loading::SIZE as i32;
+    let icon = LoadImageW(
+        GetModuleHandleW(std::ptr::null()),
+        std::ptr::without_provenance(1),
+        IMAGE_ICON,
+        size,
+        size,
+        LR_SHARED,
+    ) as HICON;
+    let drawn = Canvas::new(dc, size, size).is_some_and(|source| {
+        let rect = RECT {
+            left: 0,
+            top: 0,
+            right: size,
+            bottom: size,
+        };
+        FillRect(source.dc, &rect, GetStockObject(BLACK_BRUSH) as HBRUSH);
+        DrawIconEx(
+            source.dc,
+            0,
+            0,
+            icon,
+            size,
+            size,
+            0,
+            std::ptr::null_mut(),
+            DI_NORMAL,
+        );
+        let points = frame.corners(center).map(|[x, y]| POINT {
+            x: x.round() as i32,
+            y: y.round() as i32,
+        });
+        PlgBlt(
+            dc,
+            points.as_ptr(),
+            source.dc,
+            0,
+            0,
+            size,
+            size,
+            std::ptr::null_mut(),
+            0,
+            0,
+        ) != 0
+    });
+    if !drawn {
+        DrawIconEx(
+            dc,
+            center[0] as i32 - size / 2,
+            center[1] as i32 - size / 2,
+            icon,
+            size,
+            size,
+            0,
+            std::ptr::null_mut(),
+            DI_NORMAL,
+        );
+    }
+    drawn
+}
+
+pub unsafe fn paint(dc: HDC, rect: RECT, frame: Frame) {
+    let center = [
+        (rect.left + rect.right) as f32 / 2.,
+        (rect.top + rect.bottom) as f32 / 2.,
+    ];
+    logo(dc, center, frame);
+    let saved = SaveDC(dc);
+    let face: Vec<u16> = "Segoe UI\0".encode_utf16().collect();
+    let font = CreateFontW(
+        -(stream_loading::FONT_SIZE as i32),
+        0,
+        0,
+        0,
+        FW_NORMAL as i32,
+        0,
+        0,
+        0,
+        DEFAULT_CHARSET as u32,
+        OUT_DEFAULT_PRECIS as u32,
+        CLIP_DEFAULT_PRECIS as u32,
+        DEFAULT_QUALITY as u32,
+        DEFAULT_PITCH as u32,
+        face.as_ptr(),
+    );
+    let old = SelectObject(dc, font);
+    SetTextColor(dc, 0x00ffffff);
+    SetBkMode(dc, TRANSPARENT as i32);
+    let mut text_rect = RECT {
+        left: rect.left,
+        top: (center[1] + stream_loading::TEXT_OFFSET) as i32,
+        right: rect.right,
+        bottom: rect.bottom,
+    };
+    let text: Vec<u16> = frame.text.encode_utf16().collect();
+    DrawTextW(
+        dc,
+        text.as_ptr(),
+        text.len() as i32,
+        &mut text_rect,
+        DT_CENTER | DT_NOPREFIX | DT_WORDBREAK,
+    );
+    SelectObject(dc, old);
+    DeleteObject(font);
+    RestoreDC(dc, saved);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn startup_logo_raster_is_centered_rotated_and_resources_can_be_reused() {
+        // Offline logo-only fixture; never reads a live decoded frame.
+        unsafe {
+            let screen = GetDC(std::ptr::null_mut());
+            let canvas = Canvas::new(screen, 480, 400).unwrap();
+            ReleaseDC(std::ptr::null_mut(), screen);
+            let start = std::time::Instant::now();
+            let loading = stream_loading::Loading::new(start);
+            let rect = RECT {
+                left: 0,
+                top: 0,
+                right: 480,
+                bottom: 400,
+            };
+            let mut signatures = Vec::new();
+            for elapsed in [0, 1500, 3000, 120000] {
+                FillRect(canvas.dc, &rect, GetStockObject(BLACK_BRUSH) as HBRUSH);
+                let frame = loading
+                    .frame(start + std::time::Duration::from_millis(elapsed))
+                    .unwrap();
+                assert!(logo(canvas.dc, [240., 200.], frame));
+                paint(canvas.dc, rect, frame);
+                assert_eq!(GetPixel(canvas.dc, 20, 20), 0);
+                let mut colored = 0;
+                let mut signature = 0u64;
+                for y in (120..280).step_by(4) {
+                    for x in (160..320).step_by(4) {
+                        let pixel = GetPixel(canvas.dc, x, y);
+                        if pixel != 0 {
+                            colored += 1;
+                        }
+                        signature = signature.wrapping_mul(31).wrapping_add(pixel as u64);
+                    }
+                }
+                assert!(colored > 20, "Embedded logo must be visible at the centre");
+                signatures.push(signature);
+            }
+            assert_ne!(signatures[0], signatures[1]);
+            assert_ne!(signatures[1], signatures[2]);
+        }
+    }
+}

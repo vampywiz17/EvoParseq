@@ -139,6 +139,7 @@ impl crate::Desktop {
                         .frame(egui::Frame::new().fill(egui::Color32::BLACK))
                         .show(child, |ui| {
                             let area = surface.decoder.show(ui);
+                            crate::loading_linux::show(ui, child, &self.logo, &channel.playback, area.is_some());
                             surface.input.video = area.map(|a| a.0);
                             channel.playback.set_video_rect(surface.input.video);
                             if let Some((_, source)) = area {
