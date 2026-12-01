@@ -1824,6 +1824,10 @@ mod tests {
         let now = std::time::Instant::now();
         unsafe {
             let hwnd = window.handle();
+            // The UI thread may already have retired the startup timer when
+            // animation is unavailable; seed an active fixture and re-arm it.
+            *window.loading.lock().unwrap() = crate::stream_loading::Loading::new(now);
+            assert_eq!(SendMessageW(hwnd, WM_CREATE, 0, 0), 0);
             SendMessageW(hwnd, WM_TIMER, crate::loading_windows::TIMER, 0);
             assert_ne!(KillTimer(hwnd, crate::loading_windows::TIMER), 0);
             assert_eq!(SendMessageW(hwnd, WM_CREATE, 0, 0), 0);
