@@ -297,6 +297,7 @@ mod driver_tests {
             bool,
         )>,
         usages: Vec<vk::ImageUsageFlags>,
+        format_profiles: Vec<Option<(u32, crate::video_format::Format)>>,
     }
     impl Default for Driver {
         fn default() -> Self {
@@ -306,6 +307,7 @@ mod driver_tests {
                 distinct: false,
                 profiles: Vec::new(),
                 usages: Vec::new(),
+                format_profiles: Vec::new(),
             }
         }
     }
@@ -377,10 +379,40 @@ mod driver_tests {
         output: *mut vk::VideoFormatPropertiesKHR<'_>,
     ) -> vk::Result {
         let driver = unsafe { &mut *(physical.as_raw() as *mut Driver) };
-        let usage = unsafe { &*info }.image_usage;
+        let info = unsafe { &*info };
+        let usage = info.image_usage;
         driver.usages.push(usage);
+        if info.p_next.is_null()
+            || unsafe { &*info.p_next.cast::<vk::BaseInStructure<'_>>() }.s_type
+                != vk::StructureType::VIDEO_PROFILE_LIST_INFO_KHR
+        {
+            return vk::Result::ERROR_INITIALIZATION_FAILED;
+        }
+        let list = unsafe { &*info.p_next.cast::<vk::VideoProfileListInfoKHR<'_>>() };
+        driver.format_profiles.push(
+            if list.s_type == vk::StructureType::VIDEO_PROFILE_LIST_INFO_KHR
+                && list.profile_count == 1
+                && !list.p_profiles.is_null()
+            {
+                Some((
+                    list.profile_count,
+                    crate::video_layout::from_profile(unsafe { &*list.p_profiles }),
+                ))
+            } else {
+                None
+            },
+        );
         if driver.failure == 4 {
             return vk::Result::ERROR_FORMAT_NOT_SUPPORTED;
+        }
+        // A successful count query is not proof that enumeration will succeed.
+        if driver.failure == 9 && !output.is_null() {
+            return vk::Result::ERROR_DEVICE_LOST;
+        }
+        // The driver may return fewer formats on the second enumeration call.
+        if driver.failure == 10 && !output.is_null() {
+            unsafe { *count = 0 };
+            return vk::Result::SUCCESS;
         }
         if driver.failure == 5 {
             unsafe { *count = 0 };
@@ -485,6 +517,10 @@ mod driver_tests {
                         expected.extend([surfaces.reference_usage(); 2]);
                     }
                     assert_eq!(driver.usages, expected);
+                    assert_eq!(
+                        driver.format_profiles,
+                        vec![Some((1, format)); driver.usages.len()]
+                    );
                 }
             }
         }
@@ -499,7 +535,7 @@ mod driver_tests {
 
     #[test]
     fn linux_unusable_driver_responses_never_advertise_full_chroma() {
-        for failure in 1..=8 {
+        for failure in 1..=10 {
             let mut driver = Driver {
                 format: crate::video_format::Format {
                     full_chroma: true,
@@ -512,6 +548,46 @@ mod driver_tests {
             assert!(query(&mut driver, true).is_err(), "response {failure}");
             if failure <= 3 {
                 assert!(driver.usages.is_empty());
+            } else {
+                assert!(!driver.usages.is_empty());
+            }
+            if failure == 9 || failure == 10 {
+                assert_eq!(driver.usages.len(), 2);
+            }
+        }
+    }
+
+    #[test]
+    fn linux_negotiation_uses_each_exact_native_depth_result_independently() {
+        for broken_depth in [false, true] {
+            for failure in 1..=10 {
+                let mut queried = Vec::new();
+                let caps = crate::video_format::Capabilities::query(true, true, |format| {
+                    let mut driver = Driver {
+                        format,
+                        distinct: true,
+                        failure: if format.ten_bit == broken_depth {
+                            failure
+                        } else {
+                            0
+                        },
+                        ..Default::default()
+                    };
+                    queried.push(format);
+                    query(&mut driver, true).is_ok()
+                });
+                assert_eq!(queried.len(), 2);
+                assert_ne!(queried[0].ten_bit, queried[1].ten_bit);
+                for requested_depth in [false, true] {
+                    let selected = caps.select(true, requested_depth, true);
+                    assert!(selected.hevc);
+                    assert_eq!(selected.format.ten_bit, requested_depth);
+                    assert_eq!(
+                        selected.format.full_chroma,
+                        requested_depth != broken_depth,
+                        "failed depth={broken_depth}, requested={requested_depth}, response={failure}"
+                    );
+                }
             }
         }
     }
