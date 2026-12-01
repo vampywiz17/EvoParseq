@@ -183,7 +183,9 @@ impl Desktop {
                     } else if phaze && row.label == f::AUDIO_FORMAT.label {
                         "48 kHz stereo: AAC-LC or uncompressed PCM.\nPCM uses about 1.54 Mbps before overhead."
                     } else if phaze && row.label == f::CONNECTION_ROUTE.label {
-                        "Choose direct UDP or explicitly force TURN.\nThere is no automatic direct/relay fallback."
+                        crate::interop_session::ROUTE_HELP
+                    } else if phaze && row.label == f::TURN_PROVIDER.label {
+                        crate::interop_session::PROVIDER_HELP
                     } else if phaze && row.label == f::VIDEO_FORMAT.label {
                         "Request H.264 or HEVC 8-bit.\nThe host may select H.264; reconnect after changing."
                     } else if phaze && row.label == f::HID_REQUIREMENTS.label {
@@ -500,7 +502,8 @@ impl Desktop {
                     } else {
                         ui.add_enabled_ui(
                             if phaze {
-                                draft.values.force_relay
+                                draft.values.phaze_route()
+                                    != evoparseq_host_interop::route::Mode::DirectOnly
                             } else {
                                 !draft.values.stun_only
                             },
@@ -604,7 +607,7 @@ impl Desktop {
             r([0, footer, 820, 64]),
             if self.ui_state.tab == 0 {
                 if phaze {
-                    "Phaze: Force TURN uses the configured relay. Other modes use direct UDP."
+                    crate::interop_session::ROUTE_NOTICE
                 } else {
                     crate::network_settings::NOTICE
                 }

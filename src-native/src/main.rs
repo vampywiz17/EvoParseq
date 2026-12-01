@@ -51,6 +51,10 @@ mod input_state;
 mod input_windows;
 #[cfg(windows)]
 mod interop_session;
+// Exercise the shared Linux/Android Phaze binding in the native Windows test
+// suite too, using isolated fixtures rather than live sessions.
+#[cfg(all(test, windows))]
+mod interop_client;
 #[cfg(windows)]
 mod keyboard_grab;
 mod lifecycle;

@@ -88,30 +88,34 @@ impl<P: Platform> Client<P> {
         self
     }
 
-    pub async fn connect(
+    pub async fn connect<F, Fut>(
         &mut self,
         token: &str,
         peer: &str,
-        servers: Option<Vec<webrtc::ice_transport::ice_server::RTCIceServer>>,
+        mode: evoparseq_host_interop::route::Mode,
+        resolve: F,
         roots: impl Fn() -> Vec<Vec<u8>>,
-    ) -> Result<()> {
+    ) -> Result<()>
+    where
+        F: Fn() -> Fut,
+        Fut: std::future::Future<
+            Output = Result<Vec<webrtc::ice_transport::ice_server::RTCIceServer>>,
+        >,
+    {
         self.state.routing = Default::default();
         let remote = evoparseq_host_interop::Session::from_token(token)?;
-        if let Some(servers) = servers {
-            interop_session::connect_relay(
-                &remote,
-                peer,
-                self,
-                servers,
-                roots,
-                |client, name, allocated| {
-                    client.state.routing.select(name, allocated);
-                },
-            )
-            .await
-        } else {
-            evoparseq_host_interop::connect(&remote, peer, self).await
-        }
+        interop_session::connect_route(
+            &remote,
+            peer,
+            self,
+            mode,
+            resolve,
+            roots,
+            |client, name, allocated| {
+                client.state.routing.select(name, allocated);
+            },
+        )
+        .await
     }
 }
 
@@ -297,8 +301,8 @@ fn translate(
 mod tests {
     use super::*;
 
-    #[test]
-    fn linux_shared_client_forwards_selected_usb_hid_devices_and_cursor_images() {
+    #[tokio::test]
+    async fn shared_client_preserves_input_and_routes_only_after_authentication() {
         #[derive(Default)]
         struct Offline {
             cursor: Option<Vec<u8>>,
@@ -329,15 +333,21 @@ mod tests {
             }
         }
         for devices in [(false, false), (true, false), (false, true), (true, true)] {
+            let pcm = DecodedPcm::stereo(50);
+            let receiver = pcm.receiver();
             let mut client = Client::new(
                 Offline::default(),
                 VideoConfig::default(),
-                DecodedPcm::stereo(50),
+                pcm,
                 false,
                 Default::default(),
             )
             .with_hid_devices(devices);
             assert_eq!(Sink::usb_hid_devices(&client), devices);
+            Sink::audio(&mut client, &[42, -42, 73, -73], AudioCodec::Pcm, 4).unwrap();
+            let handoff = receiver.take_native_pcm().unwrap();
+            assert_eq!(handoff.pcm, [42, -42, 73, -73]);
+            assert!(receiver.take_native_pcm().is_none());
             Sink::cursor_image(
                 &mut client,
                 evoparseq_host_interop::CursorImage {
@@ -369,6 +379,41 @@ mod tests {
                 before,
                 "display diagnostics must not change encoder requests"
             );
+            use evoparseq_host_interop::route::Mode;
+            assert_eq!(client.state.routing.route(), "Unknown");
+            for mode in [Mode::Automatic, Mode::DirectOnly] {
+                assert!(client
+                    .connect(
+                        "offline-fixture",
+                        "",
+                        mode,
+                        || async { panic!("direct validation cannot provision TURN") },
+                        Vec::new
+                    )
+                    .await
+                    .unwrap_err()
+                    .to_string()
+                    .contains("Invalid Phaze host"));
+                assert_eq!(client.state.routing.route(), "Unknown");
+            }
+            assert!(client
+                .connect(
+                    "offline-fixture",
+                    "",
+                    Mode::ForceRelay,
+                    || async { Ok(Vec::new()) },
+                    Vec::new
+                )
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("No configured TURN server"));
+            client.state.routing.select("direct UDP", false);
+            Sink::stage(&mut client, "dtls_authenticated");
+            assert_eq!(client.state.routing.route(), "Direct");
+            client.state.routing.select("TURN / TLS", true);
+            Sink::stage(&mut client, "dtls_authenticated");
+            assert_eq!(client.state.routing.route(), "TURN");
         }
     }
 

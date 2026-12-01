@@ -1013,14 +1013,13 @@ async fn connect(
     manager: &Manager,
     view: &mut View,
 ) -> Result<()> {
-    if !manager.view().0.force_relay {
-        return evoparseq_host_interop::connect(remote, peer, view).await;
-    }
-    interop_session::connect_relay(
+    let settings = manager.view().0;
+    interop_session::connect_route(
         remote,
         peer,
         view,
-        manager.resolve_configuration().await?.ice_servers,
+        settings.phaze_route(),
+        || manager.resolve_settings(&settings),
         || {
             rustls_native_certs::load_native_certs()
                 .certs
@@ -1030,6 +1029,7 @@ async fn connect(
         },
         |view, name, allocated| {
             view.routing.select(name, allocated);
+            view.authenticated = false;
         },
     )
     .await

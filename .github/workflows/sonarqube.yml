@@ -79,6 +79,34 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Release Opus cache reset failed' }
           cargo build --locked --release --manifest-path src-native/Cargo.toml
           if ($LASTEXITCODE -ne 0) { throw 'Normal packaging executable build failed' }
+      - name: Measure retained DTLS crypto regression fixtures
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # DTLS is a dependency, not a harness workspace member. Instrument
+          # its retained tests through the locked graph, then export their exact
+          # Cargo-reported binary with the matching Rust toolchain's LLVM tools.
+          $coverageEnvironment = cargo llvm-cov show-env --manifest-path src-native/tests/turn-integration/Cargo.toml --target x86_64-pc-windows-msvc --dep-coverage dtls --pwsh
+          if ($LASTEXITCODE -ne 0) { throw 'DTLS instrumentation setup failed' }
+          Invoke-Expression ($coverageEnvironment | Out-String)
+          $env:LLVM_PROFILE_FILE = Join-Path (Get-Location) 'coverage/dtls-%m-%p.profraw'
+          cargo llvm-cov clean --workspace --manifest-path src-native/tests/turn-integration/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { throw 'DTLS coverage cleanup failed' }
+          $artifacts = cargo test --locked --manifest-path src-native/tests/turn-integration/Cargo.toml --target x86_64-pc-windows-msvc -p dtls --lib --no-run --message-format=json
+          if ($LASTEXITCODE -ne 0) { throw 'Instrumented DTLS test build failed' }
+          $binaries = @($artifacts | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object { $_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'dtls' -and $_.profile.test -and $_.executable } | ForEach-Object { $_.executable })
+          if ($binaries.Count -ne 1) { throw 'Expected exactly one Cargo-reported DTLS test executable' }
+          & $binaries[0] evoparseq_tests --test-threads=1
+          if ($LASTEXITCODE -ne 0) { throw 'Instrumented DTLS crypto regression tests failed' }
+          $sysroot = rustc --print sysroot
+          if ($LASTEXITCODE -ne 0) { throw 'Rust toolchain lookup failed' }
+          $llvmDirectory = Join-Path $sysroot 'lib/rustlib/x86_64-pc-windows-msvc/bin'
+          $profiles = @(Get-ChildItem -LiteralPath coverage -Filter 'dtls-*.profraw' | ForEach-Object { $_.FullName })
+          if ($profiles.Count -eq 0) { throw 'DTLS execution produced no coverage profiles' }
+          & (Join-Path $llvmDirectory 'llvm-profdata.exe') merge -sparse @profiles -o coverage/dtls.profdata
+          if ($LASTEXITCODE -ne 0) { throw 'DTLS coverage profile merge failed' }
+          & (Join-Path $llvmDirectory 'llvm-cov.exe') export --format=lcov --instr-profile=coverage/dtls.profdata --object $binaries[0] | Set-Content coverage/dtls-raw.info -Encoding utf8
+          if ($LASTEXITCODE -ne 0) { throw 'DTLS coverage export failed' }
       - name: Measure real release packaging and convert reports
         shell: pwsh
         run: |
@@ -130,6 +158,7 @@ jobs:
 
           normalize_lcov('coverage/rust-raw.info', 'coverage/rust.info', 'src-native/src/')
           normalize_lcov('coverage/host-interop-raw.info', 'coverage/host-interop.info', 'src-native/crates/host-interop/src/')
+          normalize_lcov('coverage/dtls-raw.info', 'coverage/dtls.info', 'src-native/vendor/dtls-0.13.0/src/')
           '@ | python -
           if ($LASTEXITCODE -ne 0) { throw 'Measured coverage conversion failed' }
       - name: Measure release scanner offline tests
@@ -182,7 +211,7 @@ jobs:
             -Dsonar.qualitygate.wait=true
             -Dsonar.qualitygate.timeout=600
             -Dsonar.coverageReportPaths=coverage/powershell.xml
-            -Dsonar.rust.lcov.reportPaths=coverage/rust.info,coverage/host-interop.info
+            -Dsonar.rust.lcov.reportPaths=coverage/rust.info,coverage/host-interop.info,coverage/dtls.info
             -Dsonar.python.coverage.reportPaths=coverage/python.xml
             -Dsonar.tests=ci-tests
             -Dsonar.exclusions=ci-tests/**,coverage/**

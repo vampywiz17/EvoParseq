@@ -619,7 +619,7 @@ mod pointing {
         }
     }
 }
-#[cfg(any(target_os = "android", target_os = "linux"))]
+#[cfg(any(target_os = "android", target_os = "linux", test))]
 pub use pointing::Action;
 #[cfg(any(target_os = "android", target_os = "linux", test))]
 pub use pointing::{Engine, Event, Pointer, RemoteSource};

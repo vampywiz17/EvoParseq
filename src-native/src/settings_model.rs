@@ -158,7 +158,7 @@ impl Form {
     pub fn notice(&self) -> &'static str {
         if self.phaze {
             match self.active_tab {
-                Tab::Network => "Phaze: Force TURN uses the configured relay. Other modes use direct UDP.",
+                Tab::Network => crate::interop_session::ROUTE_NOTICE,
                 Tab::Video => "Video changes apply on your next connection. Check Connection stats for the actual format and decoder.",
                 Tab::Audio => "Phaze supports stereo AAC-LC or PCM. Audio changes apply on your next connection.",
                 Tab::Input if cfg!(any(windows, target_os = "linux")) => "USB HID is experimental and requires permission on the Phaze host. Reconnect after changing the input mode.",
@@ -222,14 +222,14 @@ impl Form {
     }
     pub fn route_help(&self) -> &'static str {
         if self.phaze {
-            "Choose direct UDP or explicitly force TURN.\nThere is no automatic direct/relay fallback."
+            crate::interop_session::ROUTE_HELP
         } else {
             crate::app_style::forms::CONNECTION_ROUTE.help
         }
     }
     pub fn provider_help(&self) -> &'static str {
         if self.phaze {
-            "Used only with Force TURN relay.\nThe host-facing relay connection remains UDP."
+            crate::interop_session::PROVIDER_HELP
         } else {
             crate::app_style::forms::TURN_PROVIDER.help
         }
@@ -675,6 +675,27 @@ mod vsr_tests {
                 );
             }
         }
+    }
+    #[test]
+    fn phaze_automatic_route_uses_shared_labels_and_keeps_relay_controls_available() {
+        let mut form = Form::new(Settings::default(), None);
+        form.phaze = true;
+        for mode in RouteMode::ALL {
+            mode.apply(&mut form.values);
+            assert_eq!(form.route_labels(), RouteMode::LABELS);
+            assert_eq!(
+                form.values.phaze_route(),
+                match mode {
+                    RouteMode::Automatic => evoparseq_host_interop::route::Mode::Automatic,
+                    RouteMode::DirectOnly => evoparseq_host_interop::route::Mode::DirectOnly,
+                    RouteMode::ForceRelay => evoparseq_host_interop::route::Mode::ForceRelay,
+                }
+            );
+            assert_eq!(form.availability().relay, mode != RouteMode::DirectOnly);
+        }
+        assert_eq!(form.route_help(), crate::interop_session::ROUTE_HELP);
+        assert_eq!(form.provider_help(), crate::interop_session::PROVIDER_HELP);
+        assert!(crate::interop_session::ROUTE_NOTICE.contains("Automatic"));
     }
     #[test]
     fn service_policy_keeps_local_media_controls_and_excludes_unwired_protocols() {
