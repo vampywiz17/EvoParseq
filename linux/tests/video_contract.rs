@@ -398,14 +398,14 @@ fn scaling_lists_convert_raster_to_bitstream_scan_order() {
     assert_eq!(output.ScalingList8x8[0][2], 8);
     assert_eq!(output.ScalingList8x8[1], [16; 64]);
 }
+#[path = "../../src-native/src/codec_initialization.rs"]
+mod codec_initialization;
 #[path = "../../src-native/src/control.rs"]
 mod control;
 #[path = "../../src-native/src/event_log.rs"]
 mod event_log;
 #[path = "../../src-native/src/video_output.rs"]
 mod video_output;
-#[path = "../../src-native/src/codec_initialization.rs"]
-mod codec_initialization;
 #[path = "../../src-native/src/video_stream.rs"]
 mod video_stream;
 
