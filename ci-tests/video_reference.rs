@@ -324,4 +324,35 @@ mod tests {
         assert!(case.rgba16f(&[], 1).is_err());
         assert!(case.rgb10(&[], 1).is_err());
     }
+
+    #[test]
+    fn a_ten_bit_container_does_not_prove_more_than_eight_bit_precision() {
+        // Full-range neutral chroma makes BT.709 RGB exactly equal to Y.
+        // Build native RGB10 words directly, independent of the RGB reference.
+        let case = Case::ramp(true, true);
+        let pack = |collapsed: bool| -> Vec<u8> {
+            (0..case.height)
+                .flat_map(|_| {
+                    (0..1024u32).flat_map(move |level| {
+                        let level = if collapsed {
+                            let eight = (level * 255 + 511) / 1023;
+                            (eight * 1023 + 127) / 255
+                        } else {
+                            level
+                        };
+                        (level | (level << 10) | (level << 20) | (3 << 30)).to_le_bytes()
+                    })
+                })
+                .collect()
+        };
+        let precise = case.rgb10(&pack(false), 4096).unwrap();
+        assert_eq!(precise.mismatches, 0);
+        assert_eq!(precise.distinct_red, 1024);
+        let collapsed = case.rgb10(&pack(true), 4096).unwrap();
+        assert_eq!(collapsed.capture_bits, 10);
+        assert_eq!(collapsed.distinct_red, 256);
+        // Pixel tolerance alone cannot distinguish all 8-bit rounding errors;
+        // the native ramp tests must also enforce the distinct-level criterion.
+        assert_eq!(collapsed.mismatches, 0);
+    }
 }
