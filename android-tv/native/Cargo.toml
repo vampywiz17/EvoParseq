@@ -11,10 +11,6 @@ rust-version = "1.95"
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("lowlat", "desktop-telemetry"))'] }
 
-[features]
-# Explicit offline synthetic tests only; absent from normal APK builds.
-video-reference-tests = []
-
 [lib]
 crate-type = ["cdylib", "rlib"]
 

@@ -1,6 +1,6 @@
 //! Shared offline fixtures only. Never compile this module into live playback.
-//! Native adapters upload/capture synthetic pictures; this file owns every
-//! sample, reference conversion, comparison and precision classification.
+//! The CPU checks and software Vulkan CI test share every generated sample,
+//! reference conversion, comparison and precision classification.
 use std::collections::BTreeSet;
 
 #[derive(Clone, Copy, Debug)]

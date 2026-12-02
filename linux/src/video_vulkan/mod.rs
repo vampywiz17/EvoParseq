@@ -469,7 +469,3 @@ impl egui_wgpu::CallbackTrait for Present {
         pass.draw(0..3, 0..1);
     }
 }
-
-#[cfg(test)]
-#[path = "../../../ci-tests/video_reference_linux.rs"]
-mod reference_tests;

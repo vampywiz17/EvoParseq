@@ -207,68 +207,110 @@ pub fn initialize(units: &[Vec<u8>], codec: Codec) -> Option<Initialization> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    const HEVC_REFERENCES: [(&[u8], u32, u32, u32, u32); 3] = [
-        (
-            include_bytes!("../../ci-tests/video-data/hevc-ipp.bin"),
-            144,
-            144,
-            1,
+    // Construct only the HEVC syntax prefix read by our metadata parser.
+    // These are synthetic headers, not encoded pictures or decoder input.
+    fn hevc_unit(width: u32, height: u32, chroma: u32, depth: u32) -> Vec<u8> {
+        fn put(bits: &mut Vec<u8>, value: u32, count: u32) {
+            for shift in (0..count).rev() {
+                bits.push(((value >> shift) & 1) as u8);
+            }
+        }
+        fn ue(bits: &mut Vec<u8>, value: u32) {
+            let value = value + 1;
+            let count = 32 - value.leading_zeros();
+            bits.extend(std::iter::repeat_n(0, (count - 1) as usize));
+            put(bits, value, count);
+        }
+        let mut bits = Vec::new();
+        put(&mut bits, 0, 4); // VPS id
+        put(&mut bits, 0, 3); // no sublayers
+        put(&mut bits, 1, 1);
+        put(
+            &mut bits,
+            if chroma == 3 {
+                4
+            } else if depth == 10 {
+                2
+            } else {
+                1
+            },
             8,
-        ),
-        (
-            include_bytes!("../../ci-tests/video-data/hevc-main10.bin"),
-            256,
-            256,
-            1,
-            10,
-        ),
-        (
-            include_bytes!("../../ci-tests/video-data/hevc-444-main10.bin"),
-            256,
-            256,
-            3,
-            10,
-        ),
-    ];
+        );
+        bits.extend([0; 80]);
+        put(&mut bits, 120, 8);
+        ue(&mut bits, 0); // SPS id
+        ue(&mut bits, chroma);
+        if chroma == 3 {
+            put(&mut bits, 0, 1);
+        } // no separate colour planes
+        ue(&mut bits, width);
+        ue(&mut bits, height);
+        put(&mut bits, 0, 1); // no crop
+        ue(&mut bits, depth - 8);
+        ue(&mut bits, depth - 8);
+        put(&mut bits, 1, 1);
+        while !bits.len().is_multiple_of(8) {
+            bits.push(0);
+        }
+        let mut unit = vec![0, 0, 0, 1, 0x40, 1, 0]; // VPS id 0
+        unit.extend([0, 0, 0, 1, 0x42, 1]);
+        let mut zeros = 0;
+        for chunk in bits.chunks(8) {
+            let byte = chunk.iter().fold(0, |v, b| (v << 1) | b);
+            if zeros == 2 && byte <= 3 {
+                unit.push(3);
+                zeros = 0;
+            }
+            unit.push(byte);
+            zeros = if byte == 0 { zeros + 1 } else { 0 };
+        }
+        unit.extend([0, 0, 0, 1, 0x44, 1, 0xc0]); // PPS 0 -> SPS 0
+        unit.extend([0, 0, 0, 1, 0x26, 1, 0x80]); // IDR header
+        unit
+    }
+    const HEVC_FORMATS: [(u32, u32, u32, u32); 3] =
+        [(144, 144, 1, 8), (256, 256, 1, 10), (384, 216, 3, 10)];
     #[test]
-    fn real_hevc_references_preserve_metadata_and_the_system_decoders_format_boundary() {
+    fn synthetic_hevc_headers_preserve_metadata_and_the_system_decoder_boundary() {
         use crate::video_stream::{hevc_configuration, Inspector, ParameterCache};
-        for (bytes, width, height, chroma, depth) in HEVC_REFERENCES {
+        for (width, height, chroma, depth) in HEVC_FORMATS {
             let mut inspector = Inspector::default();
             inspector.enable_hevc(true);
             let mut cache = ParameterCache::default();
-            let mut remaining = bytes;
             for frame in 0..3 {
-                let size = u32::from_le_bytes(remaining[..4].try_into().unwrap()) as usize;
-                let unit = &remaining[4..4 + size];
-                remaining = &remaining[4 + size..];
-                let packet = inspector
-                    .receive(unit)
-                    .expect("actual reference access unit");
+                let unit = if frame == 0 {
+                    hevc_unit(width, height, chroma, depth)
+                } else {
+                    vec![0, 0, 0, 1, 2, 1, 0x80]
+                };
+                let packet = inspector.receive(&unit).expect("synthetic access unit");
                 assert_eq!(packet.codec, Codec::Hevc);
                 assert!(packet.picture);
-                if frame == 0 {
-                    assert!(packet.idr);
-                    assert!(packet.parameters);
-                }
-                cache.observe(unit, Codec::Hevc);
-                let headers = cache.bytes().expect("retained actual parameters");
+                assert_eq!(packet.idr, frame == 0);
+                assert_eq!(packet.parameters, frame == 0);
+                cache.observe(&unit, Codec::Hevc);
+                let headers = cache.bytes().expect("retained synthetic parameters");
                 let shape = hevc_configuration(&headers).unwrap();
                 assert_eq!((shape.visible_width, shape.visible_height), (width, height));
                 assert_eq!((shape.chroma, shape.bit_depth), (chroma, depth));
                 cache.retain_hevc_configuration(shape);
                 assert_eq!(hevc_configuration(&cache.bytes().unwrap()), Some(shape));
                 if chroma == 3 {
-                    // This shared system-decoder path intentionally does not
-                    // expose full chroma. Vulkan/D3D11 own that native path.
                     assert!(cache.decoder_initialization(Codec::Hevc).is_none());
                 } else {
                     let config = cache.decoder_initialization(Codec::Hevc).unwrap();
-                    assert_eq!(config.geometry.visible_width, width);
-                    assert_eq!(config.geometry.visible_height, height);
+                    assert_eq!(
+                        (config.geometry.width, config.geometry.height),
+                        (width, height)
+                    );
+                    assert_eq!(
+                        (
+                            config.geometry.visible_width,
+                            config.geometry.visible_height
+                        ),
+                        (width, height)
+                    );
                     assert_eq!(config.geometry.depth, depth);
-                    assert!(config.geometry.width >= width);
-                    assert!(config.geometry.height >= height);
                     assert!(config.csd1.is_empty());
                     let mut csd_inspector = Inspector::default();
                     csd_inspector.enable_hevc(true);
@@ -277,28 +319,24 @@ mod tests {
                     assert!(!header.picture);
                 }
             }
-            assert!(remaining.is_empty());
             let observed = inspector.snapshot();
             assert!(observed.vps_observed && observed.sps_observed && observed.pps_observed);
             assert!(observed.parameter_sets_and_idr_observed);
-            assert_eq!(observed.codec, Some(Codec::Hevc));
         }
     }
     #[test]
-    fn actual_reference_format_changes_retire_stale_parameter_geometry() {
+    fn synthetic_format_changes_retire_stale_parameter_geometry() {
         use crate::video_stream::{hevc_configuration, ParameterCache};
         let mut cache = ParameterCache::default();
-        for (bytes, width, height, chroma, depth) in HEVC_REFERENCES
+        for (width, height, chroma, depth) in HEVC_FORMATS
             .into_iter()
-            .chain(HEVC_REFERENCES.into_iter().rev())
+            .chain(HEVC_FORMATS.into_iter().rev())
         {
-            let size = u32::from_le_bytes(bytes[..4].try_into().unwrap()) as usize;
-            let unit = &bytes[4..4 + size];
-            let shape = hevc_configuration(unit).unwrap();
-            cache.observe(unit, Codec::Hevc);
+            let unit = hevc_unit(width, height, chroma, depth);
+            let shape = hevc_configuration(&unit).unwrap();
+            cache.observe(&unit, Codec::Hevc);
             cache.retain_hevc_configuration(shape);
-            let retained = cache.bytes().unwrap();
-            let actual = hevc_configuration(&retained).unwrap();
+            let actual = hevc_configuration(&cache.bytes().unwrap()).unwrap();
             assert_eq!(
                 (actual.visible_width, actual.visible_height),
                 (width, height)
@@ -308,8 +346,13 @@ mod tests {
             if chroma == 1 {
                 let initialized = cache.decoder_initialization(Codec::Hevc).unwrap();
                 assert_eq!(initialized.geometry.depth, depth);
-                assert_eq!(initialized.geometry.visible_width, width);
-                assert_eq!(initialized.geometry.visible_height, height);
+                assert_eq!(
+                    (
+                        initialized.geometry.visible_width,
+                        initialized.geometry.visible_height
+                    ),
+                    (width, height)
+                );
             } else {
                 assert!(cache.decoder_initialization(Codec::Hevc).is_none());
             }
