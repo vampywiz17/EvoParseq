@@ -1346,19 +1346,38 @@ mod tests {
             };
             let (result, server_result) = tokio::time::timeout(Duration::from_secs(10), async {
                 tokio::join!(
-                    run(
-                        local_socket().unwrap(),
-                        client_identity,
-                        1,
-                        "client",
-                        "client-fixture",
-                        (answer, signaling),
-                        &mut client
-                    ),
-                    peer
+                    async {
+                        let result = run(
+                            local_socket().unwrap(),
+                            client_identity,
+                            1,
+                            "client",
+                            "client-fixture",
+                            (answer, signaling),
+                            &mut client,
+                        )
+                        .await;
+                        if let Err(error) = &result {
+                            eprintln!("{mode} client: {error:#}");
+                        }
+                        result
+                    },
+                    async {
+                        let result = peer.await;
+                        if let Err(error) = &result {
+                            eprintln!("{mode} server: {error:#}");
+                        }
+                        result
+                    }
                 )
             })
-            .await?;
+            .await
+            .with_context(|| {
+                format!(
+                    "{mode}: authenticated={}, events={:?}",
+                    client.authenticated, client.events
+                )
+            })?;
             server_result?;
             let error = result.unwrap_err();
             assert!(client.authenticated);
