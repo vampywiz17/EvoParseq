@@ -122,7 +122,7 @@ fn timestamp(mut bytes: &[u8]) -> Option<u64> {
     while bytes.len() >= header_len {
         // SAFETY: the complete header is within bytes, which may be unaligned.
         let header = unsafe { bytes.as_ptr().cast::<libc::cmsghdr>().read_unaligned() };
-        let len = header.cmsg_len as usize;
+        let len = header.cmsg_len;
         if len < header_len || len > bytes.len() {
             return None;
         }
