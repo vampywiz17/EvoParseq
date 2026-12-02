@@ -439,7 +439,19 @@ impl Reliable {
     fn receive(&mut self, b: &[u8]) -> Result<Received> {
         self.receive_at(b, Instant::now())
     }
+    pub(crate) fn bandwidth_event(&mut self) -> Option<crate::NetworkEvent> {
+        self.bandwidth.take_event()
+    }
+
     pub(crate) fn receive_at(&mut self, b: &[u8], now: Instant) -> Result<Received> {
+        self.receive_timed(b, now, crate::ReceiveTime::application(now))
+    }
+    pub(crate) fn receive_timed(
+        &mut self,
+        b: &[u8],
+        now: Instant,
+        arrival: crate::ReceiveTime,
+    ) -> Result<Received> {
         if b.is_empty() {
             bail!("Empty reliable packet")
         }
@@ -499,7 +511,7 @@ impl Reliable {
         }
         if b[0] == 6 {
             let ack = if let Some(highest) = self.highest {
-                self.bandwidth.probe(b, highest, now);
+                self.bandwidth.probe(b, highest, arrival);
                 self.bandwidth
                     .take_feedback()
                     .and_then(|sample| self.ack(Some(sample)))
@@ -543,7 +555,7 @@ impl Reliable {
             self.buffered += len;
             self.packets.insert(seq, b[..len].to_vec());
             if b[1] == 0 {
-                self.bandwidth.ordinary(seq, b.len(), now);
+                self.bandwidth.ordinary(seq, b.len(), arrival);
             }
         }
         if seq == self.frontier {
@@ -790,6 +802,43 @@ fn receive_frontier_releases_buffered_frames_and_keeps_ack_window() -> Result<()
         &ack.unwrap()[10..],
         &[4u64, 68, 3].map(u64::to_le_bytes).concat()
     );
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn feedback_uses_receive_time_without_changing_ack_frontier_or_rtt() -> Result<()> {
+    let start = Instant::now();
+    let mut sender = Reliable::default();
+    let mut receiver = Reliable::default();
+    let packets = sender.frame(&vec![9; 1170 * 20])?;
+    for (index, packet) in packets.iter().enumerate() {
+        let application = start + Duration::from_micros(index as u64 * 800);
+        let time = crate::ReceiveTime {
+            application,
+            kernel_ns: Some(1_000_000_000 + index as u64 * 300_000),
+        };
+        let (_, ack) = receiver.receive_timed(packet, application, time)?;
+        let ack = ack.unwrap();
+        if index + 1 == packets.len() {
+            let (low, high) = ack_bandwidth(&ack).unwrap();
+            assert!((low - packet.len() as f64 / 0.0003).abs() < 0.001);
+            assert_eq!(low, high);
+            assert_eq!(ack[0], 4);
+            assert!(matches!(
+                receiver.bandwidth_event(),
+                Some(crate::NetworkEvent::BandwidthFeedback {
+                    timing: "kernel_software",
+                    ..
+                })
+            ));
+            assert!(receiver.bandwidth_event().is_none());
+        } else {
+            assert_eq!(ack[0], 3);
+        }
+    }
+    assert_eq!(receiver.next, packets.len() as u64);
+    assert!(receiver.rtt(start + Duration::from_secs(1)).is_none());
     Ok(())
 }
 

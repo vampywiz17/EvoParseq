@@ -11,6 +11,8 @@ pub mod display_refresh;
 mod dtls_records;
 mod input;
 mod liveness;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+mod receive_linux;
 mod signaling;
 pub use liveness::{NetworkEvent, PeerClose};
 mod parallel_display_probe;
@@ -24,7 +26,7 @@ use anyhow::{bail, ensure, Context, Result};
 pub use audio::AudioCodec;
 pub use control::{ClientControl, PeerState, MAX_CLIPBOARD_BYTES};
 pub use cursor::{CursorFormat, CursorImage};
-pub use datagram::Datagram;
+pub use datagram::{Datagram, ReceiveTime};
 
 pub use input::{Input, InputBatch, Keyboard};
 use serde::Deserialize;

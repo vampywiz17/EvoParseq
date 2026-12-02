@@ -33,6 +33,14 @@ impl PeerClose {
 #[derive(Clone, Debug, Serialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum NetworkEvent {
+    BandwidthFeedback {
+        lower_bytes_per_second: f64,
+        upper_bytes_per_second: f64,
+        timing: &'static str,
+        intervals: u32,
+        receive_gap_us: f64,
+        application_gap_us: f64,
+    },
     SignalingLost {
         cause: &'static str,
         close_code: Option<u16>,

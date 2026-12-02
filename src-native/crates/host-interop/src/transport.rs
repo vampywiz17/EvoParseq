@@ -171,7 +171,9 @@ pub fn local_socket() -> Result<UdpSocket> {
         .bind(&SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), 0).into())
         .context("Bind dual-stack UDP socket")?;
     socket.set_nonblocking(true)?;
-    UdpSocket::from_std(socket.into()).context("Register dual-stack UDP socket")
+    let socket = UdpSocket::from_std(socket.into()).context("Register dual-stack UDP socket")?;
+    crate::datagram::enable_receive_time(&socket);
+    Ok(socket)
 }
 fn canonical_ip(ip: IpAddr) -> IpAddr {
     match ip {
@@ -770,7 +772,8 @@ pub async fn run(
     let mut outputs_available = Vec::new();
     let (mut received, mut sent) = (0u64, 0u64);
     let mut reported = Instant::now();
-    let mut arrival = reported;
+    let mut arrival = crate::ReceiveTime::application(reported);
+    let mut arrival_now = reported;
     let mut bandwidth_reported = false;
     loop {
         if last_heartbeat.elapsed() >= crate::liveness::PEER_TIMEOUT {
@@ -911,8 +914,8 @@ pub async fn run(
                     controls_sent += 1;
                 }
             },
-            r=socket.recv_from(&mut buf)=>{
-                let(n,src)=match r {
+            r=socket.recv_from_timed(&mut buf)=>{
+                let(n,src,time)=match r {
                     Ok(v)=>v,
                     Err(err) if unreachable(&err)=>continue,
                     Err(_)=>bail!("Phaze UDP receive failed")
@@ -924,7 +927,8 @@ pub async fn run(
                     continue
                 }
                 received=received.saturating_add(n as u64);
-                arrival=Instant::now();
+                arrival=time;
+                arrival_now=Instant::now();
                 c.set_now(start.elapsed());
                 datagram_len = n;
             }
@@ -968,7 +972,7 @@ pub async fn run(
                 Some(wire::Envelope::Reliable(payload)) => payload,
                 None => continue,
             };
-            let (frames, ack) = reliable.receive_at(payload, arrival)?;
+            let (frames, ack) = reliable.receive_timed(payload, arrival_now, arrival)?;
             if let Some(ack) = ack {
                 send(&mut c, &ack)?;
                 if !bandwidth_reported && first_bandwidth_feedback.is_none() {
@@ -1178,6 +1182,9 @@ pub async fn run(
             sink.rtt(reliable.rtt(now));
             sink.input_delivery(reliable.input_delivery(now));
             sink.traffic(received, sent);
+            if let Some(event) = reliable.bandwidth_event() {
+                sink.network_event(&event);
+            }
             reported = Instant::now();
         }
     }
