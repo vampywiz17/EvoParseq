@@ -100,3 +100,37 @@ distinguish transport delays from queue depth/wait, frame drops and MediaCodec
 feed/output behavior if stuttering persists.
 
 Profile API: [Cargo profiles and package overrides](https://doc.rust-lang.org/cargo/reference/profiles.html).
+
+## Android log export follow-up
+
+The next normal-client test reported only a slight improvement and continued
+stuttering. Its device report confirmed a 32-bit ARMv7 Android 14 process. Across
+123 logged train samples, unweighted mean application spacing was 206.7 us and
+kernel spacing 19.7 us. These are selected train measurements, not a CPU profile,
+full-session throughput measurement or proof that the network is loss-free.
+They indicate local processing/scheduling/queue effects but do not identify the
+responsible stage. The request was 60 FPS with a 50 Mbit/s maximum; the actual
+encoded dimensions and actual video payload rate were absent from the log.
+
+Inspection also found that Android's existing ZIP export included the event log
+and device information but omitted the playback snapshots already visible to
+the UI. Opt-in `phaze_playback` entries now retain whitelisted playback fields
+every two seconds using the existing stats poll and bounded event logger. The
+OS-free cadence and field selection live in shared Rust and have synthetic
+regression tests. Disabled logging performs no extra queue snapshot or event
+serialization; there is no new thread, timer, decoded-frame copy or readback.
+
+Entries include observed codec/component/geometry, actual received/payload rates,
+Surface output releases/skips, compressed queue depth/peak/bytes, accepted/dropped
+compressed units, recovery state and measured queue wait. Queue wait is null
+until a measurement exists. Compressed units include configuration units and
+must not be treated as pictures. Surface releases are successful MediaCodec
+release calls, not proof of compositor display or scanout. The component name
+does not establish hardware execution. The stage is the last observed backend
+stage, not a measured duration of a blocked operation. Raw errors, account data,
+URLs and arbitrary status fields are excluded from the exported event.
+
+The existing ZIP exporter already includes these events, including after
+disconnect. No helper APK or special startup variable is needed. A fresh normal
+session report can then distinguish queue starvation, queued-work buildup and
+output skipping; the remaining cause is not declared fixed without that data.

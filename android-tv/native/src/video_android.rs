@@ -228,6 +228,16 @@ impl Pipeline {
             error,
         }
     }
+
+    /// Called only by the opt-in, sampled logger; do not clone on each poll.
+    pub fn queue_diagnostic(&self) -> crate::video_output::Snapshot {
+        self.state
+            .queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .report
+            .clone()
+    }
 }
 impl Drop for Pipeline {
     fn drop(&mut self) {
