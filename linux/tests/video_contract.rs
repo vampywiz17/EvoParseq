@@ -404,6 +404,8 @@ mod control;
 mod event_log;
 #[path = "../../src-native/src/video_output.rs"]
 mod video_output;
+#[path = "../../src-native/src/codec_initialization.rs"]
+mod codec_initialization;
 #[path = "../../src-native/src/video_stream.rs"]
 mod video_stream;
 

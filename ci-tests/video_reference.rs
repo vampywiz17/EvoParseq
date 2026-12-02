@@ -299,7 +299,7 @@ mod tests {
                     let (native, pitch) = first.dxgi();
                     assert_eq!(native.len(), pitch as usize * if full { 8 } else { 12 });
                     let mut swapped = bytes.clone();
-                    for pixel in swapped.chunks_exact_mut(4) {
+                    for pixel in swapped.as_chunks_mut::<4>().0 {
                         pixel.swap(0, 2);
                     }
                     assert!(first.rgba8(&swapped, 64, false).unwrap().mismatches > 0);

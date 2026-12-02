@@ -20,6 +20,8 @@ mod audio_windows;
 #[cfg(windows)]
 mod branding;
 mod clipboard_sync;
+#[cfg(any(target_os = "android", test))]
+mod codec_initialization;
 mod connection_settings;
 #[cfg(windows)]
 mod connection_settings_ui;

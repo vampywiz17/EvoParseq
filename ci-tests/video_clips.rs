@@ -86,7 +86,7 @@ impl Clip {
             let points = bytes.get(..count * 8).ok_or("truncated samples")?;
             if index == frame {
                 let mut result = Vec::new();
-                for point in points.chunks_exact(8) {
+                for point in points.as_chunks::<8>().0 {
                     let x = u16::from_le_bytes([point[0], point[1]]) as usize;
                     let y = u16::from_le_bytes([point[2], point[3]]) as usize;
                     if x >= self.width as usize || y >= self.height as usize {
