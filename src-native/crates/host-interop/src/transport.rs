@@ -790,6 +790,7 @@ pub async fn run(
             }
             bail!("Phaze first video timed out");
         }
+        let mut datagram_len = 0;
         let mut stream_request = None;
         let mut recovery_output = None;
         let mut first_bandwidth_feedback = None;
@@ -925,14 +926,26 @@ pub async fn run(
                 received=received.saturating_add(n as u64);
                 arrival=Instant::now();
                 c.set_now(start.elapsed());
-                c.feed(&buf[..n]).map_err(|_|anyhow::anyhow!("Phaze DTLS record rejected"))?;
+                datagram_len = n;
             }
         }
+        let mut records = crate::dtls_records::Records::new(
+            &buf[..datagram_len],
+            c.local_connection_id().map_or(0, <[u8]>::len),
+        );
         loop {
+            let record = records.next();
+            if let Some(record) = record {
+                c.feed(record)
+                    .map_err(|_| anyhow::anyhow!("Phaze DTLS record rejected"))?;
+            }
             let b = c
                 .recv()
                 .map_err(|_| anyhow::anyhow!("Phaze DTLS read failed"))?;
             if b.is_empty() {
+                if record.is_some() {
+                    continue;
+                }
                 break;
             }
             let payload = match wire::envelope(&b) {
@@ -1293,43 +1306,51 @@ mod tests {
                             .await?;
                         continue;
                     }
-                    server
-                        .feed(&bytes[..len])
-                        .map_err(|e| anyhow::anyhow!("Fixture feed: {e:?}"))?;
-                    if !server.is_handshake_complete() {
+                    for record in crate::dtls_records::Records::new(&bytes[..len], 8) {
                         server
-                            .handshake()
-                            .map_err(|e| anyhow::anyhow!("Fixture handshake: {e:?}"))?;
-                    }
-                    if server.is_handshake_complete() {
-                        loop {
-                            let message = server
-                                .recv()
-                                .map_err(|e| anyhow::anyhow!("Fixture read: {e:?}"))?;
-                            if message.is_empty() {
-                                break;
-                            }
-                            match wire::envelope(&message) {
-                                Some(wire::Envelope::Close(_)) => return Ok::<_, anyhow::Error>(()),
-                                Some(wire::Envelope::Reliable(payload)) => {
-                                    let (_, ack) = reliable.receive_at(payload, Instant::now())?;
-                                    if let Some(ack) = ack {
-                                        send(&mut server, &ack)?;
+                            .feed(record)
+                            .map_err(|e| anyhow::anyhow!("Fixture feed: {e:?}"))?;
+                        if !server.is_handshake_complete() {
+                            server
+                                .handshake()
+                                .map_err(|e| anyhow::anyhow!("Fixture handshake: {e:?}"))?;
+                        }
+                        if server.is_handshake_complete() {
+                            loop {
+                                let message = server
+                                    .recv()
+                                    .map_err(|e| anyhow::anyhow!("Fixture read: {e:?}"))?;
+                                if message.is_empty() {
+                                    break;
+                                }
+                                match wire::envelope(&message) {
+                                    Some(wire::Envelope::Close(_)) => {
+                                        return Ok::<_, anyhow::Error>(())
                                     }
-                                    if !hello {
-                                        hello = true;
-                                        lost.notified().await;
-                                        if mode == "remote_close" {
-                                            server.send(&[0xcd, 1, 2]).map_err(|e| {
-                                                anyhow::anyhow!("Fixture close: {e:?}")
-                                            })?;
+                                    Some(wire::Envelope::Reliable(payload)) => {
+                                        let (_, ack) =
+                                            reliable.receive_at(payload, Instant::now())?;
+                                        if let Some(ack) = ack {
+                                            send(&mut server, &ack)?;
+                                        }
+                                        if !hello {
+                                            hello = true;
+                                            lost.notified().await;
+                                            if mode == "remote_close" {
+                                                server.send(&[0xcd, 1, 2]).map_err(|e| {
+                                                    anyhow::anyhow!("Fixture close: {e:?}")
+                                                })?;
+                                            }
                                         }
                                     }
+                                    _ => {}
                                 }
-                                _ => {}
                             }
                         }
                     }
+                    // Coalesce records deliberately: the receiver must retain
+                    // each authenticated message boundary, including close.
+                    let mut datagram = Vec::new();
                     loop {
                         let packet = server
                             .pop()
@@ -1337,7 +1358,10 @@ mod tests {
                         if packet.is_empty() {
                             break;
                         }
-                        socket.send_to(&packet, from).await?;
+                        datagram.extend(packet);
+                    }
+                    if !datagram.is_empty() {
+                        socket.send_to(&datagram, from).await?;
                     }
                     if hello && mode == "remote_close" {
                         return Ok(());

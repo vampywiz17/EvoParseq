@@ -8,6 +8,7 @@ mod cursor;
 mod datagram;
 pub mod display_layout;
 pub mod display_refresh;
+mod dtls_records;
 mod input;
 mod liveness;
 mod signaling;

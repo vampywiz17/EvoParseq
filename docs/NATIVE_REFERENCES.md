@@ -309,6 +309,20 @@ error suppression is introduced. The pinned certificate and endpoint remain
 mandatory. purecrypto 0.10.4 already discards unauthenticated malformed/replayed
 DTLS records internally; a returned crypto error must not be blindly ignored.
 
+The encrypted fixture also established a record-boundary issue: purecrypto
+0.10.4's public DTLS recv() drains a concatenated plaintext buffer, not a queue
+of messages. Feeding an entire datagram containing several application records
+before draining can therefore merge a Phaze reliable frame and heartbeat/close.
+The shared adapter now borrows each complete DTLS 1.2 record and drains after
+feeding it. It uses the negotiated local CID length, performs no ciphertext
+copy, and leaves authentication, epoch, replay and CID validation to purecrypto.
+Malformed/truncated tails are discarded, not treated as authenticated activity.
+The synthetic host deliberately coalesces records and verifies remote close,
+heartbeat timeout, and bounded client shutdown. This does not establish that
+coalescing caused the maintainer's earlier live disconnects.
+[DTLS framing](https://www.rfc-editor.org/rfc/rfc6347.html#section-4.1)
+and [CID framing](https://www.rfc-editor.org/rfc/rfc9146.html#section-4).
+
 Offline tests use original synthetic messages and in-memory WebSocket pairs
 with paused Tokio time. They cover liveness, reconnect/backoff, policy/auth
 failure, no peer re-offer, and cancellation while the transport continues polling.
