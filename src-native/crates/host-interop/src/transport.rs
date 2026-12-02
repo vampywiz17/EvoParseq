@@ -1274,7 +1274,7 @@ mod tests {
                 }
             }));
             let peer = async {
-                let mut bytes = [0; 65536];
+                let mut bytes = vec![0; 65536];
                 let mut reliable = wire::Reliable::default();
                 let mut hello = false;
                 loop {
@@ -1347,7 +1347,7 @@ mod tests {
             let (result, server_result) = tokio::time::timeout(Duration::from_secs(10), async {
                 tokio::join!(
                     async {
-                        let result = run(
+                        let result = Box::pin(run(
                             local_socket().unwrap(),
                             client_identity,
                             1,
@@ -1355,7 +1355,7 @@ mod tests {
                             "client-fixture",
                             (answer, signaling),
                             &mut client,
-                        )
+                        ))
                         .await;
                         if let Err(error) = &result {
                             eprintln!("{mode} client: {error:#}");
@@ -1363,7 +1363,7 @@ mod tests {
                         result
                     },
                     async {
-                        let result = peer.await;
+                        let result = Box::pin(peer).await;
                         if let Err(error) = &result {
                             eprintln!("{mode} server: {error:#}");
                         }
