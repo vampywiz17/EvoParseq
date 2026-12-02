@@ -211,6 +211,13 @@ requirements. There is no new VDD-creation feature in the client from this revie
 
 ## Experimental Phaze-compatible adapter
 
+Linux HEVC 4:4:4 uses the same Vulkan Video decoder for both compatible host
+protocols. See [format support, native plane adapter and validation](linux-vulkan-444.md).
+The implementation uses documented Vulkan APIs and an explicitly documented
+local read-only plane adapter in the already vendored Linux HAL. Proprietary
+Phaze binaries/source are not incorporated. GPU processing remains distinct
+from the project's Zero copy mode.
+
 The [adapter](../src-native/crates/host-interop/README.md) is EvoParseq's Rust
 implementation for compatible Phaze hosts. Its message layouts were derived from
 observations on maintainer-controlled test systems. Authentication, DTLS and
