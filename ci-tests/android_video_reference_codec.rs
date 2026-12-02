@@ -13,6 +13,16 @@ pub(super) fn finish(state: &State, decoder: Option<&mut Decoder>) -> Result<()>
     if !state.reference_eos.load(Ordering::Acquire) {
         return Ok(());
     }
+    // The JNI producer publishes this request only after queuing the last AU,
+    // and accepts no further fixture input. Re-read the queue after Acquire:
+    // the worker's earlier empty pop may predate that final enqueue. This is
+    // the only worker, so an empty queue here also means no AU is pending.
+    {
+        let queue = state.queue.lock().unwrap_or_else(|e| e.into_inner());
+        if queue.stopped || queue.report.queue_depth != 0 {
+            return Ok(());
+        }
+    }
     let Some(decoder) = decoder else {
         return Ok(());
     };
