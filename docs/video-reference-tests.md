@@ -20,7 +20,7 @@ fixed eight-code-value RGB8 tolerance. Capture output never defines its referenc
 
 ## Execution and limits
 
-- Windows: `cargo test --locked --manifest-path src-native/Cargo.toml video_reference -- --nocapture --test-threads=1`.
+- Windows: `cargo test --locked --manifest-path src-native/Cargo.toml reference_tests -- --nocapture --test-threads=1`.
   Raw inputs pass through the production VideoProcessorBlt and pre-Present
   backbuffer capture. With the default `vendor-video` feature, compressed clips
   pass through the direct D3D11 decoder and the same presenter. Native decoder
@@ -51,6 +51,11 @@ fixed eight-code-value RGB8 tolerance. Capture output never defines its referenc
   reports 4:4:4 unsupported. PixelCopy ARGB8888 checks Main10 decoding/color only,
   not 10-bit presentation precision. No runnable case returns a failed diagnostic,
   not a fabricated success. Normal APKs omit the fixture data and EOS/capture hooks.
+
+Compressed RGB samples establish agreement within their fixed tolerance, not
+exact presentation timestamps: visually similar consecutive pictures can match
+the same RGB8 reference. The separate moving synthetic patterns have deliberately
+distinct frame identities and test stale-frame rejection without that ambiguity.
 
 Native setup or pixel mismatch after a capability was advertised fails the test.
 UNSUPPORTED messages are deliberate hardware/profile limits; CI build success
