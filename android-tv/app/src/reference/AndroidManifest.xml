@@ -1,0 +1,6 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+    <application android:label="EvoParseq offline video tests" tools:replace="android:label">
+        <activity android:name="app.evoparseq.tv.VideoReferenceActivity" android:exported="false" />
+    </application>
+</manifest>

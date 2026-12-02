@@ -4,6 +4,10 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
+// Dedicated, explicitly selected offline test APK; separate application data.
+val videoReferenceTests = providers.gradleProperty("videoReferenceTests").isPresent
+val nativeDirectory = if (videoReferenceTests) "src/reference/jniLibs" else "src/main/jniLibs"
+
 android {
     namespace = "app.evoparseq.tv"
     compileSdk = 36
@@ -40,6 +44,8 @@ android {
     lint { abortOnError = true }
 }
 
+if (videoReferenceTests) { apply(from = "../../ci-tests/android-video-reference.gradle") }
+
 dependencies {
     // Stable Compose 1.10.5 matches TV Material 1.1's 1.10.x API baseline.
     // Newer Compose 1.12 requires the separate API 37 / AGP 9 toolchain.
@@ -55,7 +61,7 @@ dependencies {
 tasks.register("verifyNativeLibraries") {
     doLast {
         listOf("arm64-v8a", "armeabi-v7a").forEach { abi ->
-            check(file("src/main/jniLibs/$abi/libevoparseq_tv.so").isFile) {
+            check(file("$nativeDirectory/$abi/libevoparseq_tv.so").isFile) {
                 "Missing Rust library for $abi; run the cargo-ndk build in README.md first."
             }
         }

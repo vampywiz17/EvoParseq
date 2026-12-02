@@ -207,6 +207,114 @@ pub fn initialize(units: &[Vec<u8>], codec: Codec) -> Option<Initialization> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    const HEVC_REFERENCES: [(&[u8], u32, u32, u32, u32); 3] = [
+        (
+            include_bytes!("../../ci-tests/video-data/hevc-ipp.bin"),
+            144,
+            144,
+            1,
+            8,
+        ),
+        (
+            include_bytes!("../../ci-tests/video-data/hevc-main10.bin"),
+            256,
+            256,
+            1,
+            10,
+        ),
+        (
+            include_bytes!("../../ci-tests/video-data/hevc-444-main10.bin"),
+            256,
+            256,
+            3,
+            10,
+        ),
+    ];
+    #[test]
+    fn real_hevc_references_preserve_metadata_and_the_system_decoders_format_boundary() {
+        use crate::video_stream::{hevc_configuration, Inspector, ParameterCache};
+        for (bytes, width, height, chroma, depth) in HEVC_REFERENCES {
+            let mut inspector = Inspector::default();
+            inspector.enable_hevc(true);
+            let mut cache = ParameterCache::default();
+            let mut remaining = bytes;
+            for frame in 0..3 {
+                let size = u32::from_le_bytes(remaining[..4].try_into().unwrap()) as usize;
+                let unit = &remaining[4..4 + size];
+                remaining = &remaining[4 + size..];
+                let packet = inspector
+                    .receive(unit)
+                    .expect("actual reference access unit");
+                assert_eq!(packet.codec, Codec::Hevc);
+                assert!(packet.picture);
+                if frame == 0 {
+                    assert!(packet.idr);
+                    assert!(packet.parameters);
+                }
+                cache.observe(unit, Codec::Hevc);
+                let headers = cache.bytes().expect("retained actual parameters");
+                let shape = hevc_configuration(&headers).unwrap();
+                assert_eq!((shape.visible_width, shape.visible_height), (width, height));
+                assert_eq!((shape.chroma, shape.bit_depth), (chroma, depth));
+                cache.retain_hevc_configuration(shape);
+                assert_eq!(hevc_configuration(&cache.bytes().unwrap()), Some(shape));
+                if chroma == 3 {
+                    // This shared system-decoder path intentionally does not
+                    // expose full chroma. Vulkan/D3D11 own that native path.
+                    assert!(cache.decoder_initialization(Codec::Hevc).is_none());
+                } else {
+                    let config = cache.decoder_initialization(Codec::Hevc).unwrap();
+                    assert_eq!(config.geometry.visible_width, width);
+                    assert_eq!(config.geometry.visible_height, height);
+                    assert_eq!(config.geometry.depth, depth);
+                    assert!(config.geometry.width >= width);
+                    assert!(config.geometry.height >= height);
+                    assert!(config.csd1.is_empty());
+                    let mut csd_inspector = Inspector::default();
+                    csd_inspector.enable_hevc(true);
+                    let header = csd_inspector.receive(&config.csd0).unwrap();
+                    assert!(header.parameters);
+                    assert!(!header.picture);
+                }
+            }
+            assert!(remaining.is_empty());
+            let observed = inspector.snapshot();
+            assert!(observed.vps_observed && observed.sps_observed && observed.pps_observed);
+            assert!(observed.parameter_sets_and_idr_observed);
+            assert_eq!(observed.codec, Some(Codec::Hevc));
+        }
+    }
+    #[test]
+    fn actual_reference_format_changes_retire_stale_parameter_geometry() {
+        use crate::video_stream::{hevc_configuration, ParameterCache};
+        let mut cache = ParameterCache::default();
+        for (bytes, width, height, chroma, depth) in HEVC_REFERENCES
+            .into_iter()
+            .chain(HEVC_REFERENCES.into_iter().rev())
+        {
+            let size = u32::from_le_bytes(bytes[..4].try_into().unwrap()) as usize;
+            let unit = &bytes[4..4 + size];
+            let shape = hevc_configuration(unit).unwrap();
+            cache.observe(unit, Codec::Hevc);
+            cache.retain_hevc_configuration(shape);
+            let retained = cache.bytes().unwrap();
+            let actual = hevc_configuration(&retained).unwrap();
+            assert_eq!(
+                (actual.visible_width, actual.visible_height),
+                (width, height)
+            );
+            assert_eq!((actual.chroma, actual.bit_depth), (chroma, depth));
+            assert_eq!(actual, shape);
+            if chroma == 1 {
+                let initialized = cache.decoder_initialization(Codec::Hevc).unwrap();
+                assert_eq!(initialized.geometry.depth, depth);
+                assert_eq!(initialized.geometry.visible_width, width);
+                assert_eq!(initialized.geometry.visible_height, height);
+            } else {
+                assert!(cache.decoder_initialization(Codec::Hevc).is_none());
+            }
+        }
+    }
     // Build standard baseline SPS syntax through frame cropping. No driver,
     // network, account or decoded image is involved in metadata validation.
     fn sps(width_mbs: u32, height_mbs: u32, bottom_crop: u32) -> Vec<u8> {

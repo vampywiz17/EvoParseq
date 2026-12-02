@@ -104,6 +104,8 @@ pub struct Snapshot {
     pub error: Option<String>,
 }
 struct State {
+    #[cfg(feature = "video-reference-tests")]
+    reference_eos: AtomicBool,
     queue: Mutex<Queue>,
     thread: OnceLock<thread::Thread>,
     counters: Arc<Counters>,
@@ -118,6 +120,8 @@ impl Pipeline {
             "The previous video decoder is still closing. Retry shortly; restart the app if it persists.");
         let lease = Lease;
         let state = Arc::new(State {
+            #[cfg(feature = "video-reference-tests")]
+            reference_eos: AtomicBool::new(false),
             queue: Mutex::new(Queue::with_display_policy(
                 crate::video_output::DisplayCatchUpPolicy::Adaptive,
             )),
@@ -272,6 +276,8 @@ unsafe extern "C" fn output(
         return;
     }
     let render = unsafe { (*info).flags } & ndk::AMEDIACODEC_BUFFER_FLAG_CODEC_CONFIG == 0;
+    #[cfg(feature = "video-reference-tests")]
+    let render = reference_codec::render(render, unsafe { &*info });
     if !c
         .outputs
         .lock()
@@ -596,6 +602,8 @@ fn run(state: &State, window: &NativeWindow, choices: Choices) -> Result<()> {
             return Ok(());
         }
         let Some(frame) = &pending else {
+            #[cfg(feature = "video-reference-tests")]
+            reference_codec::finish(state, decoder.as_mut())?;
             thread::park();
             continue;
         };
@@ -687,3 +695,7 @@ fn run(state: &State, window: &NativeWindow, choices: Choices) -> Result<()> {
             .recycle(frame.bytes);
     }
 }
+
+#[cfg(feature = "video-reference-tests")]
+#[path = "../../../ci-tests/android_video_reference_codec.rs"]
+pub(crate) mod reference_codec;

@@ -2498,6 +2498,12 @@ struct Renderer {
     synthetic_pixels_verified: bool,
     #[cfg(test)]
     rgb10_ramp_levels: Option<usize>,
+    #[cfg(test)]
+    reference_case: Option<crate::video_reference::Case>,
+    #[cfg(test)]
+    reference_clip: Option<(crate::video_clips::Clip, usize)>,
+    #[cfg(test)]
+    reference_result: Option<crate::video_reference::Comparison>,
     size: (u32, u32),
     output_format: DXGI_FORMAT,
     ten_bit_attempted: bool,
@@ -2778,6 +2784,12 @@ impl Renderer {
             synthetic_pixels_verified: false,
             #[cfg(test)]
             rgb10_ramp_levels: None,
+            #[cfg(test)]
+            reference_case: None,
+            #[cfg(test)]
+            reference_clip: None,
+            #[cfg(test)]
+            reference_result: None,
             size,
             output_format: DXGI_FORMAT_B8G8R8A8_UNORM,
             ten_bit_attempted: false,
@@ -3427,6 +3439,16 @@ impl Renderer {
         if self.rgb10_ramp_levels.is_some() && self.output_format == DXGI_FORMAT_R10G10B10A2_UNORM {
             self.rgb10_ramp_levels = Some(self.count_rgb10_levels(&back)?);
         }
+        #[cfg(test)]
+        if let Some(case) = self.reference_case {
+            self.reference_result = Some(reference_tests::capture(self, &back, size, case)?);
+        }
+        #[cfg(test)]
+        if let Some((clip, frame)) = self.reference_clip {
+            self.reference_result = Some(reference_tests::capture_clip(
+                self, &back, size, clip, frame,
+            )?);
+        }
         // The converted backbuffer can be retried while input is idle. Never
         // retain a decoded surface or repeat conversion just for a busy Present.
         self.pending_present = true;
@@ -3849,3 +3871,7 @@ mod tests {
         assert!(error.hresult.is_some());
     }
 }
+
+#[cfg(test)]
+#[path = "../../ci-tests/video_reference_windows.rs"]
+mod reference_tests;

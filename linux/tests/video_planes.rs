@@ -5,6 +5,8 @@ mod video_format;
 mod video_layout;
 #[path = "../src/video_planes.rs"]
 mod video_planes;
+#[path = "../../ci-tests/video_reference.rs"]
+mod video_reference;
 use ash::vk;
 use std::{sync::Arc, time::Duration};
 use wgpu::util::DeviceExt;
@@ -61,14 +63,38 @@ fn linux_original_444_planes_render_the_shared_shader_without_an_intermediate_im
             .await
             .unwrap();
         for ten_bit in [false, true] {
+            for full_range in [false, true] {
+                for frame in 0..3 {
+                    unsafe {
+                        exercise(
+                            &device,
+                            &queue,
+                            video_reference::Case::moving(frame, true, ten_bit, full_range),
+                        );
+                    }
+                }
+            }
+        }
+        for full_range in [false, true] {
             unsafe {
-                exercise(&device, &queue, ten_bit);
+                exercise(
+                    &device,
+                    &queue,
+                    video_reference::Case::ramp(true, full_range),
+                );
             }
         }
     });
 }
 
-unsafe fn exercise(device: &wgpu::Device, queue: &wgpu::Queue, ten_bit: bool) {
+unsafe fn exercise(device: &wgpu::Device, queue: &wgpu::Queue, case: video_reference::Case) {
+    let ten_bit = case.ten_bit;
+    let output_format = if ten_bit {
+        wgpu::TextureFormat::Rgba16Float
+    } else {
+        wgpu::TextureFormat::Rgba8Unorm
+    };
+    let pitch = (case.width * if ten_bit { 8 } else { 4 }).div_ceil(256) * 256;
     let hal = unsafe { device.as_hal::<wgpu::hal::api::Vulkan>() }.unwrap();
     let raw = hal.raw_device().clone();
     let gpu = hal.raw_physical_device();
@@ -89,8 +115,8 @@ unsafe fn exercise(device: &wgpu::Device, queue: &wgpu::Queue, ten_bit: bool) {
                 .format(pixel)
                 .flags(vk::ImageCreateFlags::MUTABLE_FORMAT)
                 .extent(vk::Extent3D {
-                    width: 4,
-                    height: 4,
+                    width: case.width,
+                    height: case.height,
                     depth: 1,
                 })
                 .mip_levels(1)
@@ -131,24 +157,13 @@ unsafe fn exercise(device: &wgpu::Device, queue: &wgpu::Queue, ten_bit: bool) {
         _device: device.clone(),
     });
     let weak = Arc::downgrade(&owner);
-    // Layer zero is black; layer one is a chromatic constant. This catches
-    // wrong plane selection, UV swapping, ten-bit normalization and array layers.
-    let values = if ten_bit {
-        [512u16, 256, 768]
-    } else {
-        [128, 64, 192]
-    };
+    // The unused layer stays black. Only the selected layer contains the
+    // shared moving colour pattern or the 1024-level ten-bit ramp.
     let mut bytes = Vec::new();
-    for value in values {
-        for sample in [0, value] {
-            for _ in 0..16 {
-                if ten_bit {
-                    bytes.extend_from_slice(&(sample << 6).to_le_bytes());
-                } else {
-                    bytes.push(sample as u8);
-                }
-            }
-        }
+    for channel in 0..3 {
+        let plane = case.plane(channel).unwrap();
+        bytes.resize(bytes.len() + plane.len(), 0);
+        bytes.extend_from_slice(&plane);
     }
     // The pinned HAL has no public raw-buffer accessor. Keep this synthetic
     // upload entirely in documented Vulkan APIs instead of exposing internals.
@@ -251,15 +266,21 @@ unsafe fn exercise(device: &wgpu::Device, queue: &wgpu::Queue, ten_bit: bool) {
         .enumerate()
         .map(|(i, plane)| {
             vk::BufferImageCopy::default()
-                .buffer_offset((i * 32 * if ten_bit { 2 } else { 1 }) as u64)
+                .buffer_offset(
+                    (i as u64
+                        * u64::from(case.width)
+                        * u64::from(case.height)
+                        * 2
+                        * if ten_bit { 2 } else { 1 }),
+                )
                 .image_subresource(
                     vk::ImageSubresourceLayers::default()
                         .aspect_mask(plane)
                         .layer_count(2),
                 )
                 .image_extent(vk::Extent3D {
-                    width: 4,
-                    height: 4,
+                    width: case.width,
+                    height: case.height,
                     depth: 1,
                 })
         })
@@ -299,8 +320,8 @@ unsafe fn exercise(device: &wgpu::Device, queue: &wgpu::Queue, ten_bit: bool) {
     }
     drop(native_input);
     let size = wgpu::Extent3d {
-        width: 4,
-        height: 4,
+        width: case.width,
+        height: case.height,
         depth_or_array_layers: 2,
     };
     let planes =
@@ -339,7 +360,7 @@ unsafe fn exercise(device: &wgpu::Device, queue: &wgpu::Queue, ten_bit: bool) {
             entry_point: Some("fragment"),
             compilation_options: Default::default(),
             targets: &[Some(wgpu::ColorTargetState {
-                format: wgpu::TextureFormat::Rgba8Unorm,
+                format: output_format,
                 blend: None,
                 write_mask: wgpu::ColorWrites::ALL,
             })],
@@ -355,10 +376,10 @@ unsafe fn exercise(device: &wgpu::Device, queue: &wgpu::Queue, ten_bit: bool) {
             full_chroma: true,
             ten_bit,
         },
-        (4, 4),
-        (4, 4),
+        (case.width, case.height),
+        (case.width, case.height),
         [0; 4],
-        true,
+        case.full_range,
         false,
         0,
     );
@@ -373,21 +394,21 @@ unsafe fn exercise(device: &wgpu::Device, queue: &wgpu::Queue, ten_bit: bool) {
     let output = device.create_texture(&wgpu::TextureDescriptor {
         label: None,
         size: wgpu::Extent3d {
-            width: 2,
-            height: 2,
+            width: case.width,
+            height: case.height,
             depth_or_array_layers: 1,
         },
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba8Unorm,
+        format: output_format,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
     });
     let output_view = output.create_view(&Default::default());
     let readback = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("Offline synthetic readback only"),
-        size: 512,
+        size: u64::from(pitch) * u64::from(case.height),
         usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
@@ -424,13 +445,13 @@ unsafe fn exercise(device: &wgpu::Device, queue: &wgpu::Queue, ten_bit: bool) {
             buffer: &readback,
             layout: wgpu::TexelCopyBufferLayout {
                 offset: 0,
-                bytes_per_row: Some(256),
+                bytes_per_row: Some(pitch),
                 rows_per_image: None,
             },
         },
         wgpu::Extent3d {
-            width: 2,
-            height: 2,
+            width: case.width,
+            height: case.height,
             depth_or_array_layers: 1,
         },
     );
@@ -447,25 +468,20 @@ unsafe fn exercise(device: &wgpu::Device, queue: &wgpu::Queue, ten_bit: bool) {
         .unwrap();
     rx.recv_timeout(Duration::from_secs(10)).unwrap().unwrap();
     let result = readback.slice(..).get_mapped_range();
-    let max = if ten_bit { 1023. } else { 255. };
-    let y = f32::from(if ten_bit { 512u16 } else { 128 }) / max;
-    let u = -f32::from(if ten_bit { 256u16 } else { 64 }) / max;
-    let v = -u;
-    let expected = [
-        y + 1.5748 * v,
-        y - 0.187324 * u - 0.468124 * v,
-        y + 1.8556 * u,
-        1.,
-    ]
-    .map(|v| (v.clamp(0., 1.) * 255.).round() as u8);
-    for offset in [0, 4, 256, 260] {
-        for c in 0..4 {
-            assert!(
-                result[offset + c].abs_diff(expected[c]) <= 2,
-                "depth={ten_bit} actual={:?} expected={expected:?}",
-                &result[offset..offset + 4]
-            );
-        }
+    let report = if ten_bit {
+        case.rgba16f(&result, pitch as usize)
+    } else {
+        case.rgba8(&result, pitch as usize, false)
+    }
+    .unwrap();
+    assert_eq!(report.mismatches, 0, "{case:?}: {report:?}");
+    assert_eq!(report.pixels, (case.width * case.height) as usize);
+    if case.width == 1024 {
+        assert_eq!(report.capture_bits, 16);
+        assert!(
+            report.distinct_red > 256,
+            "Ten-bit conversion collapsed to eight bits: {report:?}"
+        );
     }
     drop(result);
     readback.unmap();

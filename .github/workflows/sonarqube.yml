@@ -285,8 +285,8 @@ jobs:
             -Dsonar.coverageReportPaths=coverage/powershell.xml
             -Dsonar.rust.lcov.reportPaths=coverage/rust.info,coverage/host-interop.info,coverage/dtls.info,coverage/linux.info
             -Dsonar.python.coverage.reportPaths=coverage/python.xml
-            -Dsonar.tests=ci-tests,linux/tests
-            -Dsonar.exclusions=ci-tests/**,linux/tests/**,coverage/**
+            -Dsonar.tests=ci-tests,linux/tests,android-tv/app/src/reference,android-tv/app/src/referenceTest
+            -Dsonar.exclusions=ci-tests/**,linux/tests/**,android-tv/app/src/reference/**,android-tv/app/src/referenceTest/**,coverage/**
         env:
           SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
 

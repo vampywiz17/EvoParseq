@@ -102,3 +102,15 @@ pub mod release_apk;
 
 #[path = "../../../src-native/src/release_http.rs"]
 mod release_http;
+
+#[cfg(any(test, feature = "video-reference-tests"))]
+#[path = "../../../ci-tests/video_reference.rs"]
+pub mod video_reference;
+
+#[cfg(any(test, feature = "video-reference-tests"))]
+#[path = "../../../ci-tests/video_clips.rs"]
+pub mod video_clips;
+
+#[cfg(all(target_os = "android", feature = "video-reference-tests"))]
+#[path = "../../../ci-tests/android_video_reference.rs"]
+mod video_reference_android;

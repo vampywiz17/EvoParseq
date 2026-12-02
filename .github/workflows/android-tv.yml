@@ -73,6 +73,24 @@ jobs:
               exit 1
             fi
           done
+      - name: Build isolated offline video-reference native adapters
+        working-directory: android-tv/native
+        run: |
+          for abi in arm64-v8a armeabi-v7a; do
+            export CMAKE_TOOLCHAIN_FILE="$RUNNER_TEMP/opus-$abi/android.toolchain.cmake"
+            cargo ndk -t "$abi" --platform 29 -o ../app/src/reference/jniLibs build --locked --release --features video-reference-tests
+            cargo ndk -t "$abi" --platform 29 clippy --locked --features video-reference-tests -- -D warnings
+          done
+      - name: Build and lint dedicated offline test APKs
+        working-directory: android-tv
+        run: gradle --no-daemon -PvideoReferenceTests assembleReference assembleReferenceAndroidTest lintReference
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: EvoParseq-Android-TV-offline-video-tests
+          path: |
+            android-tv/app/build/outputs/apk/reference/*.apk
+            android-tv/app/build/outputs/apk/androidTest/reference/*.apk
+          if-no-files-found: error
       - name: Restore protected release signing key
         if: github.event_name != 'pull_request'
         env:
