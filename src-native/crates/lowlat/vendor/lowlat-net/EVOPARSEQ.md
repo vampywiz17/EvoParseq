@@ -1,5 +1,11 @@
 # Native UDP accounting seam
 
+The precise native wait adaptation is documented in
+`docs/lowlat-waits.md` at the repository root. The Windows timer derives from
+MIT upstream da1c774766a2ed7d7e2605faefbd3181c2af91b0; shared unit conversion,
+Linux/Android ppoll and the local TCP integration preserve existing protocol
+intervals, cancellation and carrier policy. Original upstream license retained.
+
 MIT source from nomi-san/lowlat feat/win-seams,
 revision 5f8db5689e55de0d396b0520824caa9fc053dd86, crates/net/src.
 Original copyright and license are retained in LICENSE.

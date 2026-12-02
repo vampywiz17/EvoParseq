@@ -40,7 +40,7 @@ use super::qos::Marking;
 use super::socket::{Socket, from_storage, last_error, len_of};
 use super::wake::Wake;
 use super::{KEY_RECV, KEY_WAKE, control};
-use crate::shell::{MIN_WAIT_MS, Ready};
+use crate::shell::Ready;
 use crate::socket::RECV_SLOT;
 
 /// Receives kept posted, and the most completions taken in one call.
@@ -91,6 +91,7 @@ struct Slot {
 /// Fields drop in order after `drop` has taken every receive back: the mark
 /// before the socket it names, and the socket before the port it is joined to.
 pub(crate) struct Io {
+    deadline: super::deadline::Deadline,
     marking: Marking,
     socket: Socket,
     wake: Wake,
@@ -139,6 +140,7 @@ impl Io {
     /// that needs it, so the signature is the same on every platform.
     pub(crate) fn new(socket: Socket, wake: Wake) -> Self {
         let mut io = Self {
+            deadline: super::deadline::Deadline::new(),
             marking: Marking::new(),
             socket,
             wake,
@@ -204,16 +206,8 @@ impl Io {
         self.check()?;
         self.recycle()?;
         let timeout = if self.done.is_empty() && !self.woken {
-            // Rounded up, never truncated: a fractional wait rounded down
-            // wakes just before the armed deadline, and the pass then pays a
-            // second wake to act on it.
-            #[allow(
-                clippy::cast_possible_truncation,
-                clippy::cast_sign_loss,
-                reason = "clamped to the wait bounds by the caller"
-            )]
-            let ms = timeout_ms.max(MIN_WAIT_MS).ceil() as u32;
-            ms
+            self.deadline
+                .arm(self.wake.port(), crate::wait::Wait::udp(timeout_ms))
         } else {
             0
         };
@@ -378,6 +372,7 @@ impl Io {
             };
             match entry.lpCompletionKey {
                 KEY_WAKE => self.woken = true,
+                super::KEY_DEADLINE => self.deadline.fired(),
                 KEY_RECV => self.completed(&entry)?,
                 _ => {}
             }

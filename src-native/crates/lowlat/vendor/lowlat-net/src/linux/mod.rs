@@ -15,6 +15,7 @@ mod send;
 mod socket;
 #[cfg(feature = "turn-stream")]
 mod tcp;
+mod wait;
 mod wake;
 
 pub(crate) use addrs::interface_v4;
