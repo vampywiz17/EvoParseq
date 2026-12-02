@@ -108,6 +108,8 @@ mod updater;
 #[cfg(windows)]
 mod updater_ui;
 mod video_color;
+#[cfg(test)]
+mod video_format;
 mod video_output;
 mod video_stream;
 #[cfg(windows)]

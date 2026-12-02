@@ -83,8 +83,8 @@ fn ptl(r: &mut BitReader<'_>, layers: u8) -> Result<Ptl> {
     read!(r.skip(44));
     let level = read!(r.u8(8));
     ensure!(
-        space == 0 && matches!(profile, 1 | 2) && !interlaced,
-        "Linux HEVC requires progressive Main or Main10 profile"
+        space == 0 && matches!(profile, 1 | 2 | 4) && !interlaced,
+        "HEVC requires progressive Main, Main10 or Range Extensions profile"
     );
     let mut present = [(false, false); 7];
     for flags in present.iter_mut().take(layers as usize) {
@@ -188,7 +188,8 @@ fn sps_header(bytes: &[u8]) -> Result<Header> {
     let nesting = read!(r.flag());
     let ptl = ptl(&mut r, layers)?;
     let id = read!(r.ue_max(15)) as u8;
-    ensure!(read!(r.ue_max(3)) == 1, "Linux HEVC requires 4:2:0 chroma");
+    let subsampling = read!(r.ue_max(3)) as u8;
+    let separate = subsampling == 3 && read!(r.flag());
     read!(r.ue_max(16888));
     read!(r.ue_max(16888));
     if read!(r.flag()) {
@@ -198,10 +199,13 @@ fn sps_header(bytes: &[u8]) -> Result<Header> {
     }
     let luma = read!(r.ue_max(8));
     let chroma = read!(r.ue_max(8));
-    ensure!(
-        matches!(luma, 0 | 2) && luma == chroma && (ptl.profile == 2 || luma == 0),
-        "Linux HEVC requires matching 8/10-bit 4:2:0 samples"
-    );
+    crate::video_format::Format::hevc(
+        ptl.profile,
+        subsampling,
+        luma as u8,
+        chroma as u8,
+        separate,
+    )?;
     read!(r.ue_max(12));
     let (ordering_present, ordering) = ordering(&mut r, layers)?;
     for _ in 0..6 {
@@ -282,7 +286,10 @@ pub fn level_id(id: u8) -> Result<n::StdVideoH265LevelIdc> {
         .context("Unsupported HEVC level")
 }
 pub fn profile(source: &Ptl) -> Result<n::StdVideoH265ProfileTierLevel> {
-    ensure!(matches!(source.profile, 1 | 2), "Unsupported HEVC profile");
+    ensure!(
+        matches!(source.profile, 1 | 2 | 4),
+        "Unsupported HEVC profile"
+    );
     let mut v = n::StdVideoH265ProfileTierLevel {
         general_profile_idc: source.profile.into(),
         general_level_idc: level_id(source.level)?,
@@ -332,15 +339,13 @@ pub fn video(
     v
 }
 pub fn validate(s: &Sps) -> Result<()> {
-    ensure!(
-        matches!(s.profile_idc, 1 | 2)
-            && s.chroma_format_idc == 1
-            && !s.separate_colour_plane
-            && matches!(s.bit_depth_luma_minus8, 0 | 2)
-            && s.bit_depth_chroma_minus8 == s.bit_depth_luma_minus8
-            && (s.profile_idc == 2 || s.bit_depth_luma_minus8 == 0),
-        "Linux HEVC supports Main/Main10 4:2:0 at 8 or 10 bits"
-    );
+    crate::video_format::Format::hevc(
+        s.profile_idc,
+        s.chroma_format_idc,
+        s.bit_depth_luma_minus8,
+        s.bit_depth_chroma_minus8,
+        s.separate_colour_plane,
+    )?;
     ensure!(
         s.range == Default::default(),
         "HEVC range extensions are unsupported"
@@ -411,7 +416,7 @@ pub fn sequence(
     validate(source)?;
     let crop = source.conformance_window.unwrap_or_default();
     let mut v = n::StdVideoH265SequenceParameterSet {
-        chroma_format_idc: 1,
+        chroma_format_idc: u32::from(source.chroma_format_idc),
         pic_width_in_luma_samples: source.width,
         pic_height_in_luma_samples: source.height,
         sps_video_parameter_set_id: source.vps_id,

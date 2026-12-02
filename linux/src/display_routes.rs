@@ -13,6 +13,7 @@ pub struct Displays {
     pub owner: AtomicUsize,
     pub hevc: std::sync::atomic::AtomicBool,
     pub ten_bit: std::sync::atomic::AtomicBool,
+    pub full_chroma: std::sync::atomic::AtomicBool,
     release: std::sync::atomic::AtomicBool,
 }
 pub struct Channel {
@@ -28,6 +29,11 @@ pub fn viewport(stream: usize) -> egui::ViewportId {
 impl Displays {
     pub fn flags(&self) -> i32 {
         8 | i32::from(self.hevc.load(Ordering::Acquire))
+            | if self.full_chroma.load(Ordering::Acquire) {
+                2
+            } else {
+                0
+            }
             | if self.ten_bit.load(Ordering::Acquire) {
                 16
             } else {
@@ -84,6 +90,7 @@ impl Displays {
             .store(phaze_output.is_some(), Ordering::Release);
         playback.set_hevc(hevc);
         playback.set_ten_bit(self.ten_bit.load(Ordering::Acquire));
+        playback.set_full_chroma(self.full_chroma.load(Ordering::Acquire));
         let mut inspector = crate::video_stream::Inspector::default();
         inspector.configure(crate::video_stream::VideoProtocol {
             version: 1,
@@ -100,7 +107,7 @@ impl Displays {
             ingress: Mutex::new(crate::lowlat_ingress::VideoState::new(
                 playback.hevc(),
                 playback.ten_bit(),
-                false,
+                playback.full_chroma(),
             )),
         }));
         Ok(())
