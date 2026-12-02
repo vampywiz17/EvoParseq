@@ -7,13 +7,13 @@ type Received = (Vec<Vec<u8>>, Option<Vec<u8>>);
 /// Protected peer heartbeat: separate from ordinary reliable/application frames.
 pub const HEARTBEAT: [u8; 2] = [0xcd, 3];
 pub enum Envelope<'a> {
-    Close,
+    Close(crate::PeerClose),
     Reliable(&'a [u8]),
     Heartbeat,
 }
 pub fn envelope(bytes: &[u8]) -> Option<Envelope<'_>> {
     match bytes {
-        [0xcd, 1, ..] => Some(Envelope::Close),
+        [0xcd, 1, body @ ..] => Some(Envelope::Close(crate::PeerClose::decode(body))),
         [0xcd, 2, payload @ ..] => Some(Envelope::Reliable(payload)),
         [0xcd, 3, ..] => Some(Envelope::Heartbeat),
         _ => None,
@@ -1046,7 +1046,10 @@ fn input_delivery_distinguishes_acknowledged_and_retransmitted_packets() -> Resu
 fn protected_heartbeat_is_not_reliable_or_application_data() {
     assert_eq!(HEARTBEAT, [0xcd, 3]);
     assert!(matches!(envelope(&HEARTBEAT), Some(Envelope::Heartbeat)));
-    assert!(matches!(envelope(&[0xcd, 1]), Some(Envelope::Close)));
+    assert!(matches!(
+        envelope(&[0xcd, 1]),
+        Some(Envelope::Close(crate::PeerClose::Unspecified))
+    ));
     match envelope(&[0xcd, 2, 1, 9]) {
         Some(Envelope::Reliable(payload)) => assert_eq!(payload, [1, 9]),
         _ => panic!("Reliable envelope was not recognized"),

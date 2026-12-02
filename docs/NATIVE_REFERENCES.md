@@ -260,3 +260,58 @@ This establishes the observed Phaze 0.14.3 encoding. It does not establish that
 the host or virtual-display driver applied a requested mode, explain every
 fallback choice, or guarantee a future vendor format. Compare host-reported
 values with Windows desktop and active signal modes during live validation.
+
+## Phaze 0.14.5 connection liveness
+
+Read-only interoperability inspection on 2026-12-02 used the maintainer-supplied
+Linux 0.14.5-1.el9 archive and the maintainer's installed Windows 0.14.5 client.
+No vendor process was started, account/profile read, protection bypassed, or
+vendor implementation/binary/disassembly included in EvoParseq. Only the
+necessary wire behavior and independently implemented policy are retained.
+
+| Application | SHA-256 of phzapp executable |
+| --- | --- |
+| Linux | `6541402983cba740323aa432c66dd538564a0530126180f7d74b1d07f5d8320f` |
+| Windows | `e43bbd05515e4f7a4f0a07717bbb715246cb509212daf9eae409e18c3d021cc0` |
+
+Linux ws.WebSocket.pump (VA 0x7b00c0) and Windows equivalent (VA 0x14039d840)
+use the default ten-second Ping interval and a three-interval liveness window.
+Both defaults also contain a one-second reconnect base and ten-second stable
+connection interval (Linux static VA 0xac4d00; Windows 0x140649a80). Ping payload
+is ASCII `ping`. Pong and application messages with a zero timestamp refresh
+service liveness. The stock socket has a separate reconnect loop.
+Linux host-WebSocket-disconnected dispatch returns without closing an active
+peer; native peer events independently govern its lifetime.
+
+Linux pal_upkeep (VA 0x914850) sends protected `cd 03` every 200 ms. Receiving
+that envelope refreshes peer liveness; ordinary video does not replace it.
+Client.New supplies 5000 ms on both targets (Linux VA 0x7e9fc0, Windows
+0x1403ce9a0). Peer close `cd 01` optionally carries reason 1 (normal) or 2
+(remote timeout); other numeric reasons remain unknown.
+
+EvoParseq implements these clocks and a bounded randomized reconnect backoff
+independently in the shared host-interop crate. It reconnects the service socket
+without another offer/sync or peer recreation. Windows, Linux and Android TV
+consume the same policy and sanitized diagnostics. Explicit service close,
+WebSocket policy/protocol failures and rejected authentication remain terminal.
+Matching Pong payloads establish WebSocket liveness in EvoParseq. This is not a
+claim that the proprietary protocol is a published standard. RFC 6455 sections
+5.5.2–5.5.3 govern Ping/Pong framing and section 7.2.3 motivates randomized
+backoff; the numerical Phaze timers are vendor behavior.
+[WebSocket standard](https://www.rfc-editor.org/rfc/rfc6455.html)
+
+The existing bounded reliable-command retransmission policy is unchanged:
+the stock adaptive retry calculations have not been fully mapped. Diagnostics
+now separate service loss, peer heartbeat timeout, remote close reason and
+reliable-command retry failure, including peer-heartbeat age and pending count.
+Missing data is unknown; no new endpoint-migration heuristic or blanket DTLS
+error suppression is introduced. The pinned certificate and endpoint remain
+mandatory. purecrypto 0.10.4 already discards unauthenticated malformed/replayed
+DTLS records internally; a returned crypto error must not be blindly ignored.
+
+Offline tests use original synthetic messages and in-memory WebSocket pairs
+with paused Tokio time. They cover liveness, reconnect/backoff, policy/auth
+failure, no peer re-offer, and cancellation while the transport continues polling.
+They do not prove the cause of earlier unexplained live disconnects. Live tests
+on Windows/Linux/Android, direct and configured TURN routes, including a brief
+service-only interruption and a real peer/network loss, remain necessary.

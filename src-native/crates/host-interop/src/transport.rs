@@ -1,5 +1,6 @@
 use super::{parallel_display_probe, wire, Answer, DisplayCommand, InputBatch, Sink};
 use anyhow::{bail, ensure, Context, Result};
+use futures_util::{Stream, StreamExt};
 use hmac::{Hmac, Mac};
 use purecrypto::{
     ec::{BoxedEcdsaPrivateKey, CurveId},
@@ -628,16 +629,23 @@ pub async fn run(
     own_cid: u32,
     ufrag: &str,
     pwd: &str,
-    a: Answer,
+    negotiated: (Answer, impl Stream<Item = crate::signaling::Event>),
     sink: &mut impl Sink,
 ) -> Result<()> {
+    let (a, signaling) = negotiated;
+    tokio::pin!(signaling);
     sink.stage("probing_authenticated_stun");
-    let peer = tokio::time::timeout(
+    let probing = tokio::time::timeout(
         Duration::from_secs(30),
         select_peer(&socket, ufrag, pwd, &a),
-    )
-    .await
-    .context("Phaze candidate probing timed out")??;
+    );
+    tokio::pin!(probing);
+    let peer = loop {
+        tokio::select! {
+            result = &mut probing => break result.context("Phaze candidate probing timed out")??,
+            event = signaling.next() => crate::signaling::apply(event, sink)?,
+        }
+    };
     sink.stage("stun_authenticated");
     // The authenticated answer assigns the ID used by host guest and controller
     // messages. The client-chosen CID is only the initiating half of the DTLS CID.
@@ -676,6 +684,7 @@ pub async fn run(
             "DTLS handshake timeout"
         );
         tokio::select! {
+            event = signaling.next() => crate::signaling::apply(event, sink)?,
             _=tick.tick()=>{
                 if c.next_timeout().is_some_and(|t|start.elapsed()>=t) {
                     c.on_timeout(start.elapsed());
@@ -743,7 +752,7 @@ pub async fn run(
     let mut video_received = false;
     let mut last_heartbeat = Instant::now();
     let mut heartbeat_received = false;
-    let mut heartbeat_timer = tokio::time::interval(Duration::from_millis(200));
+    let mut heartbeat_timer = tokio::time::interval(crate::liveness::PEER_HEARTBEAT);
     heartbeat_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut selected_output = None;
     let mut display_header_probe = display_layout
@@ -764,7 +773,11 @@ pub async fn run(
     let mut arrival = reported;
     let mut bandwidth_reported = false;
     loop {
-        if last_heartbeat.elapsed() >= Duration::from_secs(20) {
+        if last_heartbeat.elapsed() >= crate::liveness::PEER_TIMEOUT {
+            sink.network_event(&crate::NetworkEvent::PeerHeartbeatTimeout {
+                heartbeat_age_ms: last_heartbeat.elapsed().as_millis() as u64,
+                pending_commands: reliable.pending().count(),
+            });
             release_and_close(&mut c, &mut reliable, &socket, peer, usb_probe.as_mut()).await;
             bail!("Phaze peer heartbeat timed out");
         }
@@ -782,6 +795,12 @@ pub async fn run(
         let mut first_bandwidth_feedback = None;
         let mut controls_sent = 0;
         tokio::select! {
+            event = signaling.next() => {
+                if let Err(error) = crate::signaling::apply(event, sink) {
+                    release_and_close(&mut c, &mut reliable, &socket, peer, usb_probe.as_mut()).await;
+                    return Err(error);
+                }
+            }
             _=heartbeat_timer.tick()=>{
                 c.send(&wire::HEARTBEAT).map_err(|_|anyhow::anyhow!("Phaze heartbeat send failed"))?;
             },
@@ -925,7 +944,14 @@ pub async fn run(
                     }
                     continue;
                 }
-                Some(wire::Envelope::Close) => bail!("Phaze host closed the connection"),
+                Some(wire::Envelope::Close(reason)) => {
+                    sink.network_event(&crate::NetworkEvent::PeerClosed {
+                        reason,
+                        heartbeat_age_ms: last_heartbeat.elapsed().as_millis() as u64,
+                        pending_commands: reliable.pending().count(),
+                    });
+                    bail!("Phaze host closed the connection ({reason:?})");
+                }
                 Some(wire::Envelope::Reliable(payload)) => payload,
                 None => continue,
             };
@@ -1110,7 +1136,14 @@ pub async fn run(
                 send(&mut c, &packet)?;
             }
         }
-        reliable.retry_due(Instant::now(), |packet| send(&mut c, packet))?;
+        if let Err(error) = reliable.retry_due(Instant::now(), |packet| send(&mut c, packet)) {
+            sink.network_event(&crate::NetworkEvent::CommandRetryFailed {
+                heartbeat_age_ms: last_heartbeat.elapsed().as_millis() as u64,
+                pending_commands: reliable.pending().count(),
+            });
+            release_and_close(&mut c, &mut reliable, &socket, peer, usb_probe.as_mut()).await;
+            return Err(error);
+        }
         let transmission_started = Instant::now();
         sent = sent.saturating_add(flush(&mut c, &socket, peer).await?);
         reliable.transmitted(transmission_started);

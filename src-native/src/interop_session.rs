@@ -706,3 +706,8 @@ pub fn log_display_refresh(event: &evoparseq_host_interop::display_refresh::Diag
         }),
     );
 }
+
+/// Shared, credential-free Phaze network diagnostics for all three clients.
+pub fn log_network_event(event: &evoparseq_host_interop::NetworkEvent) {
+    crate::event_log::record("INFO", "phaze_network", serde_json::json!(event));
+}

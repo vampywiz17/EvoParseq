@@ -9,6 +9,9 @@ mod datagram;
 pub mod display_layout;
 pub mod display_refresh;
 mod input;
+mod liveness;
+mod signaling;
+pub use liveness::{NetworkEvent, PeerClose};
 mod parallel_display_probe;
 pub mod route;
 mod transport;
@@ -21,12 +24,12 @@ pub use audio::AudioCodec;
 pub use control::{ClientControl, PeerState, MAX_CLIPBOARD_BYTES};
 pub use cursor::{CursorFormat, CursorImage};
 pub use datagram::Datagram;
-use futures_util::{SinkExt, StreamExt};
+
 pub use input::{Input, InputBatch, Keyboard};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{sync::Arc, time::Duration};
-use tokio_tungstenite::tungstenite::{client::IntoClientRequest, http::HeaderValue, Message};
+use tokio_tungstenite::tungstenite::Message;
 pub use wire::{InputDelivery, Output, VideoConfig};
 use zeroize::{Zeroize, Zeroizing};
 const API: &str = "https://api.phaze.app";
@@ -207,6 +210,8 @@ pub enum DisplayCommand {
 
 /// Called directly by the network consumer. No decoded frames or extra queue.
 pub trait Sink {
+    /// Sanitized diagnostics from the shared Phaze connection lifecycle.
+    fn network_event(&mut self, _event: &NetworkEvent) {}
     /// Request stereo PCM instead of AAC-LC. Applies at connection startup.
     fn raw_audio(&self) -> bool {
         false
@@ -317,52 +322,18 @@ pub async fn connect_via(
             "subscriptions",
             "host_refresh,machine_access_invite_refresh",
         );
-    let mut req = url
-        .as_str()
-        .into_client_request()
-        .map_err(|_| anyhow::anyhow!("Invalid Phaze signaling request"))?;
-    let mut header = HeaderValue::from_str(&format!("Bearer {}", session.token()))
-        .map_err(|_| anyhow::anyhow!("Invalid Phaze session header"))?;
-    header.set_sensitive(true);
-    req.headers_mut().insert("Authorization", header);
     sink.stage("connecting_signaling");
-    let config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
-        .max_message_size(Some(1024 * 1024))
-        .max_frame_size(Some(1024 * 1024));
-    let (mut ws, _) = tokio::time::timeout(
-        Duration::from_secs(25),
-        tokio_tungstenite::connect_async_tls_with_config(
-            req,
-            Some(config),
-            false,
-            Some(tokio_tungstenite::Connector::Rustls(tls()?)),
-        ),
-    )
-    .await
-    .context("Phaze signaling timeout")?
-    .map_err(|_| anyhow::anyhow!("Phaze signaling TLS/WebSocket failed"))?;
-    let ready = tokio::time::Instant::now() + Duration::from_secs(30);
-    loop {
-        let m = tokio::time::timeout_at(ready, ws.next())
-            .await
-            .context("Phaze ready timeout")?
-            .context("Phaze signaling closed")?
-            .map_err(|_| anyhow::anyhow!("Phaze signaling read failed"))?;
-        if let Message::Text(t) = m {
-            let v: Value =
-                serde_json::from_str(&t).map_err(|_| anyhow::anyhow!("Invalid Phaze signaling"))?;
-            if v["action"] == "ready" {
-                break;
-            }
-        }
-        ws.flush()
-            .await
-            .map_err(|_| anyhow::anyhow!("Phaze signaling flush failed"))?;
-    }
+    let mut ws = signaling::open(url.as_str(), session.token())
+        .await
+        .map_err(signaling::Failure::into_error)?;
+    let mut health = liveness::Health::new(tokio::time::Instant::now().into_std());
+    signaling::ready(&mut ws, &mut health)
+        .await
+        .map_err(signaling::Failure::into_error)?;
     let mut offer = json!({"action":"offer","to":peer,"attempt_id":attempt,
         "data":{"ufrag":ufrag,"pwd":&*pwd,"cert_hash":identity.fingerprint,
             "cid":cid,"candidates":candidates,"control_type":"ui"}});
-    let sent = ws.send(Message::Text(offer.to_string().into())).await;
+    let sent = signaling::send(&mut ws, &health, Message::Text(offer.to_string().into())).await;
     if let Some(Value::String(p)) = offer["data"].get_mut("pwd") {
         p.zeroize();
     }
@@ -370,28 +341,19 @@ pub async fn connect_via(
     sink.stage("waiting_host_approval");
     let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
     let answer = loop {
-        let m = tokio::time::timeout_at(deadline, ws.next())
+        let v = signaling::receive(&mut ws, &mut health, Some(deadline))
             .await
-            .context("Phaze host answer timeout")?
-            .context("Phaze signaling closed")?
-            .map_err(|_| anyhow::anyhow!("Phaze signaling read failed"))?;
-        if let Message::Text(t) = m {
-            let v: Value =
-                serde_json::from_str(&t).map_err(|_| anyhow::anyhow!("Invalid Phaze signaling"))?;
-            if v["attempt_id"].as_str() == Some(&attempt) {
-                match v["action"].as_str() {
-                    Some("answer") => {
-                        break serde_json::from_value::<Answer>(v["data"].clone())
-                            .map_err(|_| anyhow::anyhow!("Invalid Phaze host answer"))?
-                    }
-                    Some("decline") => bail!("Phaze host declined connection"),
-                    _ => {}
+            .map_err(signaling::Failure::into_error)?;
+        if v["attempt_id"].as_str() == Some(&attempt) {
+            match v["action"].as_str() {
+                Some("answer") => {
+                    break serde_json::from_value::<Answer>(v["data"].clone())
+                        .map_err(|_| anyhow::anyhow!("Invalid Phaze host answer"))?
                 }
+                Some("decline") => bail!("Phaze host declined connection"),
+                _ => {}
             }
         }
-        ws.flush()
-            .await
-            .map_err(|_| anyhow::anyhow!("Phaze signaling flush failed"))?;
     };
     ensure!(
         answer.candidates.len() <= 32
@@ -403,36 +365,32 @@ pub async fn connect_via(
     );
     // A validated answer is not the host's start signal. This separate wire
     // action starts its normal-TTL peer checks, allowing NAT endpoint learning.
-    ws.send(Message::Text(
-        json!({"action":"sync","to":peer,"attempt_id":attempt,"data":null})
-            .to_string()
-            .into(),
-    ))
+    signaling::send(
+        &mut ws,
+        &health,
+        Message::Text(
+            json!({"action":"sync","to":peer,"attempt_id":attempt,"data":null})
+                .to_string()
+                .into(),
+        ),
+    )
     .await
     .map_err(|_| anyhow::anyhow!("Phaze host synchronization failed"))?;
     sink.stage("host_sync_sent");
-    // Both futures are owned here: cancellation drops signaling and UDP together.
-    let signaling = async {
-        let mut tick = tokio::time::interval(Duration::from_secs(15));
-        loop {
-            tokio::select! {
-                _=tick.tick()=>ws.send(Message::Ping(Vec::new().into())).await
-                    .map_err(|_|anyhow::anyhow!("Phaze signaling keepalive failed"))?,
-                m=ws.next()=>{
-                    match m {
-                        None|Some(Ok(Message::Close(_)))=>bail!("Phaze signaling closed"),
-                        Some(Err(_))=>bail!("Phaze signaling read failed"),
-                        _=>{}
-                    }
-                    ws.flush().await.map_err(|_|anyhow::anyhow!("Phaze signaling flush failed"))?;
-                }
-            }
-        }
-        #[allow(unreachable_code)]
-        Ok::<(), anyhow::Error>(())
-    };
-    tokio::select! {
-        r=transport::run(socket,identity,cid,&ufrag,&pwd,answer,sink)=>r,
-        r=signaling=>r,
-    }
+    let signaling = signaling::monitor(ws, health, || async {
+        let mut socket = signaling::open(url.as_str(), session.token()).await?;
+        let mut health = liveness::Health::new(tokio::time::Instant::now().into_std());
+        signaling::ready(&mut socket, &mut health).await?;
+        Ok((socket, health))
+    });
+    transport::run(
+        socket,
+        identity,
+        cid,
+        &ufrag,
+        &pwd,
+        (answer, signaling),
+        sink,
+    )
+    .await
 }
