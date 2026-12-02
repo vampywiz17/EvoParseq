@@ -43,8 +43,8 @@ class VideoReferenceInstrumentation : Instrumentation() {
                             val state = decoded(VideoReferenceNative.poll())
                             if (!state.getBoolean("ready")) { Thread.sleep(10); continue }
                             val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+                            val done = CountDownLatch(1)
                             try {
-                                val done = CountDownLatch(1)
                                 var status = PixelCopy.ERROR_UNKNOWN
                                 PixelCopy.request(activity.surface, bitmap, { code -> status = code; done.countDown() }, Handler(Looper.getMainLooper()))
                                 check(done.await(state.getLong("remaining_ms"), TimeUnit.MILLISECONDS)) { "PixelCopy did not finish" }
@@ -54,15 +54,19 @@ class VideoReferenceInstrumentation : Instrumentation() {
                                 bitmap.getPixels(pixels, 0, width, 0, 0, width, height)
                                 val report = decoded(VideoReferenceNative.check(pixels))
                                 if (report.getBoolean("matched")) break
-                            } finally { bitmap.recycle() }
+                            } finally {
+                                // PixelCopy may still own the destination after our timeout.
+                                // Let Android reclaim that bitmap after the async request ends.
+                                if (done.count == 0L) bitmap.recycle()
+                            }
                             Thread.sleep(10)
                         }
                     }
                     supported++
                     result.putString("case$index", "PASS: ${info.getString("name")}; last decoded frame checked; RGB8 capture; ten-bit precision unverified")
                 } finally {
-                    decoded(VideoReferenceNative.stop())
-                    runOnMainSync { activity.finish() }
+                    try { decoded(VideoReferenceNative.stop()) }
+                    finally { runOnMainSync { activity.finish() } }
                 }
             }
             result.putInt("supported_cases", supported)
