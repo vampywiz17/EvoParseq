@@ -16,7 +16,7 @@ impl Poll {
             let duration = wait.duration();
             let timeout = libc::timespec {
                 tv_sec: duration.as_secs().try_into().unwrap_or(libc::time_t::MAX),
-                tv_nsec: duration.subsec_nanos().try_into().unwrap_or(999_999_999),
+                tv_nsec: duration.subsec_nanos() as libc::c_long,
             };
             // SAFETY: initialized writable descriptors, matching count, a live
             // timespec, and no signal-mask change. No extra fd/thread/timer.
