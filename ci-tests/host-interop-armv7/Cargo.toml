@@ -17,3 +17,23 @@ purecrypto = { path = "../../android-tv/native/vendor/purecrypto-0.10.4" }
 [profile.release]
 lto = "thin"
 codegen-units = 1
+
+# Match the Android app's size-oriented profile and existing AEAD overrides.
+[profile.android-size]
+inherits = "release"
+opt-level = "s"
+
+[profile.android-size.package."aes:0.8.4"]
+opt-level = 3
+[profile.android-size.package."aes-gcm:0.10.3"]
+opt-level = 3
+[profile.android-size.package."ghash:0.5.1"]
+opt-level = 3
+[profile.android-size.package."polyval:0.6.2"]
+opt-level = 3
+
+# Isolate the DTLS engine optimization level from AEAD and buffer reuse.
+[profile.android-speed]
+inherits = "android-size"
+[profile.android-speed.package.purecrypto]
+opt-level = 3

@@ -775,6 +775,9 @@ pub async fn run(
     let mut arrival = crate::ReceiveTime::application(reported);
     let mut arrival_now = reported;
     let mut bandwidth_reported = false;
+    // Keep both caller and DTLS engine plaintext capacity across datagrams.
+    // Clear only after the previous authenticated record has been dispatched.
+    let mut plaintext = Vec::new();
     loop {
         if last_heartbeat.elapsed() >= crate::liveness::PEER_TIMEOUT {
             sink.network_event(&crate::NetworkEvent::PeerHeartbeatTimeout {
@@ -943,16 +946,16 @@ pub async fn run(
                 c.feed(record)
                     .map_err(|_| anyhow::anyhow!("Phaze DTLS record rejected"))?;
             }
-            let b = c
-                .recv()
+            plaintext.clear();
+            c.recv_into(&mut plaintext)
                 .map_err(|_| anyhow::anyhow!("Phaze DTLS read failed"))?;
-            if b.is_empty() {
+            if plaintext.is_empty() {
                 if record.is_some() {
                     continue;
                 }
                 break;
             }
-            let payload = match wire::envelope(&b) {
+            let payload = match wire::envelope(&plaintext) {
                 Some(wire::Envelope::Heartbeat) => {
                     last_heartbeat = Instant::now();
                     if !heartbeat_received {
