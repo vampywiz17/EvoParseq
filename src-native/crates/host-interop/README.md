@@ -22,6 +22,13 @@ not a production cryptographic dependency recommendation.
 - Direct IPv4/IPv6 UDP candidate probing with authenticated STUN.
 - Protected peer heartbeat (cd 03, no payload) every 200 ms. Heartbeats are
   handled separately from reliable media frames; a static image is not a dead peer.
+  The peer watchdog uses the stock 0.14.5 five-second timeout.
+- Shared Windows/Linux/Android TV signaling liveness: ten-second WebSocket Ping,
+  thirty-second service watchdog, bounded randomized reconnect backoff. A service
+  interruption no longer ends a healthy peer; explicit authorization/policy
+  closure still does. Reconnection does not resend a peer offer. Sanitized events
+  distinguish signaling loss/recovery, peer heartbeat timeout, remote close reason
+  and command retry failure. [Evidence and limits](../../../docs/NATIVE_REFERENCES.md#phaze-0145-connection-liveness)
 - DTLS 1.2/CID with fresh ephemeral identity, mutual certificate handshake and
   mandatory signaling-fingerprint pinning before application requests.
 - Output-list reception, active-output selection and bounded stream requests for

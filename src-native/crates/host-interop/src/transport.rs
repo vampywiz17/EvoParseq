@@ -1,5 +1,6 @@
 use super::{parallel_display_probe, wire, Answer, DisplayCommand, InputBatch, Sink};
 use anyhow::{bail, ensure, Context, Result};
+use futures_util::{Stream, StreamExt};
 use hmac::{Hmac, Mac};
 use purecrypto::{
     ec::{BoxedEcdsaPrivateKey, CurveId},
@@ -628,16 +629,23 @@ pub async fn run(
     own_cid: u32,
     ufrag: &str,
     pwd: &str,
-    a: Answer,
+    negotiated: (Answer, impl Stream<Item = crate::signaling::Event>),
     sink: &mut impl Sink,
 ) -> Result<()> {
+    let (a, signaling) = negotiated;
+    tokio::pin!(signaling);
     sink.stage("probing_authenticated_stun");
-    let peer = tokio::time::timeout(
+    let probing = tokio::time::timeout(
         Duration::from_secs(30),
         select_peer(&socket, ufrag, pwd, &a),
-    )
-    .await
-    .context("Phaze candidate probing timed out")??;
+    );
+    tokio::pin!(probing);
+    let peer = loop {
+        tokio::select! {
+            result = &mut probing => break result.context("Phaze candidate probing timed out")??,
+            event = signaling.next() => crate::signaling::apply(event, sink)?,
+        }
+    };
     sink.stage("stun_authenticated");
     // The authenticated answer assigns the ID used by host guest and controller
     // messages. The client-chosen CID is only the initiating half of the DTLS CID.
@@ -676,6 +684,7 @@ pub async fn run(
             "DTLS handshake timeout"
         );
         tokio::select! {
+            event = signaling.next() => crate::signaling::apply(event, sink)?,
             _=tick.tick()=>{
                 if c.next_timeout().is_some_and(|t|start.elapsed()>=t) {
                     c.on_timeout(start.elapsed());
@@ -743,7 +752,7 @@ pub async fn run(
     let mut video_received = false;
     let mut last_heartbeat = Instant::now();
     let mut heartbeat_received = false;
-    let mut heartbeat_timer = tokio::time::interval(Duration::from_millis(200));
+    let mut heartbeat_timer = tokio::time::interval(crate::liveness::PEER_HEARTBEAT);
     heartbeat_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut selected_output = None;
     let mut display_header_probe = display_layout
@@ -764,7 +773,11 @@ pub async fn run(
     let mut arrival = reported;
     let mut bandwidth_reported = false;
     loop {
-        if last_heartbeat.elapsed() >= Duration::from_secs(20) {
+        if last_heartbeat.elapsed() >= crate::liveness::PEER_TIMEOUT {
+            sink.network_event(&crate::NetworkEvent::PeerHeartbeatTimeout {
+                heartbeat_age_ms: last_heartbeat.elapsed().as_millis() as u64,
+                pending_commands: reliable.pending().count(),
+            });
             release_and_close(&mut c, &mut reliable, &socket, peer, usb_probe.as_mut()).await;
             bail!("Phaze peer heartbeat timed out");
         }
@@ -777,11 +790,18 @@ pub async fn run(
             }
             bail!("Phaze first video timed out");
         }
+        let mut datagram_len = 0;
         let mut stream_request = None;
         let mut recovery_output = None;
         let mut first_bandwidth_feedback = None;
         let mut controls_sent = 0;
         tokio::select! {
+            event = signaling.next() => {
+                if let Err(error) = crate::signaling::apply(event, sink) {
+                    release_and_close(&mut c, &mut reliable, &socket, peer, usb_probe.as_mut()).await;
+                    return Err(error);
+                }
+            }
             _=heartbeat_timer.tick()=>{
                 c.send(&wire::HEARTBEAT).map_err(|_|anyhow::anyhow!("Phaze heartbeat send failed"))?;
             },
@@ -906,14 +926,26 @@ pub async fn run(
                 received=received.saturating_add(n as u64);
                 arrival=Instant::now();
                 c.set_now(start.elapsed());
-                c.feed(&buf[..n]).map_err(|_|anyhow::anyhow!("Phaze DTLS record rejected"))?;
+                datagram_len = n;
             }
         }
+        let mut records = crate::dtls_records::Records::new(
+            &buf[..datagram_len],
+            c.local_connection_id().map_or(0, <[u8]>::len),
+        );
         loop {
+            let record = records.next();
+            if let Some(record) = record {
+                c.feed(record)
+                    .map_err(|_| anyhow::anyhow!("Phaze DTLS record rejected"))?;
+            }
             let b = c
                 .recv()
                 .map_err(|_| anyhow::anyhow!("Phaze DTLS read failed"))?;
             if b.is_empty() {
+                if record.is_some() {
+                    continue;
+                }
                 break;
             }
             let payload = match wire::envelope(&b) {
@@ -925,7 +957,14 @@ pub async fn run(
                     }
                     continue;
                 }
-                Some(wire::Envelope::Close) => bail!("Phaze host closed the connection"),
+                Some(wire::Envelope::Close(reason)) => {
+                    sink.network_event(&crate::NetworkEvent::PeerClosed {
+                        reason,
+                        heartbeat_age_ms: last_heartbeat.elapsed().as_millis() as u64,
+                        pending_commands: reliable.pending().count(),
+                    });
+                    bail!("Phaze host closed the connection ({reason:?})");
+                }
                 Some(wire::Envelope::Reliable(payload)) => payload,
                 None => continue,
             };
@@ -1110,7 +1149,14 @@ pub async fn run(
                 send(&mut c, &packet)?;
             }
         }
-        reliable.retry_due(Instant::now(), |packet| send(&mut c, packet))?;
+        if let Err(error) = reliable.retry_due(Instant::now(), |packet| send(&mut c, packet)) {
+            sink.network_event(&crate::NetworkEvent::CommandRetryFailed {
+                heartbeat_age_ms: last_heartbeat.elapsed().as_millis() as u64,
+                pending_commands: reliable.pending().count(),
+            });
+            release_and_close(&mut c, &mut reliable, &socket, peer, usb_probe.as_mut()).await;
+            return Err(error);
+        }
         let transmission_started = Instant::now();
         sent = sent.saturating_add(flush(&mut c, &socket, peer).await?);
         reliable.transmitted(transmission_started);
@@ -1140,6 +1186,241 @@ pub async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Generated identities and local peers only; exercises the production
+    /// STUN -> pinned DTLS -> heartbeat/close path, not a second policy model.
+    #[tokio::test]
+    async fn encrypted_peer_lifetime_is_independent_of_signaling_recovery() -> Result<()> {
+        struct Client {
+            ready: Arc<tokio::sync::Notify>,
+            lost: Arc<tokio::sync::Notify>,
+            events: Vec<serde_json::Value>,
+            authenticated: bool,
+        }
+        impl Sink for Client {
+            fn stage(&mut self, stage: &'static str) {
+                self.authenticated |= stage == "dtls_authenticated";
+                if stage == "waiting_outputs" {
+                    self.ready.notify_one();
+                }
+            }
+            fn network_event(&mut self, event: &crate::NetworkEvent) {
+                if matches!(event, crate::NetworkEvent::SignalingLost { .. }) {
+                    self.lost.notify_one();
+                }
+                self.events.push(serde_json::to_value(event).unwrap());
+            }
+            fn outputs(&mut self, _: &[wire::Output]) {}
+            fn video(&mut self, _: &[u8], _: bool) -> Result<()> {
+                Ok(())
+            }
+            fn audio(&mut self, _: &[i16], _: crate::AudioCodec, _: usize) -> Result<()> {
+                Ok(())
+            }
+            fn poll(
+                &mut self,
+                _: Option<u32>,
+                _: &mut InputBatch,
+                _: &mut Vec<crate::ClientControl>,
+            ) -> Result<bool> {
+                Ok(true)
+            }
+        }
+        for mode in ["remote_close", "heartbeat_timeout", "signal_stop"] {
+            let client_identity = Identity::generate()?;
+            let server_identity = Identity::generate()?;
+            let fingerprint = server_identity.fingerprint.clone();
+            let mut roots = purecrypto::tls::RootCertStore::new();
+            roots
+                .add_der(client_identity.der.clone())
+                .map_err(|e| anyhow::anyhow!("Fixture root: {e:?}"))?;
+            let config = Config::builder()
+                .rng(Arc::new(purecrypto::rng::OsRng))
+                .dtls()
+                .versions(ProtocolVersion::DTLSv1_2, ProtocolVersion::DTLSv1_2)
+                .cipher_suites(&[0xc02c])
+                .verify_certificates(false)
+                .require_extended_master_secret(false)
+                .connection_id(((1u64 << 32) | 2).to_le_bytes().to_vec())
+                .cookie_secret([7; 32])
+                .peer_address(b"synthetic-peer".to_vec())
+                .identity(
+                    vec![server_identity.der],
+                    SigningKey::Ecdsa(server_identity.key),
+                )
+                .client_auth(purecrypto::tls::ClientAuth::new(roots, true))
+                .build();
+            let mut server = Connection::server(&config)
+                .map_err(|e| anyhow::anyhow!("Fixture server: {e:?}"))?;
+            let socket = UdpSocket::bind("127.0.0.1:0").await?;
+            let address = socket.local_addr()?;
+            let answer = Answer {
+                ufrag: "host".into(),
+                pwd: zeroize::Zeroizing::new("host-fixture".into()),
+                cert_hash: fingerprint,
+                cid: 2,
+                candidates: vec![crate::Candidate {
+                    addr: "127.0.0.1".into(),
+                    port: address.port(),
+                }],
+            };
+            let ready = Arc::new(tokio::sync::Notify::new());
+            let lost = Arc::new(tokio::sync::Notify::new());
+            let mut client = Client {
+                ready: ready.clone(),
+                lost: lost.clone(),
+                events: vec![],
+                authenticated: false,
+            };
+            let signaling = futures_util::stream::once(async move {
+                ready.notified().await;
+                crate::signaling::Event::Network(crate::NetworkEvent::SignalingLost {
+                    cause: "fixture",
+                    close_code: None,
+                })
+            })
+            .chain(futures_util::stream::unfold((), move |()| async move {
+                if mode == "signal_stop" {
+                    None
+                } else {
+                    std::future::pending::<Option<(crate::signaling::Event, ())>>().await
+                }
+            }));
+            let peer = async {
+                let mut bytes = vec![0; 65536];
+                let mut reliable = wire::Reliable::default();
+                let mut hello = false;
+                loop {
+                    let (len, from) = socket.recv_from(&mut bytes).await?;
+                    if len >= 20 && bytes[4..8] == 0x2112a442u32.to_be_bytes() {
+                        check_stun(&bytes[..len], "client-fixture")?;
+                        socket
+                            .send_to(
+                                &reply_stun(
+                                    bytes[8..20].try_into().unwrap(),
+                                    from,
+                                    "host-fixture",
+                                )?,
+                                from,
+                            )
+                            .await?;
+                        continue;
+                    }
+                    for record in crate::dtls_records::Records::new(&bytes[..len], 8) {
+                        server
+                            .feed(record)
+                            .map_err(|e| anyhow::anyhow!("Fixture feed: {e:?}"))?;
+                        if !server.is_handshake_complete() {
+                            server
+                                .handshake()
+                                .map_err(|e| anyhow::anyhow!("Fixture handshake: {e:?}"))?;
+                        }
+                        if server.is_handshake_complete() {
+                            loop {
+                                let message = server
+                                    .recv()
+                                    .map_err(|e| anyhow::anyhow!("Fixture read: {e:?}"))?;
+                                if message.is_empty() {
+                                    break;
+                                }
+                                match wire::envelope(&message) {
+                                    Some(wire::Envelope::Close(_)) => {
+                                        return Ok::<_, anyhow::Error>(())
+                                    }
+                                    Some(wire::Envelope::Reliable(payload)) => {
+                                        let (_, ack) =
+                                            reliable.receive_at(payload, Instant::now())?;
+                                        if let Some(ack) = ack {
+                                            send(&mut server, &ack)?;
+                                        }
+                                        if !hello {
+                                            hello = true;
+                                            lost.notified().await;
+                                            if mode == "remote_close" {
+                                                server.send(&[0xcd, 1, 2]).map_err(|e| {
+                                                    anyhow::anyhow!("Fixture close: {e:?}")
+                                                })?;
+                                            }
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                    // Coalesce records deliberately: the receiver must retain
+                    // each authenticated message boundary, including close.
+                    let mut datagram = Vec::new();
+                    loop {
+                        let packet = server
+                            .pop()
+                            .map_err(|e| anyhow::anyhow!("Fixture pop: {e:?}"))?;
+                        if packet.is_empty() {
+                            break;
+                        }
+                        datagram.extend(packet);
+                    }
+                    if !datagram.is_empty() {
+                        socket.send_to(&datagram, from).await?;
+                    }
+                    if hello && mode == "remote_close" {
+                        return Ok(());
+                    }
+                }
+            };
+            let (result, server_result) = tokio::time::timeout(Duration::from_secs(10), async {
+                tokio::join!(
+                    async {
+                        let result = Box::pin(run(
+                            local_socket().unwrap(),
+                            client_identity,
+                            1,
+                            "client",
+                            "client-fixture",
+                            (answer, signaling),
+                            &mut client,
+                        ))
+                        .await;
+                        if let Err(error) = &result {
+                            eprintln!("{mode} client: {error:#}");
+                        }
+                        result
+                    },
+                    async {
+                        let result = Box::pin(peer).await;
+                        if let Err(error) = &result {
+                            eprintln!("{mode} server: {error:#}");
+                        }
+                        result
+                    }
+                )
+            })
+            .await
+            .with_context(|| {
+                format!(
+                    "{mode}: authenticated={}, events={:?}",
+                    client.authenticated, client.events
+                )
+            })?;
+            server_result?;
+            let error = result.unwrap_err();
+            assert!(client.authenticated);
+            assert!(client.events.iter().any(|e| e["event"] == "signaling_lost"));
+            match mode {
+                "remote_close" => assert!(client
+                    .events
+                    .iter()
+                    .any(|e| e["event"] == "peer_closed" && e["reason"] == "remote_timeout")),
+                "heartbeat_timeout" => assert!(client
+                    .events
+                    .iter()
+                    .any(|e| e["event"] == "peer_heartbeat_timeout"
+                        && e["heartbeat_age_ms"].as_u64().unwrap() >= 5000)),
+                _ => assert!(error.to_string().contains("signaling monitor stopped")),
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn desktop_display_routes_keep_video_cursor_and_input_on_their_outputs() -> Result<()> {
