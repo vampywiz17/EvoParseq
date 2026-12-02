@@ -18,7 +18,7 @@ purecrypto = { path = "../../android-tv/native/vendor/purecrypto-0.10.4" }
 lto = "thin"
 codegen-units = 1
 
-# Match the Android app's size-oriented profile and existing AEAD overrides.
+# Preserve the previous Android size profile as the comparison baseline.
 [profile.android-size]
 inherits = "release"
 opt-level = "s"

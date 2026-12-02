@@ -58,3 +58,45 @@ References:
 
 - [Linux kernel timestamping documentation](https://docs.kernel.org/networking/timestamping.html)
 - [Tokio UdpSocket::async_io](https://docs.rs/tokio/latest/tokio/net/struct.UdpSocket.html#method.async_io)
+
+## Follow-up: stuttering after the estimate improves
+
+The user confirmed that Android now sometimes reaches 30 Mbit/s, but the stream
+stutters there while Parsec/BUD with the same codec, resolution and FPS does not.
+Only the remote stream stutters; the host does not slow down locally. This does
+not establish packet loss, decoder starvation or the CPU stage responsible.
+Phaze and Parsec use the same Android MediaCodec pipeline; the Phaze DTLS and
+reassembly path before it remains distinct.
+
+The shared live Phaze receiver now uses the documented `Connection::recv_into`
+API with a retained plaintext buffer. Each record is still authenticated and
+dispatched before the next, including coalesced datagrams. The API retains both
+DTLS engine and caller capacity. It appends compressed plaintext bytes into the
+caller buffer, so this trades a small compressed-data copy for avoiding repeated
+buffer allocation; it does not change decoded-frame processing or claim zero
+copy. The synthetic timing comparison did not show a meaningful speedup from
+buffer reuse alone, and no device jitter improvement is claimed.
+
+Android's `opt-level = "s"` also applied to the DTLS engine despite the existing
+speed overrides on the AES/GHASH crates. A narrow `purecrypto` package override
+now uses level 3. Other application packages retain their original settings.
+The existing isolated synthetic CI fixture compares both profiles, both receive
+APIs and both AES-GCM suites, checking plaintext, pinned certificates, record
+boundaries, replay rejection, tampered-tag rejection and retained caller capacity.
+No installed test application or credentials are required.
+
+Representative median times from [CI run 46982227041](https://github.com/vampywiz17/EvoParseq/actions/runs/46982227041)
+on **emulated Cortex-A7**, 512 records/run, five runs, patched AEAD:
+
+| Suite / API | Android size profile | DTLS level 3 | Reduction |
+| --- | ---: | ---: | ---: |
+| AES-128-GCM / recv_into | 63.04 us/record | 51.09 us/record | 19.0% |
+| AES-256-GCM / recv_into | 87.89 us/record | 61.02 us/record | 30.6% |
+
+These are comparative emulation results, not measured TV throughput, CPU
+utilization or a guarantee of smoother playback. In particular they do not
+measure the ARM64 decoder path. Normal-client diagnostic reports must still
+distinguish transport delays from queue depth/wait, frame drops and MediaCodec
+feed/output behavior if stuttering persists.
+
+Profile API: [Cargo profiles and package overrides](https://doc.rust-lang.org/cargo/reference/profiles.html).

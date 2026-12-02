@@ -7,6 +7,7 @@ on:
       - .github/workflows/host-interop-armv7-benchmark.yml
       - ci-tests/host-interop-armv7/**
       - android-tv/native/patches/purecrypto-*.patch
+      - android-tv/native/Cargo.toml
 permissions:
   contents: read
 jobs:
