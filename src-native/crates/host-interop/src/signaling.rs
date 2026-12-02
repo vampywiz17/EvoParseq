@@ -42,11 +42,21 @@ impl Failure {
                     expired: matches!(code, 401 | 403),
                 }
             }
-            tungstenite::Error::Io(_)
-            | tungstenite::Error::ConnectionClosed
+            tungstenite::Error::Io(error) => {
+                if error
+                    .get_ref()
+                    .is_some_and(|inner| inner.is::<rustls::Error>())
+                {
+                    Self::new("tls_validation", true)
+                } else {
+                    Self::new("connection_lost", false)
+                }
+            }
+            tungstenite::Error::ConnectionClosed
             | tungstenite::Error::AlreadyClosed
             | tungstenite::Error::Protocol(
-                tungstenite::error::ProtocolError::ResetWithoutClosingHandshake,
+                tungstenite::error::ProtocolError::ResetWithoutClosingHandshake
+                | tungstenite::error::ProtocolError::HandshakeIncomplete,
             ) => Self::new("connection_lost", false),
             // Certificate validation, protocol/framing and capacity errors are
             // not a reason to downgrade security or retry a broken contract.
@@ -598,6 +608,34 @@ mod tests {
                 .unwrap_err()
                 .terminal
         );
+    }
+
+    #[tokio::test]
+    async fn mid_upgrade_eof_is_retryable_but_tls_rejection_is_terminal() {
+        use tokio::io::AsyncReadExt;
+        let (client, mut server) = tokio::io::duplex(8192);
+        let peer = async {
+            let mut bytes = [0; 1024];
+            assert!(server.read(&mut bytes).await.unwrap() > 0);
+            drop(server);
+        };
+        let (result, ()) = tokio::join!(
+            tokio_tungstenite::client_async("ws://synthetic.invalid/", client),
+            peer
+        );
+        let error = result.unwrap_err();
+        assert!(matches!(
+            error,
+            tungstenite::Error::Protocol(tungstenite::error::ProtocolError::HandshakeIncomplete)
+        ));
+        assert!(!Failure::websocket(error).terminal);
+        let error = std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer),
+        );
+        let failure = Failure::websocket(tungstenite::Error::Io(error));
+        assert!(failure.terminal);
+        assert_eq!(failure.cause, "tls_validation");
     }
 
     #[test]
