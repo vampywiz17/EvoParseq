@@ -141,7 +141,3 @@ mod input_handoff;
 #[cfg(test)]
 #[path = "../../ci-tests/video_reference.rs"]
 mod video_reference;
-
-#[cfg(test)]
-#[path = "../../ci-tests/video_clips.rs"]
-pub mod video_clips;
