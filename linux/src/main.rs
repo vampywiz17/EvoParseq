@@ -713,4 +713,4 @@ fn main() -> anyhow::Result<()> {
 
 #[cfg(test)]
 #[path = "../../ci-tests/video_reference.rs"]
-pub mod video_reference;
+pub mod linux_video_reference;

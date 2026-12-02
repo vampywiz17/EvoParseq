@@ -20,7 +20,7 @@ The existing Linux `video_planes` integration test uploads generated 4:4:4 plane
 
 CI explicitly runs this test using the isolated Mesa software Vulkan driver already provisioned by the Linux workflow. The ordinary unit-test invocation keeps its existing separate-renderer-test marker; the required CI command executes it with `--ignored`. Missing software-renderer setup or a pixel mismatch fails that CI step. No optional physical-device case is reported as a successful test.
 
-Windows's normal measured suite, Android's host-side Rust tests and Linux's measured suite run the shared CPU checks. Linux also runs the shader check in its existing coverage job. Changes to the shared test source trigger the Android and Flatpak workflows too. There is no additional instrumentation APK, test-only Android build feature, JNI capture path or hardware decoder adapter.
+Windows's normal measured suite, Android's host-side Rust tests and Linux's measured suite run the shared CPU checks. Linux includes the source as `linux_video_reference` so the existing `linux_` CI/Flatpak filter selects every shared CPU case. Linux also runs the shader check in its existing coverage job. Changes to the shared test source trigger the Android and Flatpak workflows too. There is no additional instrumentation APK, test-only Android build feature, JNI capture path or hardware decoder adapter.
 
 ## Meaning of a passing result
 
