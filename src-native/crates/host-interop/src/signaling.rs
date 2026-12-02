@@ -44,7 +44,10 @@ impl Failure {
             }
             tungstenite::Error::Io(_)
             | tungstenite::Error::ConnectionClosed
-            | tungstenite::Error::AlreadyClosed => Self::new("connection_lost", false),
+            | tungstenite::Error::AlreadyClosed
+            | tungstenite::Error::Protocol(
+                tungstenite::error::ProtocolError::ResetWithoutClosingHandshake,
+            ) => Self::new("connection_lost", false),
             // Certificate validation, protocol/framing and capacity errors are
             // not a reason to downgrade security or retry a broken contract.
             _ => Self::new("tls_or_protocol", true),
@@ -124,6 +127,9 @@ pub(crate) async fn receive<S: AsyncRead + AsyncWrite + Unpin>(
     deadline: Option<Instant>,
 ) -> std::result::Result<Value, Failure> {
     loop {
+        let write_until = deadline.map_or(Instant::from_std(health.deadline()), |phase| {
+            phase.min(Instant::from_std(health.deadline()))
+        });
         let overall = async {
             if let Some(deadline) = deadline {
                 tokio::time::sleep_until(deadline).await
@@ -136,14 +142,15 @@ pub(crate) async fn receive<S: AsyncRead + AsyncWrite + Unpin>(
             _ = overall => return Err(Failure::new("phase_timeout", false)),
             _ = tokio::time::sleep_until(Instant::from_std(health.deadline())) => return Err(Failure::new("pong_timeout", false)),
             _ = tokio::time::sleep_until(Instant::from_std(health.next_ping)) => {
-                send(socket, health, Message::Ping(b"ping".as_slice().into())).await?;
+                tokio::time::timeout_at(write_until, send(socket, health, Message::Ping(b"ping".as_slice().into()))).await
+                    .map_err(|_| Failure::new("write_timeout", false))??;
                 health.ping_sent(Instant::now().into_std());
             }
             message = socket.next() => match message {
                 Some(Ok(Message::Pong(payload))) if payload.as_ref() == b"ping" => health.pong(Instant::now().into_std()),
                 Some(Ok(Message::Ping(_))) => {
                     // Tungstenite queues the RFC 6455 same-payload Pong itself.
-                    tokio::time::timeout_at(Instant::from_std(health.deadline()), socket.flush()).await
+                    tokio::time::timeout_at(write_until, socket.flush()).await
                         .map_err(|_| Failure::new("write_timeout", false))?.map_err(Failure::websocket)?;
                 }
                 Some(Ok(Message::Text(text))) => if let Ok(value) = serde_json::from_str::<Value>(&text) {
@@ -323,6 +330,12 @@ mod tests {
         );
         assert!(!Failure::websocket(tungstenite::Error::ConnectionClosed).terminal);
         assert!(!Failure::websocket(tungstenite::Error::AlreadyClosed).terminal);
+        assert!(
+            !Failure::websocket(tungstenite::Error::Protocol(
+                tungstenite::error::ProtocolError::ResetWithoutClosingHandshake
+            ))
+            .terminal
+        );
         for code in [1000, 1001, 1006, 1011, 1012, 1013] {
             assert!(!Failure::close(Some(code)).terminal);
         }
