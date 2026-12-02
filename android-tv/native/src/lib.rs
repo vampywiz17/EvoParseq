@@ -102,3 +102,7 @@ pub mod release_apk;
 
 #[path = "../../../src-native/src/release_http.rs"]
 mod release_http;
+
+#[cfg(test)]
+#[path = "../../../ci-tests/video_reference.rs"]
+pub mod video_reference;

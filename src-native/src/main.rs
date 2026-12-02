@@ -20,6 +20,8 @@ mod audio_windows;
 #[cfg(windows)]
 mod branding;
 mod clipboard_sync;
+#[cfg(any(target_os = "android", test))]
+mod codec_initialization;
 mod connection_settings;
 #[cfg(windows)]
 mod connection_settings_ui;
@@ -135,3 +137,7 @@ mod gamepad_windows;
 mod desktop_input;
 #[cfg(test)]
 mod input_handoff;
+
+#[cfg(test)]
+#[path = "../../ci-tests/video_reference.rs"]
+mod video_reference;

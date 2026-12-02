@@ -710,3 +710,7 @@ fn main() -> anyhow::Result<()> {
     }
     result.map_err(|error| anyhow::anyhow!("{error}"))
 }
+
+#[cfg(test)]
+#[path = "../../ci-tests/video_reference.rs"]
+pub mod linux_video_reference;
