@@ -16,6 +16,8 @@ impl Poll {
             let duration = wait.duration();
             let timeout = libc::timespec {
                 tv_sec: duration.as_secs().try_into().unwrap_or(libc::time_t::MAX),
+                // Duration guarantees < 1e9: exactly representable in both
+                // Android ARMv7's i32 c_long and 64-bit Linux/Android's i64.
                 tv_nsec: duration.subsec_nanos() as libc::c_long,
             };
             // SAFETY: initialized writable descriptors, matching count, a live
