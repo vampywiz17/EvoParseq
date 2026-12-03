@@ -1410,12 +1410,31 @@ mod tests {
                                                 })?;
                                             }
                                             if mode == "heartbeat_timeout" {
+                                                // The production receiver accepts video only
+                                                // after an active output has been advertised.
+                                                let mut output_list = vec![0; 74];
+                                                for (offset, value) in [
+                                                    (0, 74u32),
+                                                    (4, 1),
+                                                    (12, 7),
+                                                    (28, 1920),
+                                                    (32, 1080),
+                                                    (64, 600_000),
+                                                    (68, 600_000),
+                                                ] {
+                                                    output_list[offset..offset + 4]
+                                                        .copy_from_slice(&value.to_be_bytes());
+                                                }
+                                                output_list[72..74].copy_from_slice(&[1, 1]);
+                                                let mut outputs = vec![2];
+                                                outputs.extend(output_list);
                                                 let mut video = vec![5; 25];
                                                 video[1..].fill(0);
                                                 video[21..25].copy_from_slice(&4u32.to_be_bytes());
                                                 video.extend_from_slice(&[0, 0, 1, 0x65]);
                                                 let audio = [7, 0, 0, 0, 0, 1, 1, 0, 2, 0];
-                                                for frame in [&video[..], &audio[..]] {
+                                                for frame in [&outputs[..], &video[..], &audio[..]]
+                                                {
                                                     for packet in reliable.frame(frame)? {
                                                         send(&mut server, &packet)?;
                                                     }
