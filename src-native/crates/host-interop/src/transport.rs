@@ -778,6 +778,9 @@ pub async fn run(
     // Keep both caller and DTLS engine plaintext capacity across datagrams.
     // Clear only after the previous authenticated record has been dispatched.
     let mut plaintext = Vec::new();
+    let mut receive_trace = crate::receive_progress::Trace::default();
+    receive_trace.set_enabled(sink.network_diagnostics_enabled());
+    reliable.receive_diagnostics(receive_trace.enabled());
     loop {
         if last_heartbeat.elapsed() >= crate::liveness::PEER_TIMEOUT {
             sink.network_event(&crate::NetworkEvent::PeerHeartbeatTimeout {
@@ -814,7 +817,9 @@ pub async fn run(
             _=tick.tick()=>{
                 if c.next_timeout().is_some_and(|t|start.elapsed()>=t){c.on_timeout(start.elapsed());}
                 input.clear();
+                let poll_started=receive_trace.enabled().then(Instant::now);
                 let running=sink.poll(selected_output,&mut input,&mut controls);
+                if let Some(started)=poll_started { receive_trace.poll(started.elapsed()); }
                 if !matches!(running,Ok(true)) {
                     release_and_close(&mut c,&mut reliable,&socket,peer,usb_probe.as_mut()).await;
                     return running.map(|_|());
@@ -936,12 +941,17 @@ pub async fn run(
                 datagram_len = n;
             }
         }
+        let profile_started = (datagram_len > 0 && receive_trace.datagram()).then(Instant::now);
+        let mut sampled_dtls = Duration::ZERO;
+        let mut sampled_reliable = Duration::ZERO;
+        let mut sampled_ack = Duration::ZERO;
         let mut records = crate::dtls_records::Records::new(
             &buf[..datagram_len],
             c.local_connection_id().map_or(0, <[u8]>::len),
         );
         loop {
             let record = records.next();
+            let dtls_started = profile_started.map(|_| Instant::now());
             if let Some(record) = record {
                 c.feed(record)
                     .map_err(|_| anyhow::anyhow!("Phaze DTLS record rejected"))?;
@@ -949,6 +959,9 @@ pub async fn run(
             plaintext.clear();
             c.recv_into(&mut plaintext)
                 .map_err(|_| anyhow::anyhow!("Phaze DTLS read failed"))?;
+            if let Some(started) = dtls_started {
+                sampled_dtls = sampled_dtls.saturating_add(started.elapsed());
+            }
             if plaintext.is_empty() {
                 if record.is_some() {
                     continue;
@@ -975,9 +988,17 @@ pub async fn run(
                 Some(wire::Envelope::Reliable(payload)) => payload,
                 None => continue,
             };
+            let reliable_started = profile_started.map(|_| Instant::now());
             let (frames, ack) = reliable.receive_timed(payload, arrival_now, arrival)?;
+            if let Some(started) = reliable_started {
+                sampled_reliable = sampled_reliable.saturating_add(started.elapsed());
+            }
             if let Some(ack) = ack {
+                let ack_started = profile_started.map(|_| Instant::now());
                 send(&mut c, &ack)?;
+                if let Some(started) = ack_started {
+                    sampled_ack = sampled_ack.saturating_add(started.elapsed());
+                }
                 if !bandwidth_reported && first_bandwidth_feedback.is_none() {
                     first_bandwidth_feedback = wire::ack_bandwidth(&ack);
                 }
@@ -1034,12 +1055,24 @@ pub async fn run(
                                 continue;
                             }
                         }
-                        video_received |=
-                            displays.video(selected_output, &frame[1..], bytes, sink)?;
+                        let video_started = receive_trace.enabled().then(Instant::now);
+                        let handed = displays.video(selected_output, &frame[1..], bytes, sink)?;
+                        video_received |= handed;
+                        if let Some(started) = video_started {
+                            let finished = Instant::now();
+                            receive_trace.video_sink(finished.duration_since(started));
+                            if handed {
+                                receive_trace.video(arrival, finished);
+                            }
+                        }
                     }
                     Some(6) => displays.cursor(selected_output, &frame[1..], sink),
                     Some(7) => {
+                        let audio_started = receive_trace.enabled().then(Instant::now);
                         let (codec, pcm, payload_bytes) = audio.decode(&frame[1..])?;
+                        if let Some(started) = audio_started {
+                            receive_trace.audio(codec, started.elapsed());
+                        }
                         sink.audio(pcm, codec, payload_bytes)?;
                     }
                     Some(12 | 19) => {
@@ -1166,7 +1199,17 @@ pub async fn run(
         }
         let transmission_started = Instant::now();
         sent = sent.saturating_add(flush(&mut c, &socket, peer).await?);
+        let sampled_write = profile_started.map(|_| transmission_started.elapsed());
         reliable.transmitted(transmission_started);
+        if let Some(started) = profile_started {
+            receive_trace.packet_times(
+                sampled_dtls,
+                sampled_reliable,
+                sampled_ack,
+                sampled_write.unwrap_or_default(),
+                started.elapsed(),
+            );
+        }
         for (index, control) in controls.drain(..).enumerate() {
             sink.control_sent(&control, index < controls_sent);
         }
@@ -1188,6 +1231,16 @@ pub async fn run(
             if let Some(event) = reliable.bandwidth_event() {
                 sink.network_event(&event);
             }
+            let previously_enabled = receive_trace.enabled();
+            receive_trace.set_enabled(sink.network_diagnostics_enabled());
+            reliable.receive_diagnostics(receive_trace.enabled());
+            if receive_trace.enabled() && previously_enabled {
+                let (counts, buffered, gap_span) = reliable.take_receive_progress();
+                sink.network_event(&crate::NetworkEvent::ReceiveProgress {
+                    interval_ms: reported.elapsed().as_secs_f64() * 1000.0,
+                    progress: receive_trace.report(counts, buffered, gap_span),
+                });
+            }
             reported = Instant::now();
         }
     }
@@ -1206,8 +1259,12 @@ mod tests {
             lost: Arc<tokio::sync::Notify>,
             events: Vec<serde_json::Value>,
             authenticated: bool,
+            diagnostics: bool,
         }
         impl Sink for Client {
+            fn network_diagnostics_enabled(&self) -> bool {
+                self.diagnostics
+            }
             fn stage(&mut self, stage: &'static str) {
                 self.authenticated |= stage == "dtls_authenticated";
                 if stage == "waiting_outputs" {
@@ -1277,6 +1334,7 @@ mod tests {
             let ready = Arc::new(tokio::sync::Notify::new());
             let lost = Arc::new(tokio::sync::Notify::new());
             let mut client = Client {
+                diagnostics: mode == "heartbeat_timeout",
                 ready: ready.clone(),
                 lost: lost.clone(),
                 events: vec![],
@@ -1351,6 +1409,18 @@ mod tests {
                                                     anyhow::anyhow!("Fixture close: {e:?}")
                                                 })?;
                                             }
+                                            if mode == "heartbeat_timeout" {
+                                                let mut video = vec![5; 25];
+                                                video[1..].fill(0);
+                                                video[21..25].copy_from_slice(&4u32.to_be_bytes());
+                                                video.extend_from_slice(&[0, 0, 1, 0x65]);
+                                                let audio = [7, 0, 0, 0, 0, 1, 1, 0, 2, 0];
+                                                for frame in [&video[..], &audio[..]] {
+                                                    for packet in reliable.frame(frame)? {
+                                                        send(&mut server, &packet)?;
+                                                    }
+                                                }
+                                            }
                                         }
                                     }
                                     _ => {}
@@ -1416,6 +1486,27 @@ mod tests {
             let error = result.unwrap_err();
             assert!(client.authenticated);
             assert!(client.events.iter().any(|e| e["event"] == "signaling_lost"));
+            if client.diagnostics {
+                assert!(client
+                    .events
+                    .iter()
+                    .any(|e| e["event"] == "receive_progress"
+                        && e["progress"]["sampled_dtls_read_wall"]["count"]
+                            .as_u64()
+                            .unwrap_or(0)
+                            > 0));
+                assert!(client
+                    .events
+                    .iter()
+                    .any(|e| e["event"] == "receive_progress"
+                        && e["progress"]["video_handoffs"].as_u64().unwrap_or(0) > 0
+                        && e["progress"]["last_audio_codec"] == "PCM s16le"));
+            } else {
+                assert!(!client
+                    .events
+                    .iter()
+                    .any(|e| e["event"] == "receive_progress"));
+            }
             match mode {
                 "remote_close" => assert!(client
                     .events

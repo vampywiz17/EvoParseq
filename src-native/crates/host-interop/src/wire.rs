@@ -320,6 +320,7 @@ pub struct Reliable {
     buffered: usize,
     input_packets: u64,
     input_retries: u64,
+    receive_counts: Option<crate::receive_progress::FragmentCounts>,
 }
 struct Pending {
     bytes: Vec<u8>,
@@ -340,6 +341,26 @@ pub struct InputDelivery {
 const RETRY_INTERVAL: Duration = Duration::from_millis(250);
 const MAX_RETRIES: u8 = 20;
 impl Reliable {
+    pub(crate) fn receive_diagnostics(&mut self, enabled: bool) {
+        if enabled {
+            self.receive_counts.get_or_insert_with(Default::default);
+        } else {
+            self.receive_counts = None;
+        }
+    }
+    pub(crate) fn take_receive_progress(
+        &mut self,
+    ) -> (crate::receive_progress::FragmentCounts, usize, u64) {
+        let counts = self
+            .receive_counts
+            .as_mut()
+            .map(std::mem::take)
+            .unwrap_or_default();
+        let span = self.highest.map_or(0, |highest| {
+            highest.saturating_add(1).saturating_sub(self.frontier)
+        });
+        (counts, self.packets.len(), span)
+    }
     pub fn fits(&self, len: usize, limit: usize) -> bool {
         self.outgoing.len() + len.div_ceil(1170) <= limit
     }
@@ -550,6 +571,12 @@ impl Reliable {
             }
         }
         let duplicate = seq < self.next || self.packets.contains_key(&seq);
+        if let Some(counts) = &mut self.receive_counts {
+            counts.received += 1;
+            counts.retry_marked += u64::from(b[1] != 0);
+            counts.duplicates += u64::from(duplicate);
+            counts.reordered += u64::from(!duplicate && seq < anchor);
+        }
         if !duplicate {
             ensure!(self.buffered + len <= MAX_FRAME, "Reassembly memory limit");
             self.buffered += len;
@@ -839,6 +866,45 @@ fn feedback_uses_receive_time_without_changing_ack_frontier_or_rtt() -> Result<(
     }
     assert_eq!(receiver.next, packets.len() as u64);
     assert!(receiver.rtt(start + Duration::from_secs(1)).is_none());
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn receive_diagnostics_observe_retries_without_changing_frames_or_acknowledgments() -> Result<()> {
+    let packets = Reliable::default().frame(&vec![9; 2341])?;
+    assert_eq!(packets.len(), 3);
+    let mut baseline = Reliable::default();
+    let mut observed = Reliable::default();
+    observed.receive_diagnostics(false);
+    observed.receive_diagnostics(true);
+    assert_eq!(
+        observed.receive(&packets[1])?,
+        baseline.receive(&packets[1])?
+    );
+    observed.receive_diagnostics(true); // polling opt-in does not discard counts
+    let (counts, buffered, span) = observed.take_receive_progress();
+    assert_eq!((counts.received, buffered, span), (1, 1, 2));
+    let mut retried = packets[1].clone();
+    retried[1] = 1;
+    for packet in [&retried, &packets[0], &packets[2]] {
+        assert_eq!(observed.receive(packet)?, baseline.receive(packet)?);
+    }
+    let (counts, buffered, span) = observed.take_receive_progress();
+    assert_eq!(
+        (
+            counts.received,
+            counts.retry_marked,
+            counts.duplicates,
+            counts.reordered
+        ),
+        (3, 1, 1, 1)
+    );
+    assert_eq!((buffered, span), (0, 0));
+    assert_eq!(observed.take_receive_progress().0.received, 0);
+    observed.receive_diagnostics(false);
+    assert_eq!(observed.receive(&retried)?, baseline.receive(&retried)?);
+    assert_eq!(observed.take_receive_progress().0.received, 0);
     Ok(())
 }
 

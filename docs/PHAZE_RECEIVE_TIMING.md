@@ -134,3 +134,62 @@ The existing ZIP exporter already includes these events, including after
 disconnect. No helper APK or special startup variable is needed. A fresh normal
 session report can then distinguish queue starvation, queued-work buildup and
 output skipping; the remaining cause is not declared fixed without that data.
+
+## Receive-stage diagnostics after the 60/120 FPS comparison
+
+The next report used **60 and 120 FPS**, both requesting a 50 Mbit/s maximum.
+Both sessions observed HEVC, 2560x1440, 8-bit, and the same reported component
+`c2.amlogic.hevc.decoder`. Excluding the first/last six seconds gives:
+
+| Request | Window | Accepted compressed units/s | Surface releases/s | New queue drops | Output skips |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 60 FPS | 54.918 s | 54.94 | 54.88 | 0 | 3 |
+| 120 FPS | 50.561 s | 82.59 | 82.53 | 0 | 3 |
+
+Sampled queue depth was zero in both steady windows. Latest sampled queue waits
+were below one millisecond. The 60 FPS startup had one queue-full recovery and
+33 dropped compressed units; the steady-state drop count did not grow. This
+does not establish the absence of brief unsampled stalls or compositor drops,
+but it shows that the lower handoff rate already exists before the decoder
+queue. Video payload samples averaged about 29.39 versus 24.27 Mbit/s, so raising
+the requested FPS did not imply more actual video bytes. These sampled rates
+are not full-session byte-counter averages. Separate user checks changing host
+refresh and requesting PCM did not visibly improve the stutter.
+
+The shared carrier now provides opt-in `phaze_network` / `receive_progress`
+events at the existing 500 ms stats cadence. Windows, Linux and Android enable
+the same Rust implementation only when their existing event logging is enabled.
+No protocol, ACK bytes, routing, retry/transport timer, queue ownership or
+decoded-frame path changes. There is no new thread, timer or dependency.
+
+- Every 67th carrier datagram measures DTLS feed/read, reliable-message handling,
+  ACK encryption, transport flush and the full receive iteration. Coalesced
+  records are summed into the same sampled datagram. The iteration excludes the
+  initial receive wait, but includes processing, housekeeping and write waits.
+- While enabled, audio decode, video sink and platform poll operations are timed
+  individually. `last_audio_codec` records the actual decoded codec, allowing a
+  PCM request to be distinguished from its observed result.
+- Valid fragment observations count retry-marked, duplicate and below-highest
+  arrivals. `frontier_gap_span` counts sequence positions up to the highest seen
+  packet, including already buffered positions; it is **not a lost-packet count**.
+  Retransmission markers and reordering also do not identify their network cause.
+- Video handoff intervals are separate from the kernel timestamps of the carrier
+  datagrams that unblocked them. These are not host capture timestamps. Repairs
+  and batching can unblock several units together. Missing kernel metadata stays
+  unknown; reversed kernel intervals are counted rather than clamped to zero.
+- Each duration includes its observation count; unobserved values are null.
+  Sampled datagram means cannot simply be added to all-audio or all-video means.
+  `interval_ms` describes the report window. Logging toggles reset the measurement
+  epoch, taking effect by the next existing stats poll. CI builds may include
+  `ci_revision` (GitHub's checkout revision, possibly a PR merge commit); local
+  builds without this environment value report null.
+
+These are elapsed wall times, **not CPU busy time**. Scheduling, native API and
+I/O waits can contribute. Only documented Rust
+[`Instant`](https://doc.rust-lang.org/std/time/struct.Instant.html) APIs are used;
+their platform clock limitations still apply. Disabled tracing performs no new
+diagnostic clock reads, serialization or packet-buffer copies. The synthetic
+tests cover sampling/reset behavior, unknown/invalid clocks, observed duration
+aggregation, unchanged ACK/frame results and the real encrypted receive loop
+with generated identities and synthetic video/PCM packets. Device validation is
+still needed to attribute the remaining stuttering to a measured stage.

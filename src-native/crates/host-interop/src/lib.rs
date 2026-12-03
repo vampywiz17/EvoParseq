@@ -11,6 +11,8 @@ pub mod display_refresh;
 mod dtls_records;
 mod input;
 mod liveness;
+mod receive_progress;
+pub use receive_progress::ReceiveProgress;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod receive_linux;
 mod signaling;
@@ -215,6 +217,11 @@ pub enum DisplayCommand {
 pub trait Sink {
     /// Sanitized diagnostics from the shared Phaze connection lifecycle.
     fn network_event(&mut self, _event: &NetworkEvent) {}
+    /// Opt in to sampled wall-time diagnostics. Disabled carriers perform no
+    /// additional diagnostic clock reads; this never controls the connection.
+    fn network_diagnostics_enabled(&self) -> bool {
+        false
+    }
     /// Request stereo PCM instead of AAC-LC. Applies at connection startup.
     fn raw_audio(&self) -> bool {
         false

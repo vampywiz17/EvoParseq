@@ -33,6 +33,10 @@ impl PeerClose {
 #[derive(Clone, Debug, Serialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum NetworkEvent {
+    ReceiveProgress {
+        interval_ms: f64,
+        progress: crate::ReceiveProgress,
+    },
     BandwidthFeedback {
         lower_bytes_per_second: f64,
         upper_bytes_per_second: f64,
