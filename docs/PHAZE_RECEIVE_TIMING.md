@@ -188,7 +188,10 @@ These are elapsed wall times, **not CPU busy time**. Scheduling, native API and
 I/O waits can contribute. Only documented Rust
 [`Instant`](https://doc.rust-lang.org/std/time/struct.Instant.html) APIs are used;
 their platform clock limitations still apply. Disabled tracing performs no new
-diagnostic clock reads, serialization or packet-buffer copies. The synthetic
+diagnostic clock reads, serialization or packet-buffer copies. Each report
+summary is boxed only when an enabled report is emitted, keeping the general
+network/signaling event variants small; it is not an allocation per packet.
+The synthetic
 tests cover sampling/reset behavior, unknown/invalid clocks, observed duration
 aggregation, unchanged ACK/frame results and the real encrypted receive loop
 with generated identities and synthetic video/PCM packets. Device validation is

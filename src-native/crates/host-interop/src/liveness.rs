@@ -35,7 +35,7 @@ impl PeerClose {
 pub enum NetworkEvent {
     ReceiveProgress {
         interval_ms: f64,
-        progress: crate::ReceiveProgress,
+        progress: Box<crate::ReceiveProgress>,
     },
     BandwidthFeedback {
         lower_bytes_per_second: f64,

@@ -1238,7 +1238,7 @@ pub async fn run(
                 let (counts, buffered, gap_span) = reliable.take_receive_progress();
                 sink.network_event(&crate::NetworkEvent::ReceiveProgress {
                     interval_ms: reported.elapsed().as_secs_f64() * 1000.0,
-                    progress: receive_trace.report(counts, buffered, gap_span),
+                    progress: Box::new(receive_trace.report(counts, buffered, gap_span)),
                 });
             }
             reported = Instant::now();
