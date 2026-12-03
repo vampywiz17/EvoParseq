@@ -377,8 +377,8 @@ jobs:
             -Dsonar.coverageReportPaths=coverage/powershell.xml
             -Dsonar.rust.lcov.reportPaths=coverage/rust.info,coverage/host-interop.info,coverage/dtls.info,coverage/linux.info,coverage/lowlat-Windows.info,coverage/lowlat-Linux.info
             -Dsonar.python.coverage.reportPaths=coverage/python.xml
-            -Dsonar.tests=ci-tests
-            -Dsonar.exclusions=ci-tests/**,coverage/**
+            -Dsonar.tests=ci-tests,linux/tests
+            -Dsonar.exclusions=ci-tests/**,linux/tests/**,coverage/**
         env:
           SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
 
