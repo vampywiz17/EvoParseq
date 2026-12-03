@@ -45,6 +45,7 @@ impl State {
 }
 
 pub(crate) struct Tcp {
+    deadline: super::deadline::Deadline,
     socket: TcpStream,
     wake: Wake,
     state: Box<State>,
@@ -150,6 +151,7 @@ impl Tcp {
         }
         let connect = connect.ok_or_else(|| io::Error::other("ConnectEx unavailable"))?;
         let mut tcp = Self {
+            deadline: super::deadline::Deadline::new(),
             socket,
             wake,
             state: Box::new(State {
@@ -317,11 +319,11 @@ impl Tcp {
             || self.read_error.is_some()
             || (self.connected && write && !self.pending_write())
             || (self.pending_write() && !self.state.send_posted);
-        let timeout = if immediate {
+        let timeout = if immediate || timeout.is_zero() {
             0
         } else {
-            u32::try_from(timeout.as_millis() + u128::from(timeout.subsec_nanos() % 1_000_000 != 0))
-                .unwrap_or(u32::MAX - 1)
+            self.deadline
+                .arm(self.wake.port(), crate::wait::Wait::stream(timeout))
         };
         self.completions(timeout, false)?;
         if self.connected {
@@ -363,6 +365,10 @@ impl Tcp {
         for entry in entries.iter().take(count as usize) {
             if entry.lpCompletionKey == super::KEY_WAKE {
                 self.wake.take()?;
+                continue;
+            }
+            if entry.lpCompletionKey == super::KEY_DEADLINE {
+                self.deadline.fired();
                 continue;
             }
             if entry.lpCompletionKey != KEY_TCP {

@@ -48,6 +48,8 @@ pub mod stream_io;
 ))]
 mod tcp;
 pub mod turn_stream;
+#[cfg(any(target_os = "linux", target_os = "android", windows))]
+mod wait;
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 #[path = "linux/mod.rs"]

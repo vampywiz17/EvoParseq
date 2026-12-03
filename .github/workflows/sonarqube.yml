@@ -244,8 +244,95 @@ jobs:
           path: coverage/linux.info
           if-no-files-found: error
 
+  lowlat-coverage:
+    name: Measured lowlat waits (${{ matrix.platform }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            platform: Linux
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            platform: Windows
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    env:
+      CARGO_BUILD_JOBS: 2
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with:
+          toolchain: 1.98.1
+          components: llvm-tools-preview
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: src-native/crates/lowlat
+          key: lowlat-waits-${{ matrix.platform }}
+      - name: Install pinned coverage tool
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $destination = Join-Path $env:RUNNER_TEMP 'lowlat-cov'
+          New-Item -ItemType Directory -Path $destination -Force | Out-Null
+          if ($IsWindows) {
+            $url = 'https://github.com/taiki-e/cargo-llvm-cov/releases/download/v0.9.1/cargo-llvm-cov-x86_64-pc-windows-msvc.zip'
+            $digest = '656590cfa13bb7478595bbfdd3bc6bc075a4f7f3f0df5a439c1856cb03c5a4d2'
+            $archive = Join-Path $env:RUNNER_TEMP 'lowlat-cov.zip'
+          } else {
+            $url = 'https://github.com/taiki-e/cargo-llvm-cov/releases/download/v0.9.1/cargo-llvm-cov-x86_64-unknown-linux-gnu.tar.gz'
+            $digest = 'b3f68e625481fed9b16444174f3fa5ebcdbde4a1878803a35eabe2dcefcdc41a'
+            $archive = Join-Path $env:RUNNER_TEMP 'lowlat-cov.tar.gz'
+          }
+          Invoke-WebRequest $url -OutFile $archive
+          if ((Get-FileHash $archive -Algorithm SHA256).Hash.ToLowerInvariant() -ne $digest) { throw 'Coverage tool digest mismatch' }
+          if ($IsWindows) { Expand-Archive -LiteralPath $archive -DestinationPath $destination }
+          else { tar -xzf $archive -C $destination; if ($LASTEXITCODE -ne 0) { throw 'Coverage tool extraction failed' } }
+          $destination | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+      - name: Exercise actual socket, wake, timer and fallback paths
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Path coverage -Force | Out-Null
+          cargo llvm-cov --locked --manifest-path src-native/crates/lowlat/Cargo.toml -p lowlat-net --features turn-stream --target ${{ matrix.target }} --lib --lcov --output-path coverage/lowlat-raw.info -- --test-threads=1
+          if ($LASTEXITCODE -ne 0) { throw 'Native lowlat wait tests failed' }
+          @'
+          import os
+          from pathlib import Path
+          root = Path(os.environ['GITHUB_WORKSPACE']).resolve()
+          output = []
+          keep = False
+          executed = set()
+          for line in Path('coverage/lowlat-raw.info').read_text(encoding='utf-8').splitlines():
+              if line.startswith('SF:'):
+                  source = Path(line[3:])
+                  if not source.is_absolute(): source = root / source
+                  try: relative = source.resolve().relative_to(root).as_posix()
+                  except ValueError:
+                      keep = False
+                      continue
+                  line = 'SF:' + relative
+                  keep = True
+              if keep:
+                  output.append(line)
+                  if line.startswith('DA:') and int(line.split(',')[1]) > 0: executed.add(relative)
+          prefix = 'src-native/crates/lowlat/vendor/lowlat-net/src/'
+          native = 'windows/deadline.rs' if os.name == 'nt' else 'linux/wait.rs'
+          assert {prefix + 'wait.rs', prefix + native} <= executed, 'Native wait execution missing'
+          Path('coverage/lowlat-${{ matrix.platform }}.info').write_text('\n'.join(output) + '\n', encoding='utf-8')
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { throw 'Lowlat coverage conversion failed' }
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: sonar-lowlat-${{ matrix.platform }}
+          path: coverage/lowlat-${{ matrix.platform }}.info
+          if-no-files-found: error
+
   sonarqube:
-    needs: [coverage, linux-coverage]
+    needs: [coverage, linux-coverage, lowlat-coverage]
     # Also exclude a manual dispatch explicitly targeted at legacy.
     if: github.ref != 'refs/heads/legacy'
     name: SonarQube
@@ -272,6 +359,11 @@ jobs:
           path: coverage
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
+          pattern: sonar-lowlat-*
+          merge-multiple: true
+          path: coverage
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
           name: sonar-linux-coverage
           path: coverage
       - name: SonarQube Scan and required Quality Gate
@@ -283,7 +375,7 @@ jobs:
             -Dsonar.qualitygate.wait=true
             -Dsonar.qualitygate.timeout=600
             -Dsonar.coverageReportPaths=coverage/powershell.xml
-            -Dsonar.rust.lcov.reportPaths=coverage/rust.info,coverage/host-interop.info,coverage/dtls.info,coverage/linux.info
+            -Dsonar.rust.lcov.reportPaths=coverage/rust.info,coverage/host-interop.info,coverage/dtls.info,coverage/linux.info,coverage/lowlat-Windows.info,coverage/lowlat-Linux.info
             -Dsonar.python.coverage.reportPaths=coverage/python.xml
             -Dsonar.tests=ci-tests,linux/tests
             -Dsonar.exclusions=ci-tests/**,linux/tests/**,coverage/**

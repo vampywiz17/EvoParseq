@@ -15,7 +15,7 @@ use std::mem;
 
 use super::socket::{Socket, from_storage, socklen};
 use super::wake::Wake;
-use crate::shell::{MIN_WAIT_MS, Ready};
+use crate::shell::Ready;
 use crate::socket::{RECV_BATCH, RECV_SLOT};
 
 /// The socket, the wake and the receive storage, owned together for a
@@ -25,6 +25,7 @@ pub(crate) struct Io {
     socket: Socket,
     wake: Wake,
     batch: Batch,
+    wait: super::wait::Poll,
 }
 
 impl Io {
@@ -34,6 +35,7 @@ impl Io {
             socket,
             wake,
             batch: Batch::new(),
+            wait: super::wait::Poll::default(),
         }
     }
 
@@ -50,14 +52,6 @@ impl Io {
     /// Reports which descriptors poll spoke about rather than a bare "something
     /// happened", so the pass can leave the quiet ones alone.
     pub(crate) fn wait(&mut self, timeout_ms: f64) -> io::Result<Ready> {
-        // Rounded up, never truncated: poll takes whole milliseconds, and a
-        // fractional wait rounded down wakes just before the armed deadline --
-        // the pass then finds nothing due and pays a second wake to act on it.
-        #[allow(
-            clippy::cast_possible_truncation,
-            reason = "clamped to the wait bounds by the caller"
-        )]
-        let timeout = timeout_ms.max(MIN_WAIT_MS).ceil() as libc::c_int;
         let mut fds = [
             libc::pollfd {
                 fd: self.socket.raw(),
@@ -72,7 +66,7 @@ impl Io {
         ];
         // SAFETY: two fully initialised descriptors are passed with a matching
         // count.
-        let rc = unsafe { libc::poll(fds.as_mut_ptr(), 2, timeout) };
+        let rc = self.wait.wait(&mut fds, crate::wait::Wait::udp(timeout_ms));
         if rc <= 0 {
             if rc < 0 {
                 let error = io::Error::last_os_error();

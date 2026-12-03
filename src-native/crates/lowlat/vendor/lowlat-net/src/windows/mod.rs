@@ -12,6 +12,7 @@
 
 mod addrs;
 mod control;
+mod deadline;
 mod io;
 mod qos;
 mod send;
@@ -31,3 +32,5 @@ pub(crate) use wake::{Wake, WakeHandle};
 /// Completion keys: which of the two things the port carries an entry is.
 const KEY_RECV: usize = 1;
 const KEY_WAKE: usize = 2;
+
+const KEY_DEADLINE: usize = 4;
