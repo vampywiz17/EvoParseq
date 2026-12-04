@@ -23,7 +23,7 @@ mod wake;
 
 pub(crate) use addrs::interface_v4;
 pub(crate) use io::Io;
-pub(crate) use send::{offload_send, offload_unsupported, pinned_send};
+pub(crate) use send::{offload_default, offload_send, offload_unsupported, pinned_send};
 pub use socket::Socket;
 #[cfg(feature = "turn-stream")]
 pub(crate) use tcp::Tcp;

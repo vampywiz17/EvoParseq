@@ -12,6 +12,19 @@ use windows_sys::Win32::Networking::WinSock as ws;
 
 use crate::socket::{DEFAULT_TTL, WANT_RCVBUF, WANT_SNDBUF};
 
+/// Accept a refused socket option that the media path can work without.
+///
+/// Compatibility layers such as Wine on macOS refuse or do not implement
+/// several options a native Windows stack takes; each is reported once at
+/// open and the socket is used without it.
+fn optional(what: &str, result: io::Result<()>) {
+    if let Err(error) = result {
+        lowlat_common::log_warn!(
+            "net: socket option {what} refused, continuing without it, err={error}"
+        );
+    }
+}
+
 /// The system's last socket error, as an I/O error.
 pub(super) fn last_error() -> io::Error {
     // SAFETY: reads the calling thread's last error and nothing else.
@@ -111,8 +124,14 @@ impl Socket {
         self.set_int(ws::SOL_SOCKET, ws::SO_SNDBUF, WANT_SNDBUF)?;
 
         // The address each datagram arrived at, on both families.
+        // The v4 request is best effort: Wine on macOS refuses v4-level
+        // options on a dual-stack socket, and a missing arrival address is
+        // already handled (`local_of` returns `None`).
         self.set_int(ws::IPPROTO_IPV6, ws::IPV6_PKTINFO, 1)?;
-        self.set_int(ws::IPPROTO_IP, ws::IP_PKTINFO, 1)?;
+        optional(
+            "IP_PKTINFO",
+            self.set_int(ws::IPPROTO_IP, ws::IP_PKTINFO, 1),
+        );
 
         // No traffic class here. A per-socket type of service is accepted and
         // then ignored -- it reaches the wire as zero -- and the v6 traffic
@@ -123,16 +142,28 @@ impl Socket {
         // rather than being split and arriving anyway. The discovery pair and
         // not the don't-fragment options: those are refused on a dual-stack
         // socket.
-        self.set_int(ws::IPPROTO_IP, ws::IP_MTU_DISCOVER, ws::IP_PMTUDISC_DO)?;
-        self.set_int(ws::IPPROTO_IPV6, ws::IPV6_MTU_DISCOVER, ws::IP_PMTUDISC_DO)?;
+        // Best effort: Wine does not know either discovery option. Without
+        // them a probe may be fragmented, which costs accuracy, not the
+        // session.
+        optional(
+            "IP_MTU_DISCOVER",
+            self.set_int(ws::IPPROTO_IP, ws::IP_MTU_DISCOVER, ws::IP_PMTUDISC_DO),
+        );
+        optional(
+            "IPV6_MTU_DISCOVER",
+            self.set_int(ws::IPPROTO_IPV6, ws::IPV6_MTU_DISCOVER, ws::IP_PMTUDISC_DO),
+        );
 
-        self.set_ttl(DEFAULT_TTL)?;
+        optional("default TTL", self.set_ttl(DEFAULT_TTL));
 
         // An unreachable answering an earlier send, and a hop limit expiring
         // on a mapping probe, each fail the next receive on this socket
         // unless reported nowhere. The probe provokes the second by design.
-        self.ioctl_off(ws::SIO_UDP_CONNRESET)?;
-        self.ioctl_off(ws::SIO_UDP_NETRESET)?;
+        // Best effort: Wine stubs the first and does not implement the
+        // second; there a refused send already surfaces as loss, not as a
+        // failed receive.
+        optional("SIO_UDP_CONNRESET", self.ioctl_off(ws::SIO_UDP_CONNRESET));
+        optional("SIO_UDP_NETRESET", self.ioctl_off(ws::SIO_UDP_NETRESET));
 
         self.set_nonblocking()
     }
@@ -189,9 +220,17 @@ impl Socket {
     /// after open, and it must be raised again in the same breath. A socket
     /// left at a probe TTL carries media a few hops and no further, which
     /// presents as a path that establishes and then delivers nothing.
+    ///
+    /// The v4 option is attempted first but only the v6 one decides the
+    /// result: Wine on macOS refuses `IP_TTL` on a dual-stack socket, and
+    /// failing there would end the session at the first mapping probe.
     pub fn set_ttl(&self, ttl: u8) -> io::Result<()> {
-        self.set_int(ws::IPPROTO_IP, ws::IP_TTL, i32::from(ttl))?;
-        self.set_int(ws::IPPROTO_IPV6, ws::IPV6_UNICAST_HOPS, i32::from(ttl))
+        let v4 = self.set_int(ws::IPPROTO_IP, ws::IP_TTL, i32::from(ttl));
+        let v6 = self.set_int(ws::IPPROTO_IPV6, ws::IPV6_UNICAST_HOPS, i32::from(ttl));
+        match (v4, v6) {
+            (Err(_), Err(error)) => Err(error),
+            _ => Ok(()),
+        }
     }
 
     /// The current hop limit, read back from the system.

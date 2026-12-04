@@ -26,7 +26,7 @@ use std::io;
 use lowlat_core::conn::{Egress, Ttl};
 
 use crate::socket::{DEFAULT_TTL, PROBE_TTL_MAX, Socket};
-use crate::sys::{offload_send, offload_unsupported, pinned_send};
+use crate::sys::{offload_default, offload_send, offload_unsupported, pinned_send};
 
 /// Staging buffer size.
 const SEND_BUF: usize = 64 * 1024;
@@ -103,7 +103,7 @@ impl Batch {
             to: None,
             ttl: Ttl::Default,
             from: None,
-            offload: true,
+            offload: offload_default(),
             refused: 0,
             sent_bytes: 0,
         }

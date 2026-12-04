@@ -296,6 +296,8 @@ pub fn hevc_444_available(
 
 // Validate decoder surfaces before creating a processor view. AYUV is the
 // packed 8-bit 4:4:4 path; it uses the same conversion/output pass as NV12.
+// YUY2 is the 8-bit fallback for decoders that do not offer NV12 (CrossOver's
+// Media Foundation decoder on macOS); it also goes through the VideoProcessor.
 fn validate_processor_texture(
     desc: &D3D11_TEXTURE2D_DESC,
     subresource: u32,
@@ -303,7 +305,11 @@ fn validate_processor_texture(
 ) -> Result<()> {
     if !matches!(
         desc.Format,
-        DXGI_FORMAT_NV12 | DXGI_FORMAT_P010 | DXGI_FORMAT_AYUV | DXGI_FORMAT_Y410
+        DXGI_FORMAT_NV12
+            | DXGI_FORMAT_P010
+            | DXGI_FORMAT_AYUV
+            | DXGI_FORMAT_Y410
+            | DXGI_FORMAT_YUY2
     ) || desc.MipLevels != 1
         || desc.ArraySize == 0
         || subresource >= desc.ArraySize
@@ -1839,44 +1845,72 @@ impl Session {
             crate::video_stream::Codec::Hevc => "Media Foundation HEVC",
         }
     }
-    unsafe fn output_type(&mut self) -> Result<()> {
+    /// The decoder's output type at `wanted`, if it offers one.
+    ///
+    /// Enumeration ends at the decoder's last type with `MF_E_NO_MORE_TYPES`,
+    /// which here means "not offered" rather than a failure.
+    unsafe fn find_output_type(&self, wanted: windows::core::GUID) -> Result<Option<IMFMediaType>> {
         for index in 0..32 {
-            let media = api(
-                "video-output-enumerate",
-                self.mf()?.GetOutputAvailableType(0, index),
-            )?;
-            if api("video-output-subtype", media.GetGUID(&MF_MT_SUBTYPE))?
-                == if self.ten_bit {
-                    MFVideoFormat_P010
-                } else {
-                    MFVideoFormat_NV12
-                }
-            {
-                api(
-                    if self.ten_bit {
-                        "video-output-set-p010"
-                    } else {
-                        "video-output-set-nv12"
-                    },
-                    self.mf()?.SetOutputType(0, &media, 0),
-                )?;
-                // Geometry can remain unspecified until the first decoded sample.
-                self.output_format = None;
-                // A stream change may replace the decoder's texture pool.
-                self.renderer.as_mut().unwrap().processor = None;
-                let stream = api(
-                    "video-output-stream-info",
-                    self.mf()?.GetOutputStreamInfo(0),
-                )?;
-                if stream.dwFlags
-                    & ((MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0
-                        | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0) as u32)
-                    == 0
-                {
-                    return Err(unavailable("video-output-requires-cpu-buffer"));
-                }
-                return Ok(());
+            let media = match self.mf()?.GetOutputAvailableType(0, index) {
+                Ok(media) => media,
+                Err(error) if error.code() == MF_E_NO_MORE_TYPES => return Ok(None),
+                Err(error) => return api("video-output-enumerate", Err(error)),
+            };
+            if api("video-output-subtype", media.GetGUID(&MF_MT_SUBTYPE))? == wanted {
+                return Ok(Some(media));
             }
+        }
+        Ok(None)
+    }
+    unsafe fn output_type(&mut self) -> Result<()> {
+        let preferred = if self.ten_bit {
+            MFVideoFormat_P010
+        } else {
+            MFVideoFormat_NV12
+        };
+        let mut chosen = self.find_output_type(preferred)?.map(|media| {
+            (
+                media,
+                if self.ten_bit {
+                    "video-output-set-p010"
+                } else {
+                    "video-output-set-nv12"
+                },
+            )
+        });
+        // CrossOver's Media Foundation H.264 decoder deliberately withholds
+        // NV12 on macOS but still offers YUY2, which the D3D11 VideoProcessor
+        // (DXVK) converts through the same output pass.
+        if chosen.is_none() && !self.ten_bit {
+            chosen = self
+                .find_output_type(MFVideoFormat_YUY2)?
+                .map(|media| (media, "video-output-set-yuy2"));
+            if chosen.is_some() {
+                crate::event_log::record(
+                    "INFO",
+                    "video_output_yuy2_fallback",
+                    serde_json::json!({"reason":"nv12_not_offered"}),
+                );
+            }
+        }
+        if let Some((media, stage)) = chosen {
+            api(stage, self.mf()?.SetOutputType(0, &media, 0))?;
+            // Geometry can remain unspecified until the first decoded sample.
+            self.output_format = None;
+            // A stream change may replace the decoder's texture pool.
+            self.renderer.as_mut().unwrap().processor = None;
+            let stream = api(
+                "video-output-stream-info",
+                self.mf()?.GetOutputStreamInfo(0),
+            )?;
+            if stream.dwFlags
+                & ((MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0)
+                    as u32)
+                == 0
+            {
+                return Err(unavailable("video-output-requires-cpu-buffer"));
+            }
+            return Ok(());
         }
         Err(unavailable(if self.ten_bit {
             "video-output-p010-unavailable"
