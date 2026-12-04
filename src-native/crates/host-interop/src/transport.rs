@@ -325,6 +325,13 @@ fn outbound_batches(c: &mut Connection) -> Result<Vec<Vec<u8>>> {
             break;
         }
         ensure!(record.len() <= 1232, "DTLS record exceeds probe MTU");
+        // pop() already returns a complete datagram. Only handshake flights
+        // need the CID-gathering workaround below. Keep independently routed
+        // application messages separate, including simultaneous mouse/keys.
+        if c.is_handshake_complete() && batch.is_empty() && datagram_cid(&record).is_some() {
+            batches.push(record);
+            continue;
+        }
         if batch.len() + record.len() > 1232 {
             ensure!(
                 datagram_cid(&batch).is_some(),
