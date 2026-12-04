@@ -982,9 +982,9 @@ pub async fn run(
                     first_bandwidth_feedback = wire::ack_bandwidth(&ack);
                 }
             }
-            for frame in frames {
+            for frame in &frames {
                 match frame.first() {
-                    Some(1) if frame.len() == 5 => sink.host_flags(wire::be(&frame, 1)),
+                    Some(1) if frame.len() == 5 => sink.host_flags(wire::be(frame, 1)),
                     Some(2) => {
                         let outputs = wire::outputs(&frame[1..])?;
                         crate::display_refresh::outputs_received(&outputs, sink);
@@ -1043,7 +1043,7 @@ pub async fn run(
                         sink.audio(pcm, codec, payload_bytes)?;
                     }
                     Some(12 | 19) => {
-                        if let Some(image) = cursors.receive(&frame) {
+                        if let Some(image) = cursors.receive(frame) {
                             sink.cursor_image(image);
                         }
                     }
@@ -1090,7 +1090,7 @@ pub async fn run(
                         }
                     }
                     Some(17) if frame.len() == 5 => {
-                        let controller = wire::be(&frame, 1);
+                        let controller = wire::be(frame, 1);
                         if let Some(probe) = &mut usb_probe {
                             usb_controller = Some(controller);
                             let granted = controller == guest_id;
@@ -1107,6 +1107,7 @@ pub async fn run(
                     _ => {}
                 }
             }
+            reliable.recycle_received(frames);
         }
         if let Some(probe) = &mut usb_probe {
             let reply = crate::usb_probe::LINK_REPLY;
