@@ -325,6 +325,13 @@ fn outbound_batches(c: &mut Connection) -> Result<Vec<Vec<u8>>> {
             break;
         }
         ensure!(record.len() <= 1232, "DTLS record exceeds probe MTU");
+        // pop() already returns a complete datagram. Only handshake flights
+        // need the CID-gathering workaround below. Keep independently routed
+        // application messages separate, including simultaneous mouse/keys.
+        if c.is_handshake_complete() && batch.is_empty() && datagram_cid(&record).is_some() {
+            batches.push(record);
+            continue;
+        }
         if batch.len() + record.len() > 1232 {
             ensure!(
                 datagram_cid(&batch).is_some(),
@@ -1670,6 +1677,147 @@ mod tests {
     }
     #[test]
     fn dtls_loopback_test() -> Result<()> {
+        let (mut c, mut s) = authenticated_dtls_pair()?;
+        c.send(&wire::HEARTBEAT)
+            .map_err(|e| anyhow::anyhow!("Loopback send: {e:?}"))?;
+        for p in outbound_batches(&mut c)? {
+            s.feed(&p)
+                .map_err(|e| anyhow::anyhow!("Loopback data: {e:?}"))?;
+        }
+        ensure!(
+            s.recv()
+                .map_err(|e| anyhow::anyhow!("Loopback recv: {e:?}"))?
+                == wire::HEARTBEAT,
+            "Encrypted CID data roundtrip test"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn encrypted_mixed_input_retains_message_boundaries_and_needs_no_retry() -> Result<()> {
+        use crate::Input;
+        for reordered in [false, true] {
+            let (mut client, mut peer) = authenticated_dtls_pair()?;
+            let mut sender = wire::Reliable::default();
+            let mut receiver = wire::Reliable::default();
+            let mut expected = Vec::new();
+            // More than one MTU, interleaved devices and outputs, including
+            // repeated downs, relative deltas, button transitions and release.
+            for output in [7, 9, 7, 9, 7, 9] {
+                for input in [
+                    Input::Key {
+                        usage: 26,
+                        scan: 17,
+                        modifiers: 0,
+                        down: true,
+                    },
+                    Input::Motion {
+                        x: 3,
+                        y: -2,
+                        relative: true,
+                    },
+                    Input::Key {
+                        usage: 26,
+                        scan: 17,
+                        modifiers: 0,
+                        down: true,
+                    },
+                    Input::Button {
+                        button: 1,
+                        x: 400,
+                        y: 200,
+                        down: true,
+                    },
+                    Input::Motion {
+                        x: -4,
+                        y: 5,
+                        relative: true,
+                    },
+                    Input::Button {
+                        button: 1,
+                        x: 400,
+                        y: 200,
+                        down: false,
+                    },
+                    Input::Key {
+                        usage: 26,
+                        scan: 17,
+                        modifiers: 0,
+                        down: false,
+                    },
+                    Input::Release,
+                ] {
+                    let frame = input.encode(output);
+                    for packet in sender.frame(&frame)? {
+                        send(&mut client, &packet)?;
+                    }
+                    expected.push(frame);
+                }
+                client
+                    .send(&wire::HEARTBEAT)
+                    .map_err(|e| anyhow::anyhow!("Fixture heartbeat: {e:?}"))?;
+            }
+            let mut packets = outbound_batches(&mut client)?;
+            if reordered {
+                packets.reverse();
+            }
+            let now = Instant::now();
+            sender.transmitted(now);
+            let mut delivered = Vec::new();
+            let mut heartbeats = 0;
+            for packet in packets {
+                // Consume each public feed/recv datagram once, as a peer is
+                // allowed to do. Do not repair our sender in the test receiver.
+                peer.feed(&packet)
+                    .map_err(|e| anyhow::anyhow!("Peer feed: {e:?}"))?;
+                let message = peer
+                    .recv()
+                    .map_err(|e| anyhow::anyhow!("Peer read: {e:?}"))?;
+                match wire::envelope(&message) {
+                    Some(wire::Envelope::Heartbeat) => heartbeats += 1,
+                    Some(wire::Envelope::Reliable(payload)) => {
+                        let (frames, ack) = receiver.receive_at(payload, now)?;
+                        delivered.extend(frames);
+                        if let Some(ack) = ack {
+                            send(&mut peer, &ack)?;
+                        }
+                    }
+                    _ => anyhow::bail!("Unexpected input fixture envelope"),
+                }
+            }
+            assert_eq!(
+                delivered, expected,
+                "mixed input must arrive intact and in order"
+            );
+            assert_eq!(heartbeats, 6, "heartbeats must not hide an input command");
+            for packet in outbound_batches(&mut peer)? {
+                client
+                    .feed(&packet)
+                    .map_err(|e| anyhow::anyhow!("ACK feed: {e:?}"))?;
+                let message = client
+                    .recv()
+                    .map_err(|e| anyhow::anyhow!("ACK read: {e:?}"))?;
+                let Some(wire::Envelope::Reliable(payload)) = wire::envelope(&message) else {
+                    anyhow::bail!("Missing fixture ACK");
+                };
+                sender.receive_at(payload, now)?;
+            }
+            assert_eq!(sender.pending().count(), 0);
+            let mut retries = 0;
+            sender.retry_due(now + Duration::from_secs(1), |_| {
+                retries += 1;
+                Ok(())
+            })?;
+            assert_eq!(retries, 0, "simultaneous input must not need a repair send");
+            let delivery = sender.input_delivery(now);
+            assert_eq!(delivery.sent, expected.len() as u64);
+            assert_eq!(delivery.acknowledged, delivery.sent);
+            assert_eq!(delivery.retransmitted, 0);
+        }
+        Ok(())
+    }
+
+    fn authenticated_dtls_pair() -> Result<(Connection, Connection)> {
         legacy_server_hello_test()?;
         let client = Identity::generate()?;
         let server = Identity::generate()?;
@@ -1763,25 +1911,7 @@ mod tests {
             hex(&Sha256::digest(&s.peer_certificates()[0])) == client_expected,
             "Client fingerprint test"
         );
-        c.send(&wire::HEARTBEAT)
-            .map_err(|e| anyhow::anyhow!("Loopback send: {e:?}"))?;
-        loop {
-            let p = c
-                .pop()
-                .map_err(|e| anyhow::anyhow!("Loopback pop: {e:?}"))?;
-            if p.is_empty() {
-                break;
-            }
-            s.feed(&p)
-                .map_err(|e| anyhow::anyhow!("Loopback data: {e:?}"))?;
-        }
-        ensure!(
-            s.recv()
-                .map_err(|e| anyhow::anyhow!("Loopback recv: {e:?}"))?
-                == wire::HEARTBEAT,
-            "Encrypted CID data roundtrip test"
-        );
-        Ok(())
+        Ok((c, s))
     }
 
     fn legacy_server_hello_test() -> Result<()> {
