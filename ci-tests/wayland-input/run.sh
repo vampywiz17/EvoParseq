@@ -23,4 +23,4 @@ for attempt in {1..80}; do
     sleep 0.25
 done
 test -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY"
-"$1"
+"$@"
