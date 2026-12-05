@@ -692,6 +692,17 @@ fn atomic_write(path: &std::path::Path, raw: &[u8]) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    // Production portal credentials are never touched by shared policy tests.
+    fn storage_fixture<T>(run: impl FnOnce() -> T) -> T {
+        #[cfg(target_os = "linux")]
+        {
+            crate::secure_storage::fixture(run)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            run()
+        }
+    }
     use std::time::Duration;
     #[cfg(feature = "lowlat")]
     #[test]
@@ -842,40 +853,48 @@ mod tests {
     }
     use super::*;
 
-    #[tokio::test]
-    async fn relay_policy_is_persisted_and_cannot_fall_back_to_direct() {
-        use webrtc::peer_connection::policy::ice_transport_policy::RTCIceTransportPolicy;
-        let dir = Directory::new();
-        let manager = Manager::open(dir.file());
-        let mut s = Settings::fresh();
-        assert!(!s.force_relay);
-        s.force_relay = true;
-        assert!(s.validate().is_err()); // no TURN server
-        s.turn_urls = vec![
-            "turns:relay.example.invalid:443".into(),
-            "turn:relay.example.invalid:3478?transport=udp".into(),
-            "turn:relay.example.invalid:3478?transport=tcp".into(),
-        ];
-        s.custom_username = "fixture".into();
-        manager
-            .save(s, "fixture-password", "", false, false)
-            .unwrap();
-        let manager = Manager::open(dir.file());
-        assert!(manager.view().0.force_relay);
-        let config = manager.resolve_configuration().await.unwrap();
-        assert_eq!(config.ice_transport_policy, RTCIceTransportPolicy::Relay);
-        assert_eq!(config.ice_servers[0].urls, [PARSEC_STUN]);
-        assert_eq!(config.ice_servers[1].urls, manager.view().0.turn_urls);
-        let mut s = manager.view().0;
-        s.stun_only = true;
-        assert!(s.validate().is_err());
-        s.stun_only = false;
-        s.force_relay = false;
-        manager.save(s, "", "", false, false).unwrap();
-        let config = manager.resolve_configuration().await.unwrap();
-        assert_eq!(config.ice_transport_policy, RTCIceTransportPolicy::All);
-        assert_eq!(config.ice_servers[1].urls, manager.view().0.turn_urls);
-        assert!(!serde_json::from_str::<Settings>("{}").unwrap().force_relay);
+    #[test]
+    fn relay_policy_is_persisted_and_cannot_fall_back_to_direct() {
+        storage_fixture(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {        
+                use webrtc::peer_connection::policy::ice_transport_policy::RTCIceTransportPolicy;
+                let dir = Directory::new();
+                let manager = Manager::open(dir.file());
+                let mut s = Settings::fresh();
+                assert!(!s.force_relay);
+                s.force_relay = true;
+                assert!(s.validate().is_err()); // no TURN server
+                s.turn_urls = vec![
+                    "turns:relay.example.invalid:443".into(),
+                    "turn:relay.example.invalid:3478?transport=udp".into(),
+                    "turn:relay.example.invalid:3478?transport=tcp".into(),
+                ];
+                s.custom_username = "fixture".into();
+                manager
+                    .save(s, "fixture-password", "", false, false)
+                    .unwrap();
+                let manager = Manager::open(dir.file());
+                assert!(manager.view().0.force_relay);
+                let config = manager.resolve_configuration().await.unwrap();
+                assert_eq!(config.ice_transport_policy, RTCIceTransportPolicy::Relay);
+                assert_eq!(config.ice_servers[0].urls, [PARSEC_STUN]);
+                assert_eq!(config.ice_servers[1].urls, manager.view().0.turn_urls);
+                let mut s = manager.view().0;
+                s.stun_only = true;
+                assert!(s.validate().is_err());
+                s.stun_only = false;
+                s.force_relay = false;
+                manager.save(s, "", "", false, false).unwrap();
+                let config = manager.resolve_configuration().await.unwrap();
+                assert_eq!(config.ice_transport_policy, RTCIceTransportPolicy::All);
+                assert_eq!(config.ice_servers[1].urls, manager.view().0.turn_urls);
+                assert!(!serde_json::from_str::<Settings>("{}").unwrap().force_relay);
+                });
+        });
     }
     struct Directory(PathBuf);
     impl Directory {
@@ -947,35 +966,37 @@ mod tests {
     }
 
     #[test]
-    fn saved_secrets_use_legacy_current_user_dpapi_and_survive_blank_edits() {
-        let dir = Directory::new();
-        let manager = Manager::open(dir.file());
-        let s = Settings {
-            turn_urls: vec!["turns:localhost:5349?transport=tcp".into()],
-            custom_username: "fixture".into(),
-            ..Settings::fresh()
-        };
-        manager
-            .save(s, "synthetic-password", "", false, false)
-            .unwrap();
-        let s = manager.view().0;
-        let blob = s.encrypted_custom_password.clone();
-        // The old client's reader is Base64 -> DPAPI CurrentUser, no entropy.
-        let decrypted =
-            crate::secure_storage::protect(&STANDARD.decode(&blob).unwrap(), false).unwrap();
-        assert_eq!(decrypted, b"synthetic-password");
-        manager.save(s, "", "", false, false).unwrap();
-        assert_eq!(
-            Manager::open(dir.file()).view().0.encrypted_custom_password,
-            blob
-        );
-        assert!(!String::from_utf8(std::fs::read(dir.file()).unwrap())
-            .unwrap()
-            .contains("synthetic-password"));
-        let mut s = manager.view().0;
-        s.stun_only = true;
-        manager.save(s, "", "", true, false).unwrap();
-        assert!(manager.view().0.encrypted_custom_password.is_empty());
+    fn saved_secrets_use_platform_protection_and_survive_blank_edits() {
+        storage_fixture(|| {
+            let dir = Directory::new();
+            let manager = Manager::open(dir.file());
+            let s = Settings {
+                turn_urls: vec!["turns:localhost:5349?transport=tcp".into()],
+                custom_username: "fixture".into(),
+                ..Settings::fresh()
+            };
+            manager
+                .save(s, "synthetic-password", "", false, false)
+                .unwrap();
+            let s = manager.view().0;
+            let blob = s.encrypted_custom_password.clone();
+            // Windows retains legacy Base64 -> DPAPI CurrentUser; Linux uses its isolated fixture.
+            let decrypted =
+                crate::secure_storage::protect(&STANDARD.decode(&blob).unwrap(), false).unwrap();
+            assert_eq!(decrypted, b"synthetic-password");
+            manager.save(s, "", "", false, false).unwrap();
+            assert_eq!(
+                Manager::open(dir.file()).view().0.encrypted_custom_password,
+                blob
+            );
+            assert!(!String::from_utf8(std::fs::read(dir.file()).unwrap())
+                .unwrap()
+                .contains("synthetic-password"));
+            let mut s = manager.view().0;
+            s.stun_only = true;
+            manager.save(s, "", "", true, false).unwrap();
+            assert!(manager.view().0.encrypted_custom_password.is_empty());
+        });
     }
 
     #[test]
