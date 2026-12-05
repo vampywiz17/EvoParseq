@@ -275,3 +275,140 @@ fn linux_stats_and_session_overlay_keep_missing_telemetry_unknown() {
         assert!(app.screens.iter().all(Option::is_none));
     });
 }
+#[test]
+fn linux_stream_window_fit_respects_native_window_state_and_is_idempotent() {
+    for (fullscreen, maximized, monitor, source, cached, expected) in [
+        (
+            false,
+            false,
+            Some(egui::vec2(1920., 1080.)),
+            (640, 360),
+            None,
+            true,
+        ),
+        (
+            true,
+            false,
+            Some(egui::vec2(1920., 1080.)),
+            (640, 360),
+            None,
+            false,
+        ),
+        (
+            false,
+            true,
+            Some(egui::vec2(1920., 1080.)),
+            (640, 360),
+            None,
+            false,
+        ),
+        (false, false, None, (640, 360), None, false),
+        (
+            false,
+            false,
+            Some(egui::vec2(1920., 1080.)),
+            (0, 0),
+            None,
+            false,
+        ),
+        (
+            false,
+            false,
+            Some(egui::vec2(1920., 1080.)),
+            (640, 360),
+            Some((640, 360)),
+            false,
+        ),
+    ] {
+        let ctx = egui::Context::default();
+        let mut input = egui::RawInput::default();
+        let native = input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap();
+        native.monitor_size = monitor;
+        native.fullscreen = Some(fullscreen);
+        native.maximized = Some(maximized);
+        let mut fitted = cached;
+        let output = ctx.run(input, |ctx| {
+            crate::multi_display::fit(ctx, source, &mut fitted)
+        });
+        let commands = &output.viewport_output[&egui::ViewportId::ROOT].commands;
+        let sizes = commands
+            .iter()
+            .filter_map(|command| match command {
+                egui::ViewportCommand::InnerSize(size) => Some(*size),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        if expected {
+            assert_eq!(fitted, Some(source));
+            assert_eq!(sizes, [egui::vec2(640., 360.)]);
+            assert!(commands.iter().any(|command| matches!(command,
+                egui::ViewportCommand::MinInnerSize(size) if *size == egui::vec2(160., 90.))));
+        } else {
+            assert_eq!(fitted, cached);
+            assert!(sizes.is_empty());
+        }
+    }
+}
+
+#[test]
+fn linux_secondary_display_poll_releases_owner_once_and_retires_stopped_channels() {
+    use std::sync::atomic::Ordering;
+    let ctx = egui::Context::default();
+    let displays = Arc::new(crate::display_routes::Displays::default());
+    let primary = crate::playback::Playback::new(ctx.clone());
+    primary.attach_displays(&displays, 0);
+    displays.open_phaze(1, 41, &ctx, false).unwrap();
+    let first = displays.get(1).unwrap();
+    assert!(displays.has_phaze_output(41));
+    let mut sent = vec![];
+    displays
+        .poll(&primary, |bytes| {
+            sent.push(bytes.to_vec());
+            Ok(())
+        })
+        .unwrap();
+    assert!(!first.playback.stopped());
+    displays.owner.store(2, Ordering::Release);
+    displays.close(1);
+    assert_eq!(displays.owner.load(Ordering::Acquire), 0);
+    assert!(first.playback.stopped());
+    sent.clear();
+    displays
+        .poll(&primary, |bytes| {
+            sent.push(bytes.to_vec());
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(sent, [crate::control::header(24, 0, 0, 0).to_vec()]);
+    sent.clear();
+    displays
+        .poll(&primary, |bytes| {
+            sent.push(bytes.to_vec());
+            Ok(())
+        })
+        .unwrap();
+    assert!(sent.is_empty());
+    assert!(!displays.has_phaze_output(41));
+    displays.open_phaze(2, 73, &ctx, true).unwrap();
+    let second = displays.get(2).unwrap();
+    assert!(second.playback.hevc());
+    primary.stop();
+    assert!(
+        displays
+            .poll(&primary, |_| anyhow::bail!("synthetic send failure"))
+            .is_err()
+    );
+    assert!(displays.get(2).is_some());
+    displays
+        .poll(&primary, |bytes| {
+            sent.push(bytes.to_vec());
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        sent,
+        [crate::display_stream::enable(2, false).unwrap().to_vec()]
+    );
+    assert!(second.playback.stopped());
+    assert!(displays.get(2).is_none());
+}
