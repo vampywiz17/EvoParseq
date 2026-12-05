@@ -43,7 +43,22 @@ fn linux_vulkan_compute_transfer_and_resource_reuse_preserve_exact_data() {
             })
             .await
             .unwrap();
-        let (device, queue) = adapter.request_device(&Default::default()).await.unwrap();
+        let (device, queue) = adapter
+            .request_device(&wgpu::DeviceDescriptor {
+                required_features: wgpu::Features::PIPELINE_CACHE,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        // SAFETY: initial cache has no external data. All later bytes come from
+        // get_data on this exact device; no files or user cache are consumed.
+        let mut cache = unsafe {
+            device.create_pipeline_cache(&wgpu::PipelineCacheDescriptor {
+                label: None,
+                data: None,
+                fallback: true,
+            })
+        };
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Synthetic integer reference"),
             source: wgpu::ShaderSource::Wgsl(
@@ -55,14 +70,6 @@ fn linux_vulkan_compute_transfer_and_resource_reuse_preserve_exact_data() {
             "#
                 .into(),
             ),
-        });
-        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: None,
-            layout: None,
-            module: &shader,
-            entry_point: Some("main"),
-            compilation_options: Default::default(),
-            cache: None,
         });
         let storage = buffer(
             &device,
@@ -81,15 +88,24 @@ fn linux_vulkan_compute_transfer_and_resource_reuse_preserve_exact_data() {
             contents: &[8, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0],
             usage: wgpu::BufferUsages::INDIRECT,
         });
-        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: None,
-            layout: &pipeline.get_bind_group_layout(0),
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: storage.as_entire_binding(),
-            }],
-        });
         for indirect_dispatch in [false, true] {
+            let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: None,
+                layout: None,
+                module: &shader,
+                entry_point: Some("main"),
+                compilation_options: Default::default(),
+                cache: Some(&cache),
+            });
+            let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout: &pipeline.get_bind_group_layout(0),
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: storage.as_entire_binding(),
+                }],
+            });
+
             queue.write_buffer(&storage, 0, &[0xff; 256]);
             let mut encoder = device.create_command_encoder(&Default::default());
             encoder.push_debug_group("synthetic compute and copy");
@@ -112,6 +128,18 @@ fn linux_vulkan_compute_transfer_and_resource_reuse_preserve_exact_data() {
                 .map(|p| u32::from_le_bytes(p.try_into().unwrap()))
                 .collect();
             assert_eq!(values, (0..64).map(|i| i ^ 0x5aa5).collect::<Vec<_>>());
+            let saved = cache
+                .get_data()
+                .expect("Vulkan pipeline cache serialization");
+            assert!(!saved.is_empty());
+            // SAFETY: unmodified bytes returned by this device above.
+            cache = unsafe {
+                device.create_pipeline_cache(&wgpu::PipelineCacheDescriptor {
+                    label: None,
+                    data: Some(&saved),
+                    fallback: false,
+                })
+            };
         }
         let mut encoder = device.create_command_encoder(&Default::default());
         encoder.clear_buffer(&storage, 0, None);
