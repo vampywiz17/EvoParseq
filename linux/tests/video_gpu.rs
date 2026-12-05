@@ -920,7 +920,8 @@ fn linux_vulkan_geometry_build_rebuild_and_masks_match_known_intersections() {
         let blas = device.create_blas(
             &wgpu::CreateBlasDescriptor {
                 label: None,
-                flags: wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE,
+                flags: wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE
+                    | wgpu::AccelerationStructureFlags::ALLOW_COMPACTION,
                 update_mode: wgpu::AccelerationStructureUpdateMode::Build,
             },
             wgpu::BlasGeometrySizeDescriptors::Triangles {
@@ -977,6 +978,7 @@ fn linux_vulkan_geometry_build_rebuild_and_masks_match_known_intersections() {
             32,
             wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
         );
+        let mut compacted = None;
         for (index, (translation, mask, expected)) in [
             (0., 255, [1u32, 7, 0x3f800000, 0, 0, 0, 0, 0]),
             (4., 255, [0, 0, 0, 0, 1, 7, 0x3f800000, 0]),
@@ -986,7 +988,7 @@ fn linux_vulkan_geometry_build_rebuild_and_masks_match_known_intersections() {
         .enumerate()
         {
             *tlas.get_mut_single(0).unwrap() = Some(wgpu::TlasInstance::new(
-                &blas,
+                compacted.as_ref().unwrap_or(&blas),
                 [1., 0., 0., translation, 0., 1., 0., 0., 0., 0., 1., 0.],
                 7,
                 mask,
@@ -1040,6 +1042,21 @@ fn linux_vulkan_geometry_build_rebuild_and_masks_match_known_intersections() {
                 .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
                 .collect::<Vec<_>>();
             assert_eq!(actual, expected, "geometry transform/mask case {index}");
+            if index == 0 {
+                let (tx, rx) = mpsc::channel();
+                blas.prepare_compaction_async(move |result| tx.send(result).unwrap());
+                device
+                    .poll(wgpu::PollType::Wait {
+                        submission_index: None,
+                        timeout: Some(Duration::from_secs(10)),
+                    })
+                    .unwrap();
+                rx.recv_timeout(Duration::from_secs(10)).unwrap().unwrap();
+                assert!(blas.ready_for_compaction());
+                compacted = Some(queue.compact_blas(&blas));
+                // Subsequent TLAS builds reference the compacted BLAS and must
+                // retain the same exact geometry/visibility results.
+            }
         }
     });
 }
