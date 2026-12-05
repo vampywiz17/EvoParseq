@@ -155,11 +155,15 @@ fn linux_vulkan_indexed_indirect_msaa_and_depth_render_match_reference() {
                 multisample: wgpu::MultisampleState { count: samples, ..Default::default() }, multiview: None, cache: None,
             });
             let readback = buffer(&device, 8*256, wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST);
+            let queries = device.create_query_set(&wgpu::QuerySetDescriptor { label: None, ty: wgpu::QueryType::Occlusion, count: 2 });
+            let query_results = buffer(&device, 256, wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC);
+            let query_readback = buffer(&device, 256, wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST);
             for indirect_draw in [false,true] {
                 let mut encoder = device.create_command_encoder(&Default::default());
                 {
                     let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                         label: None,
+                        occlusion_query_set: Some(&queries),
                         color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: if samples==1 { &output_view } else { &msaa_view }, depth_slice: None, resolve_target: (samples!=1).then_some(&output_view), ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store } })],
                         depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment { view: &depth_view, depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Discard }), stencil_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(0), store: wgpu::StoreOp::Discard }) }),
                         ..Default::default()
@@ -171,10 +175,21 @@ fn linux_vulkan_indexed_indirect_msaa_and_depth_render_match_reference() {
                     pass.set_scissor_rect(0,0,8,8);
                     pass.set_stencil_reference(0);
                     pass.set_blend_constant(wgpu::Color::WHITE);
+                    pass.begin_occlusion_query(0);
                     if indirect_draw { pass.draw_indexed_indirect(&indirect,0); } else { pass.draw_indexed(0..3,0,0..1); }
+                    pass.end_occlusion_query();
+                    // The identical second draw must fail Less against its own depth.
+                    pass.begin_occlusion_query(1);
+                    if indirect_draw { pass.draw_indexed_indirect(&indirect,0); } else { pass.draw_indexed(0..3,0,0..1); }
+                    pass.end_occlusion_query();
                 }
                 encoder.copy_texture_to_buffer(output.as_image_copy(),wgpu::TexelCopyBufferInfo { buffer: &readback, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(256), rows_per_image: None } },size);
+                encoder.resolve_query_set(&queries, 0..2, &query_results, 0);
+                encoder.copy_buffer_to_buffer(&query_results, 0, &query_readback, 0, 16);
                 queue.submit([encoder.finish()]);
+                let counters = read(&device, &query_readback);
+                assert!(u64::from_le_bytes(counters[..8].try_into().unwrap()) > 0);
+                assert_eq!(u64::from_le_bytes(counters[8..16].try_into().unwrap()), 0);
                 let bytes = read(&device,&readback);
                 for row in bytes.chunks_exact(256) { for pixel in row[..32].chunks_exact(4) { assert_eq!(pixel,[255,0,255,255],"samples={samples} indirect={indirect_draw}"); } }
             }
@@ -665,4 +680,186 @@ fn linux_vulkan_dynamic_hal_copy_clear_and_fence_reuse_match_typed_backend_contr
         device.destroy_buffer(destination);
         device.destroy_buffer(source);
     }
+}
+
+#[test]
+#[ignore = "required separately in CI with the isolated Mesa software Vulkan driver"]
+fn linux_vulkan_advertised_texture_usages_are_backed_by_native_format_properties() {
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        use wgpu::TextureFormat as T;
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::VULKAN,
+            ..Default::default()
+        });
+        let adapter = instance
+            .request_adapter(&wgpu::RequestAdapterOptions {
+                force_fallback_adapter: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let mut formats = vec![
+            T::R8Unorm,
+            T::R8Snorm,
+            T::R8Uint,
+            T::R8Sint,
+            T::R16Uint,
+            T::R16Sint,
+            T::R16Unorm,
+            T::R16Snorm,
+            T::R16Float,
+            T::Rg8Unorm,
+            T::Rg8Snorm,
+            T::Rg8Uint,
+            T::Rg8Sint,
+            T::R32Uint,
+            T::R32Sint,
+            T::R32Float,
+            T::R64Uint,
+            T::Rg16Uint,
+            T::Rg16Sint,
+            T::Rg16Unorm,
+            T::Rg16Snorm,
+            T::Rg16Float,
+            T::Rgba8Unorm,
+            T::Rgba8UnormSrgb,
+            T::Rgba8Snorm,
+            T::Rgba8Uint,
+            T::Rgba8Sint,
+            T::Bgra8Unorm,
+            T::Bgra8UnormSrgb,
+            T::Rgb10a2Uint,
+            T::Rgb10a2Unorm,
+            T::Rg11b10Ufloat,
+            T::Rgb9e5Ufloat,
+            T::Rg32Uint,
+            T::Rg32Sint,
+            T::Rg32Float,
+            T::Rgba16Uint,
+            T::Rgba16Sint,
+            T::Rgba16Unorm,
+            T::Rgba16Snorm,
+            T::Rgba16Float,
+            T::Rgba32Uint,
+            T::Rgba32Sint,
+            T::Rgba32Float,
+            T::Stencil8,
+            T::Depth16Unorm,
+            T::Depth24Plus,
+            T::Depth24PlusStencil8,
+            T::Depth32Float,
+            T::Depth32FloatStencil8,
+            T::NV12,
+            T::P010,
+            T::Bc1RgbaUnorm,
+            T::Bc1RgbaUnormSrgb,
+            T::Bc2RgbaUnorm,
+            T::Bc2RgbaUnormSrgb,
+            T::Bc3RgbaUnorm,
+            T::Bc3RgbaUnormSrgb,
+            T::Bc4RUnorm,
+            T::Bc4RSnorm,
+            T::Bc5RgUnorm,
+            T::Bc5RgSnorm,
+            T::Bc6hRgbUfloat,
+            T::Bc6hRgbFloat,
+            T::Bc7RgbaUnorm,
+            T::Bc7RgbaUnormSrgb,
+            T::Etc2Rgb8Unorm,
+            T::Etc2Rgb8UnormSrgb,
+            T::Etc2Rgb8A1Unorm,
+            T::Etc2Rgb8A1UnormSrgb,
+            T::Etc2Rgba8Unorm,
+            T::Etc2Rgba8UnormSrgb,
+            T::EacR11Unorm,
+            T::EacR11Snorm,
+            T::EacRg11Unorm,
+            T::EacRg11Snorm,
+        ];
+        for block in [
+            wgpu::AstcBlock::B4x4,
+            wgpu::AstcBlock::B5x4,
+            wgpu::AstcBlock::B5x5,
+            wgpu::AstcBlock::B6x5,
+            wgpu::AstcBlock::B6x6,
+            wgpu::AstcBlock::B8x5,
+            wgpu::AstcBlock::B8x6,
+            wgpu::AstcBlock::B8x8,
+            wgpu::AstcBlock::B10x5,
+            wgpu::AstcBlock::B10x6,
+            wgpu::AstcBlock::B10x8,
+            wgpu::AstcBlock::B10x10,
+            wgpu::AstcBlock::B12x10,
+            wgpu::AstcBlock::B12x12,
+        ] {
+            for channel in [
+                wgpu::AstcChannel::Unorm,
+                wgpu::AstcChannel::UnormSrgb,
+                wgpu::AstcChannel::Hdr,
+            ] {
+                formats.push(T::Astc { block, channel });
+            }
+        }
+        let native = unsafe { adapter.as_hal::<wgpu::hal::api::Vulkan>() }.unwrap();
+        for format in formats {
+            let raw_format = native.texture_format_as_raw(format);
+            let properties = unsafe {
+                native
+                    .shared_instance()
+                    .raw_instance()
+                    .get_physical_device_format_properties(native.raw_physical_device(), raw_format)
+            };
+            let advertised = adapter.get_texture_format_features(format);
+            for (usage, required) in [
+                (
+                    wgpu::TextureUsages::COPY_SRC,
+                    ash::vk::FormatFeatureFlags::TRANSFER_SRC,
+                ),
+                (
+                    wgpu::TextureUsages::COPY_DST,
+                    ash::vk::FormatFeatureFlags::TRANSFER_DST,
+                ),
+                (
+                    wgpu::TextureUsages::TEXTURE_BINDING,
+                    ash::vk::FormatFeatureFlags::SAMPLED_IMAGE,
+                ),
+                (
+                    wgpu::TextureUsages::STORAGE_BINDING,
+                    ash::vk::FormatFeatureFlags::STORAGE_IMAGE,
+                ),
+            ] {
+                if advertised.allowed_usages.contains(usage) {
+                    assert!(
+                        properties.optimal_tiling_features.contains(required),
+                        "unsupported {usage:?} advertised for {format:?}"
+                    );
+                }
+            }
+            if advertised
+                .allowed_usages
+                .contains(wgpu::TextureUsages::RENDER_ATTACHMENT)
+            {
+                let required = if format.is_depth_stencil_format() {
+                    ash::vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT
+                } else {
+                    ash::vk::FormatFeatureFlags::COLOR_ATTACHMENT
+                };
+                assert!(
+                    properties.optimal_tiling_features.contains(required),
+                    "unsupported render attachment advertised for {format:?}"
+                );
+            }
+            if advertised
+                .flags
+                .contains(wgpu::TextureFormatFeatureFlags::FILTERABLE)
+            {
+                assert!(
+                    properties
+                        .optimal_tiling_features
+                        .contains(ash::vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR),
+                    "unsupported filtering advertised for {format:?}"
+                );
+            }
+        }
+    });
 }

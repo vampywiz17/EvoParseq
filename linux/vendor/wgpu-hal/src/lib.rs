@@ -2687,3 +2687,7 @@ pub struct TlasInstance {
     pub mask: u8,
     pub blas_address: u64,
 }
+
+#[cfg(test)]
+#[path = "../../../../ci-tests/hal_buffer_reference.rs"]
+mod evoparseq_buffer_reference;
