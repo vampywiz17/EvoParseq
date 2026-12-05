@@ -681,6 +681,35 @@ unsafe extern "system" fn synthetic_image_properties(
         vk::Result::ERROR_FORMAT_NOT_SUPPORTED
     }
 }
+unsafe extern "system" fn synthetic_format_properties2(
+    physical: vk::PhysicalDevice,
+    format: vk::Format,
+    out: *mut vk::FormatProperties2<'_>,
+) {
+    // The test caller owns the writable output and pNext chain. Preserve each
+    // node's header/link and fill only the documented format feature fields.
+    unsafe {
+        synthetic_format_properties(physical, format, &mut (*out).format_properties);
+    }
+    let mut next = unsafe { (*out).p_next.cast::<vk::BaseOutStructure<'_>>() };
+    while !next.is_null() {
+        let (kind, following) = unsafe { ((*next).s_type, (*next).p_next) };
+        if kind == vk::StructureType::FORMAT_PROPERTIES_3 {
+            let properties = unsafe { &mut *next.cast::<vk::FormatProperties3<'_>>() };
+            let flags = if SYNTHETIC_FORMAT_SUPPORT.with(|v| v.get()) {
+                vk::FormatFeatureFlags2::STORAGE_IMAGE
+                    | vk::FormatFeatureFlags2::STORAGE_WRITE_WITHOUT_FORMAT
+            } else {
+                vk::FormatFeatureFlags2::empty()
+            };
+            properties.linear_tiling_features = flags;
+            properties.optimal_tiling_features = flags;
+            properties.buffer_features = vk::FormatFeatureFlags2::empty();
+        }
+        next = following;
+    }
+}
+
 unsafe extern "system" fn synthetic_query_loader(
     _: vk::Instance,
     name: *const core::ffi::c_char,
@@ -688,6 +717,12 @@ unsafe extern "system" fn synthetic_query_loader(
     // Function types are exactly the documented PFNs used by Ash. Missing
     // functions retain Ash's fail-fast stub, preventing an accidental real call.
     match unsafe { CStr::from_ptr(name) }.to_bytes() {
+        b"vkGetPhysicalDeviceFormatProperties2" => Some(unsafe {
+            core::mem::transmute::<
+                vk::PFN_vkGetPhysicalDeviceFormatProperties2,
+                unsafe extern "system" fn(),
+            >(synthetic_format_properties2)
+        }),
         b"vkGetPhysicalDeviceFormatProperties" => Some(unsafe {
             core::mem::transmute::<
                 vk::PFN_vkGetPhysicalDeviceFormatProperties,
@@ -763,6 +798,10 @@ fn evoparseq_contract_advertised_video_formats_require_format_evidence_and_respe
             available
         );
         assert!(reported.contains(wgt::Features::SHADER_F16));
+        assert_eq!(
+            reported.contains(wgt::Features::BGRA8UNORM_STORAGE),
+            available
+        );
         let blocked = PhysicalDeviceProperties {
             driver: Some(
                 vk::PhysicalDeviceDriverProperties::default().driver_id(vk::DriverId::MOLTENVK),
