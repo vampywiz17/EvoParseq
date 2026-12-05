@@ -863,3 +863,183 @@ fn linux_vulkan_advertised_texture_usages_are_backed_by_native_format_properties
         }
     });
 }
+
+// A library-backend contract, isolated from the application's live renderer.
+// This does not enable ray queries in the product or change its feature set.
+#[test]
+#[ignore = "required separately in CI with the isolated Mesa software Vulkan driver"]
+fn linux_vulkan_geometry_build_rebuild_and_masks_match_known_intersections() {
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::VULKAN,
+            ..Default::default()
+        });
+        let adapter = instance
+            .request_adapter(&wgpu::RequestAdapterOptions {
+                force_fallback_adapter: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(adapter.get_info().device_type, wgpu::DeviceType::Cpu);
+        assert!(
+            adapter
+                .features()
+                .contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY)
+        );
+        let (device, queue) = adapter
+            .request_device(&wgpu::DeviceDescriptor {
+                required_features: wgpu::Features::EXPERIMENTAL_RAY_QUERY,
+                required_limits: wgpu::Limits::default()
+                    .using_minimum_supported_acceleration_structure_values(),
+                // SAFETY: explicit opt-in to upstream's experimental API in this
+                // offline process only. Geometry, masks, transforms and resources
+                // are fixed, valid and retained until each submission retires.
+                experimental_features: unsafe { wgpu::ExperimentalFeatures::enabled() },
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let vertices = [-1f32, -1., 0., 1., -1., 0., 0., 1., 0.];
+        let bytes = vertices
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect::<Vec<_>>();
+        let vertices = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("Known triangle"),
+            contents: &bytes,
+            usage: wgpu::BufferUsages::BLAS_INPUT,
+        });
+        let size = wgpu::BlasTriangleGeometrySizeDescriptor {
+            vertex_format: wgpu::VertexFormat::Float32x3,
+            vertex_count: 3,
+            index_format: None,
+            index_count: None,
+            flags: wgpu::AccelerationStructureGeometryFlags::OPAQUE,
+        };
+        let blas = device.create_blas(
+            &wgpu::CreateBlasDescriptor {
+                label: None,
+                flags: wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE,
+                update_mode: wgpu::AccelerationStructureUpdateMode::Build,
+            },
+            wgpu::BlasGeometrySizeDescriptors::Triangles {
+                descriptors: vec![size.clone()],
+            },
+        );
+        let mut tlas = device.create_tlas(&wgpu::CreateTlasDescriptor {
+            label: None,
+            max_instances: 1,
+            flags: wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE,
+            update_mode: wgpu::AccelerationStructureUpdateMode::Build,
+        });
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: None,
+            source: wgpu::ShaderSource::Wgsl(
+                r#"
+                @group(0) @binding(0) var scene: acceleration_structure;
+                @group(0) @binding(1) var<storage, read_write> output: array<u32>;
+                @compute @workgroup_size(1)
+                fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+                    var query: ray_query;
+                    rayQueryInitialize(&query, scene, RayDesc(0u, 255u, 0.01, 10.0,
+                        vec3<f32>(f32(id.x) * 4.0, 0.0, 1.0), vec3<f32>(0.0, 0.0, -1.0)));
+                    while rayQueryProceed(&query) {}
+                    let hit = rayQueryGetCommittedIntersection(&query);
+                    output[id.x * 4u] = hit.kind;
+                    if hit.kind != 0u {
+                        output[id.x * 4u + 1u] = hit.instance_custom_data;
+                        output[id.x * 4u + 2u] = bitcast<u32>(hit.t);
+                        output[id.x * 4u + 3u] = hit.primitive_index;
+                    }
+                }
+            "#
+                .into(),
+            ),
+        });
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: None,
+            layout: None,
+            module: &shader,
+            entry_point: Some("main"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let output = buffer(
+            &device,
+            32,
+            wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_SRC
+                | wgpu::BufferUsages::COPY_DST,
+        );
+        let staging = buffer(
+            &device,
+            32,
+            wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        );
+        for (index, (translation, mask, expected)) in [
+            (0., 255, [1u32, 7, 0x3f800000, 0, 0, 0, 0, 0]),
+            (4., 255, [0, 0, 0, 0, 1, 7, 0x3f800000, 0]),
+            (0., 0, [0; 8]),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            *tlas.get_mut_single(0).unwrap() = Some(wgpu::TlasInstance::new(
+                &blas,
+                [1., 0., 0., translation, 0., 1., 0., 0., 0., 0., 1., 0.],
+                7,
+                mask,
+            ));
+            let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout: &pipeline.get_bind_group_layout(0),
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: tlas.as_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: output.as_entire_binding(),
+                    },
+                ],
+            });
+            let mut encoder = device.create_command_encoder(&Default::default());
+            let builds = if index == 0 {
+                vec![wgpu::BlasBuildEntry {
+                    blas: &blas,
+                    geometry: wgpu::BlasGeometries::TriangleGeometries(vec![
+                        wgpu::BlasTriangleGeometry {
+                            size: &size,
+                            vertex_buffer: &vertices,
+                            first_vertex: 0,
+                            vertex_stride: 12,
+                            index_buffer: None,
+                            first_index: None,
+                            transform_buffer: None,
+                            transform_buffer_offset: None,
+                        },
+                    ]),
+                }]
+            } else {
+                vec![]
+            };
+            encoder.build_acceleration_structures(builds.iter(), std::iter::once(&tlas));
+            encoder.clear_buffer(&output, 0, None);
+            {
+                let mut pass = encoder.begin_compute_pass(&Default::default());
+                pass.set_pipeline(&pipeline);
+                pass.set_bind_group(0, &group, &[]);
+                pass.dispatch_workgroups(2, 1, 1);
+            }
+            encoder.copy_buffer_to_buffer(&output, 0, &staging, 0, 32);
+            queue.submit([encoder.finish()]);
+            let actual = read(&device, &staging)
+                .chunks_exact(4)
+                .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+                .collect::<Vec<_>>();
+            assert_eq!(actual, expected, "geometry transform/mask case {index}");
+        }
+    });
+}
