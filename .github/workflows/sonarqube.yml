@@ -195,7 +195,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           workspaces: linux
-          key: linux-sonar-instrumented
+          key: linux-sonar-instrumented-wgpu-dispatch-v2
       - name: Prepare isolated software Vulkan and native build tools
         run: |
           sudo apt-get update
@@ -208,10 +208,12 @@ jobs:
           echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
       - name: Measure Linux parsing, capabilities, lifecycle and actual plane sampling
         run: |
-          cargo llvm-cov --locked --manifest-path linux/Cargo.toml --target x86_64-unknown-linux-gnu --dep-coverage wgpu-hal --no-report --bin evoparseq-linux -- --test-threads=1
-          cargo llvm-cov --locked --manifest-path linux/Cargo.toml --target x86_64-unknown-linux-gnu --dep-coverage wgpu-hal --no-report --test video_contract -- --test-threads=1
-          cargo llvm-cov --locked --manifest-path linux/Cargo.toml --target x86_64-unknown-linux-gnu --dep-coverage wgpu-hal --no-report --test video_planes -- --ignored --test-threads=1
-          cargo llvm-cov --locked --manifest-path linux/Cargo.toml --target x86_64-unknown-linux-gnu --dep-coverage wgpu-hal --no-report --test video_gpu -- --ignored --test-threads=1
+          # HAL generic forwarding is instantiated in wgpu-core/wgpu too.
+          # Instrument those call sites so executed dispatch is measured.
+          cargo llvm-cov --locked --manifest-path linux/Cargo.toml --target x86_64-unknown-linux-gnu --dep-coverage wgpu-hal,wgpu-core,wgpu --no-report --bin evoparseq-linux -- --test-threads=1
+          cargo llvm-cov --locked --manifest-path linux/Cargo.toml --target x86_64-unknown-linux-gnu --dep-coverage wgpu-hal,wgpu-core,wgpu --no-report --test video_contract -- --test-threads=1
+          cargo llvm-cov --locked --manifest-path linux/Cargo.toml --target x86_64-unknown-linux-gnu --dep-coverage wgpu-hal,wgpu-core,wgpu --no-report --test video_planes -- --ignored --test-threads=1
+          cargo llvm-cov --locked --manifest-path linux/Cargo.toml --target x86_64-unknown-linux-gnu --dep-coverage wgpu-hal,wgpu-core,wgpu --no-report --test video_gpu -- --ignored --test-threads=1
           mkdir -p coverage
           # A #[path = "../src/..."] production module in an integration test
           # must not be discarded by the tool's default /tests/ path filter.
@@ -219,7 +221,7 @@ jobs:
           # Exercise the vendored backend's own pure contracts, including
           # feature negotiation for devices unlike the CI software adapter.
           (
-            eval "$(cargo llvm-cov show-env --manifest-path linux/Cargo.toml --target x86_64-unknown-linux-gnu --dep-coverage wgpu-hal --sh)"
+            eval "$(cargo llvm-cov show-env --manifest-path linux/Cargo.toml --target x86_64-unknown-linux-gnu --dep-coverage wgpu-hal,wgpu-core,wgpu --sh)"
             export LLVM_PROFILE_FILE="$PWD/coverage/hal-%m-%p.profraw"
             cargo tree --locked --manifest-path linux/Cargo.toml --target x86_64-unknown-linux-gnu -p wgpu-hal --depth 0 --format '{f}' | grep -qw vulkan
             cargo test --locked --manifest-path linux/Cargo.toml --target x86_64-unknown-linux-gnu -p wgpu-hal --lib --no-run --message-format=json > coverage/hal-build.jsonl
@@ -261,7 +263,7 @@ jobs:
                   if line.startswith('DA:') and int(line.split(',')[1]) > 0:
                       executed.add(current)
           assert any(line.startswith('SF:linux/src/') for line in lines), 'Missing measured Linux coverage'
-          required = {'linux/src/video_planes.rs', 'linux/src/video_vulkan/hevc_parameters.rs', 'src-native/src/video_format.rs', 'linux/src/wayland_drag.rs'}
+          required = {'linux/src/video_planes.rs', 'linux/src/video_vulkan/hevc_parameters.rs', 'src-native/src/video_format.rs', 'linux/src/wayland_drag.rs', 'linux/vendor/wgpu-hal/src/dynamic/device.rs', 'linux/vendor/wgpu-hal/src/dynamic/command.rs', 'linux/vendor/wgpu-hal/src/dynamic/queue.rs'}
           assert required <= executed, f'Missing executed production-module coverage: {required - executed}'
           Path('coverage/linux.info').write_text('\n'.join(lines) + '\n')
           PY
