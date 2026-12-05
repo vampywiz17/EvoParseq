@@ -948,6 +948,9 @@ impl crate::DynAccelerationStructure for AccelerationStructure {}
 #[derive(Debug)]
 pub struct Texture {
     raw: vk::Image,
+    // Read-only view of a native video plane. The owner manages whole-image
+    // layouts and synchronization; this HAL handle never records transitions.
+    sampled_plane: Option<vk::ImageAspectFlags>,
     drop_guard: Option<crate::DropGuard>,
     external_memory: Option<vk::DeviceMemory>,
     block: Option<gpu_alloc::MemoryBlock<vk::DeviceMemory>>,

@@ -255,7 +255,7 @@ impl ParameterCache {
         self.units.sort_by_key(|unit| (unit[0] >> 1) & 63);
         self.bytes = self.units.iter().map(|unit| unit.len() + 4).sum();
     }
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", test))]
     pub fn decoder_initialization(
         &mut self,
         codec: Codec,

@@ -41,8 +41,11 @@ pub struct Playback {
     displays: OnceLock<(std::sync::Weak<crate::display_routes::Displays>, usize)>,
     gpu_wakeup: Mutex<Option<GpuWake>>,
     stopped: AtomicBool,
+    loading: crate::stream_loading::Loading,
+    video_started: AtomicBool,
     hevc: AtomicBool,
     ten_bit: AtomicBool,
+    full_chroma: AtomicBool,
     packets: Mutex<Pending>,
     ui: eframe::egui::Context,
     pub(crate) input: crate::input_handoff::Inbox,
@@ -56,15 +59,27 @@ pub struct Playback {
     clipboard_pending: AtomicBool,
     pub(crate) immersive: std::sync::atomic::AtomicU8,
     cursor_restore: Mutex<Option<(i32, i32)>>,
+    cursor_image: Mutex<Option<Arc<crate::cursor_pixels::Pixels>>>,
+    pub(crate) local_cursor: AtomicBool,
     video_rect: Mutex<Option<eframe::egui::Rect>>,
     cursor_state: AtomicU64,
     input_active: AtomicBool,
     pub(crate) native_drag: AtomicBool,
     pub(crate) drag_activation: AtomicBool,
     pub(crate) host_relative: AtomicBool,
+    pub(crate) phaze_cursor_hidden: AtomicBool,
 }
 
 impl Playback {
+    pub fn loading_frame(&self, ready: bool) -> Option<crate::stream_loading::Frame> {
+        if ready {
+            self.video_started.store(true, Ordering::Relaxed);
+        }
+        if self.stopped() || self.video_started.load(Ordering::Relaxed) {
+            return None;
+        }
+        self.loading.frame(Instant::now())
+    }
     pub fn has_queued_video(&self) -> bool {
         self.packets
             .lock()
@@ -95,8 +110,11 @@ impl Playback {
             displays: OnceLock::new(),
             gpu_wakeup: Mutex::new(None),
             stopped: AtomicBool::new(false),
+            loading: crate::stream_loading::Loading::new(Instant::now()),
+            video_started: AtomicBool::new(false),
             hevc: AtomicBool::new(false),
             ten_bit: AtomicBool::new(false),
+            full_chroma: AtomicBool::new(false),
             packets: Mutex::new(Pending::default()),
             ui,
             input: Default::default(),
@@ -110,19 +128,46 @@ impl Playback {
             clipboard_pending: AtomicBool::new(false),
             immersive: std::sync::atomic::AtomicU8::new(0),
             cursor_restore: Mutex::new(None),
+            cursor_image: Mutex::new(None),
+            local_cursor: AtomicBool::new(false),
             video_rect: Mutex::new(None),
             cursor_state: AtomicU64::new(0),
             input_active: AtomicBool::new(false),
             native_drag: AtomicBool::new(false),
             drag_activation: AtomicBool::new(false),
             host_relative: AtomicBool::new(false),
+            phaze_cursor_hidden: AtomicBool::new(false),
         })
+    }
+    pub(crate) fn set_cursor_image(&self, image: Option<Arc<crate::cursor_pixels::Pixels>>) {
+        *self.cursor_image.lock().unwrap_or_else(|e| e.into_inner()) = image;
+        self.repaint();
+        for slot in 1..crate::display_stream::DESKTOP_DISPLAYS {
+            if let Some(display) = self.display(slot) {
+                display.repaint();
+            }
+        }
+    }
+    pub(crate) fn cursor_image(&self) -> Option<Arc<crate::cursor_pixels::Pixels>> {
+        if self.stream() != 0 {
+            return self.primary().and_then(|root| root.cursor_image());
+        }
+        self.cursor_image
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
     pub fn set_hevc(&self, enabled: bool) {
         self.hevc.store(enabled, Ordering::Relaxed);
     }
     pub fn set_ten_bit(&self, enabled: bool) {
         self.ten_bit.store(enabled, Ordering::Relaxed);
+    }
+    pub fn set_full_chroma(&self, enabled: bool) {
+        self.full_chroma.store(enabled, Ordering::Relaxed);
+    }
+    pub fn full_chroma(&self) -> bool {
+        self.full_chroma.load(Ordering::Relaxed)
     }
     pub fn ten_bit(&self) -> bool {
         self.ten_bit.load(Ordering::Relaxed)
@@ -144,6 +189,9 @@ impl Playback {
             self.ui
                 .request_repaint_of(crate::display_routes::viewport(self.stream()));
         }
+    }
+    pub fn ui_context(&self) -> &eframe::egui::Context {
+        &self.ui
     }
     pub fn attach_displays(&self, displays: &Arc<crate::display_routes::Displays>, stream: usize) {
         let _ = self.displays.set((Arc::downgrade(displays), stream));
@@ -301,6 +349,21 @@ impl Playback {
     }
     pub fn set_capture(&self, capture: bool) {
         if self.capture.swap(capture, Ordering::AcqRel) != capture {
+            self.ui.request_repaint();
+        }
+    }
+    pub fn phaze_pointer_mode(&self) -> (bool, bool) {
+        (
+            self.host_relative.load(Ordering::Acquire),
+            !self.phaze_cursor_hidden.load(Ordering::Acquire),
+        )
+    }
+    pub fn set_phaze_cursor_mode(&self, relative: bool, visible: bool) {
+        self.host_relative.store(relative, Ordering::Release);
+        let hidden = !visible;
+        let visibility_changed = self.phaze_cursor_hidden.swap(hidden, Ordering::AcqRel) != hidden;
+        self.set_capture(relative);
+        if visibility_changed {
             self.ui.request_repaint();
         }
     }
@@ -586,7 +649,7 @@ impl Playback {
     }
 }
 
-impl crate::bud_ingress::VideoTarget for Playback {
+impl crate::lowlat_ingress::VideoTarget for Playback {
     fn encoder_rebuilt(&self) {
         self.encoder_rebuilt();
     }
@@ -654,5 +717,55 @@ mod clipboard_output_tests {
         assert!(
             matches!(out.platform_output.commands.as_slice(),[eframe::egui::OutputCommand::CopyText(text)] if text=="four")
         );
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn linux_phaze_windows_share_latest_cursor_including_late_opened_displays() -> Result<()> {
+    let ctx = eframe::egui::Context::default();
+    let root = Playback::new(ctx.clone());
+    let displays = Arc::new(crate::display_routes::Displays::default());
+    root.attach_displays(&displays, 0);
+    *displays.primary.lock().unwrap() = Arc::downgrade(&root);
+    let image = Arc::new(crate::cursor_pixels::Pixels {
+        size: (1, 1),
+        hotspot: (0, 0),
+        rgba: vec![255; 4],
+    });
+    assert!(root.cursor_image().is_none());
+    root.set_cursor_image(Some(image.clone()));
+    displays.open_phaze(1, 20, &ctx, false)?;
+    let peer = displays.get(1).unwrap().playback.clone();
+    assert!(peer.local_cursor.load(Ordering::Acquire));
+    assert!(Arc::ptr_eq(&peer.cursor_image().unwrap(), &image));
+    assert!(Arc::ptr_eq(&root.cursor_image().unwrap(), &image));
+    let replacement = Arc::new(crate::cursor_pixels::Pixels {
+        size: (2, 1),
+        hotspot: (1, 0),
+        rgba: vec![0; 8],
+    });
+    root.set_cursor_image(Some(replacement.clone()));
+    assert!(Arc::ptr_eq(&peer.cursor_image().unwrap(), &replacement));
+    root.set_cursor_image(None);
+    assert!(root.cursor_image().is_none());
+    assert!(peer.cursor_image().is_none());
+    displays.close(1);
+    assert!(peer.stopped());
+    Ok(())
+}
+
+#[cfg(test)]
+mod loading_tests {
+    use super::*;
+    #[test]
+    fn linux_loading_first_displayed_video_latches_and_stop_never_restarts_loading() {
+        let playback = Playback::new(eframe::egui::Context::default());
+        assert!(playback.loading_frame(false).unwrap().animated);
+        assert!(playback.loading_frame(true).is_none());
+        assert!(playback.loading_frame(false).is_none());
+        let cancelled = Playback::new(eframe::egui::Context::default());
+        cancelled.stop();
+        assert!(cancelled.loading_frame(false).is_none());
     }
 }

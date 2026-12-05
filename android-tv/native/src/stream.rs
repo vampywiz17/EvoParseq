@@ -23,17 +23,18 @@ struct Running {
     thread: thread::Thread,
     status: Arc<Mutex<Value>>,
     controllers: Arc<crate::input_handoff::Inbox>,
+    loading: Mutex<crate::stream_loading::Loading>,
 }
 static RUNNING: Mutex<Option<Running>> = Mutex::new(None);
-struct Request {
-    session: Arc<Session>,
-    peer: String,
-    prefs: Preferences,
-    window: NativeWindow,
-    choices: Choices,
-    audio_inventory: crate::audio_preferences::Inventory,
-    size: (u32, u32),
-    controllers: Arc<crate::input_handoff::Inbox>,
+pub(super) struct Request {
+    pub(super) session: Arc<Session>,
+    pub(super) peer: String,
+    pub(super) prefs: Preferences,
+    pub(super) window: NativeWindow,
+    pub(super) choices: Choices,
+    pub(super) audio_inventory: crate::audio_preferences::Inventory,
+    pub(super) size: (u32, u32),
+    pub(super) controllers: Arc<crate::input_handoff::Inbox>,
 }
 
 pub fn start(
@@ -54,7 +55,7 @@ pub fn start(
         "This device has no declared hardware HEVC decoder"
     );
     ensure!(
-        prefs.video != 2 || choices.main10,
+        prefs.video != 2 || session.service() == crate::account::Service::Phaze || choices.main10,
         "This device has no declared Main 10 decoder"
     );
     let mut slot = RUNNING
@@ -111,6 +112,7 @@ pub fn start(
         thread: handle.thread().clone(),
         status,
         controllers,
+        loading: Mutex::new(crate::stream_loading::Loading::new(Instant::now())),
     });
     Ok(())
 }
@@ -144,8 +146,16 @@ pub fn status() -> Value {
         .lock()
         .ok()
         .and_then(|s| {
-            s.as_ref()
-                .map(|r| r.status.lock().unwrap_or_else(|e| e.into_inner()).clone())
+            s.as_ref().map(|r| {
+                let mut report = r.status.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                let mut loading = r.loading.lock().unwrap_or_else(|e| e.into_inner());
+                loading.annotate_status(
+                    &mut report,
+                    r.stop.load(Ordering::Acquire),
+                    Instant::now(),
+                );
+                report
+            })
         })
         .unwrap_or_else(|| json!({"state":"Disconnected","ended":true}))
 }
@@ -172,6 +182,9 @@ impl Drop for Connection {
     }
 }
 fn run(request: Request, stop: &AtomicBool, status: &Mutex<Value>) -> Result<()> {
+    if request.session.service() == crate::account::Service::Phaze {
+        return crate::interop_android::run(request, stop, status);
+    }
     let Request {
         session,
         peer,
@@ -188,7 +201,7 @@ fn run(request: Request, stop: &AtomicBool, status: &Mutex<Value>) -> Result<()>
     crate::event_log::record(
         "INFO",
         "android_stream_start",
-        json!({"bud":prefs.transport==1,"video_request":prefs.video,"pcm_requested":prefs.audio.pcm,"surround_requested":prefs.audio.surround,"buffer_max_ms":prefs.audio.maximum()}),
+        json!({"lowlat":prefs.transport==1,"video_request":prefs.video,"pcm_requested":prefs.audio.pcm,"surround_requested":prefs.audio.surround,"buffer_max_ms":prefs.audio.maximum()}),
     );
     let socket = Socket::open(&session)?;
     if stop.load(Ordering::Acquire) {

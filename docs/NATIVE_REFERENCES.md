@@ -1,12 +1,14 @@
 # EvoParseq development references
 
-EvoParseq is an independent implementation for compatible Parsec hosts. External
-projects are research inputs, not compatibility guarantees.
+EvoParseq is an independent client for compatible Parsec and Phaze hosts.
+See [interoperability and source provenance](INTEROPERABILITY.md) for the
+research methods and distinction between local test authorization and vendor
+approval.
 
 ## lowlat
 
 [nomi-san/lowlat](https://github.com/nomi-san/lowlat), MIT, provides the pinned
-protocol, parser, GPU-driver and BUD transport components identified in the local
+parser, GPU-driver and compatible transport components identified in the local
 `EVOPARSEQ.md` provenance notices. Original copyrights and licenses are retained.
 Only the components required by this application are included; no lowlat SDK,
 host, capture stack or second application/session implementation is embedded.
@@ -34,9 +36,9 @@ that every compressed stream will decode successfully.
   Win32 input and CurrentUser DPAPI.
 - W3C/IETF WebRTC, ICE, STUN, TURN, DTLS and SCTP; local third-party patches
   retain their upstream licenses and document changes in `EVOPARSEQ.md`.
-  The DTLS 0.13 patch upgrades its NIST curve dependencies without replacing
+  The DTLS 0.13 patch upgrades its NIST and X25519 dependencies without replacing
   the protocol engine; see `src-native/vendor/dtls-0.13.0/EVOPARSEQ.md` for the
-  exact scope and omitted, unused binary state export/import. The pinned BUD
+  exact scope and omitted, unused binary state export/import. The pinned lowlat
   crypto subset retains its credentials and ring record code while omitting
   lowlat's unrelated browser-certificate generator; see its `EVOPARSEQ.md`.
 - Vendor codec documentation and runtime capability queries. Device vendor
@@ -206,3 +208,124 @@ output-list response or local window is not proof that the host accepted an
 additional encoder: validate an actual secondary keyframe/picture. The installed
 VDD, owner/account policy, driver state and extended desktop remain host-side
 requirements. There is no new VDD-creation feature in the client from this review.
+
+## Experimental Phaze-compatible adapter
+
+Linux HEVC 4:4:4 uses the same Vulkan Video decoder for both compatible host
+protocols. See [format support, native plane adapter and validation](linux-vulkan-444.md).
+The implementation uses documented Vulkan APIs and an explicitly documented
+local read-only plane adapter in the already vendored Linux HAL. Proprietary
+Phaze binaries/source are not incorporated. GPU processing remains distinct
+from the project's Zero copy mode.
+
+The [adapter](../src-native/crates/host-interop/README.md) is EvoParseq's Rust
+implementation for compatible Phaze hosts. Its message layouts were derived from
+observations on maintainer-controlled test systems. Authentication, DTLS and
+wire parsing use EvoParseq code and open-source Rust dependencies. The crate
+README records the scope of validation. Windows reuses the existing video
+inspector, decoder and renderer.
+
+## Phaze display descriptor refresh fields
+
+Read-only inspection of the installed Phaze 0.14.3 `phzapp.exe`, SHA-256
+`8e803f904fa4e03004800cc1d9c3b21434050d244e4c63d8a097739e42325d7f`,
+corroborated the display structure field order through its embedded Cgo type
+metadata and the serializer/deserializer instructions. No vendor binary bytes,
+headers, SDK or implementation were copied into EvoParseq.
+
+Offsets below are relative to the fixed 54-byte tail after the variable display
+name, not to the start of the application message:
+
+| Offset | Observed field | Encoding |
+| --- | --- | --- |
+| 28, 32 | PhysWidth, PhysHeight | two big-endian integers; physical size, not refresh |
+| 36, 40 | Data, Vendor | two big-endian integers |
+| 44 | RefreshRate | one big-endian integer, Hz × 10,000 |
+| 48 | NativeRefreshRate | a separate big-endian integer, Hz × 10,000 |
+| 52, 53 | Active, Primary | individual bytes |
+
+The native structure has stride 0xBC; its two float32 refresh members are at
+native offsets 0xB0 and 0xB4. Serializer RVAs 0x4B6BA1–0x4B6BE2 read these,
+multiply by the 10,000.0 float constant at RVA 0x9BE3B0 and write tail words
+0x2C/0x30. Decoder RVAs 0x4B7841–0x4B7891 read those words and divide each by
+10,000.0 into the corresponding independent native float. The physical-size
+members are separately mapped at serializer RVAs 0x4B6B61–0x4B6B7E.
+
+The earlier assumption that words 28/32 formed a refresh fraction was wrong.
+The earlier trailing 10,000/10,000 values were 1 Hz requests, not scale factors.
+Synthetic regressions distinguish physical-size values, Data/Vendor sentinels,
+24/60/120 Hz, fractional refresh, unknown zeros and the two independent rates.
+
+This establishes the observed Phaze 0.14.3 encoding. It does not establish that
+the host or virtual-display driver applied a requested mode, explain every
+fallback choice, or guarantee a future vendor format. Compare host-reported
+values with Windows desktop and active signal modes during live validation.
+
+## Phaze 0.14.5 connection liveness
+
+Read-only interoperability inspection on 2026-12-02 used the maintainer-supplied
+Linux 0.14.5-1.el9 archive and the maintainer's installed Windows 0.14.5 client.
+No vendor process was started, account/profile read, protection bypassed, or
+vendor implementation/binary/disassembly included in EvoParseq. Only the
+necessary wire behavior and independently implemented policy are retained.
+
+| Application | SHA-256 of phzapp executable |
+| --- | --- |
+| Linux | `6541402983cba740323aa432c66dd538564a0530126180f7d74b1d07f5d8320f` |
+| Windows | `e43bbd05515e4f7a4f0a07717bbb715246cb509212daf9eae409e18c3d021cc0` |
+
+Linux ws.WebSocket.pump (VA 0x7b00c0) and Windows equivalent (VA 0x14039d840)
+use the default ten-second Ping interval and a three-interval liveness window.
+Both defaults also contain a one-second reconnect base and ten-second stable
+connection interval (Linux static VA 0xac4d00; Windows 0x140649a80). Ping payload
+is ASCII `ping`. Pong and application messages with a zero timestamp refresh
+service liveness. The stock socket has a separate reconnect loop.
+Linux host-WebSocket-disconnected dispatch returns without closing an active
+peer; native peer events independently govern its lifetime.
+
+Linux pal_upkeep (VA 0x914850) sends protected `cd 03` every 200 ms. Receiving
+that envelope refreshes peer liveness; ordinary video does not replace it.
+Client.New supplies 5000 ms on both targets (Linux VA 0x7e9fc0, Windows
+0x1403ce9a0). Peer close `cd 01` optionally carries reason 1 (normal) or 2
+(remote timeout); other numeric reasons remain unknown.
+
+EvoParseq implements these clocks and a bounded randomized reconnect backoff
+independently in the shared host-interop crate. It reconnects the service socket
+without another offer/sync or peer recreation. Windows, Linux and Android TV
+consume the same policy and sanitized diagnostics. Explicit service close,
+WebSocket policy/protocol failures and rejected authentication remain terminal.
+Matching Pong payloads establish WebSocket liveness in EvoParseq. This is not a
+claim that the proprietary protocol is a published standard. RFC 6455 sections
+5.5.2–5.5.3 govern Ping/Pong framing and section 7.2.3 motivates randomized
+backoff; the numerical Phaze timers are vendor behavior.
+[WebSocket standard](https://www.rfc-editor.org/rfc/rfc6455.html)
+
+The existing bounded reliable-command retransmission policy is unchanged:
+the stock adaptive retry calculations have not been fully mapped. Diagnostics
+now separate service loss, peer heartbeat timeout, remote close reason and
+reliable-command retry failure, including peer-heartbeat age and pending count.
+Missing data is unknown; no new endpoint-migration heuristic or blanket DTLS
+error suppression is introduced. The pinned certificate and endpoint remain
+mandatory. purecrypto 0.10.4 already discards unauthenticated malformed/replayed
+DTLS records internally; a returned crypto error must not be blindly ignored.
+
+The encrypted fixture also established a record-boundary issue: purecrypto
+0.10.4's public DTLS recv() drains a concatenated plaintext buffer, not a queue
+of messages. Feeding an entire datagram containing several application records
+before draining can therefore merge a Phaze reliable frame and heartbeat/close.
+The shared adapter now borrows each complete DTLS 1.2 record and drains after
+feeding it. It uses the negotiated local CID length, performs no ciphertext
+copy, and leaves authentication, epoch, replay and CID validation to purecrypto.
+Malformed/truncated tails are discarded, not treated as authenticated activity.
+The synthetic host deliberately coalesces records and verifies remote close,
+heartbeat timeout, and bounded client shutdown. This does not establish that
+coalescing caused the maintainer's earlier live disconnects.
+[DTLS framing](https://www.rfc-editor.org/rfc/rfc6347.html#section-4.1)
+and [CID framing](https://www.rfc-editor.org/rfc/rfc9146.html#section-4).
+
+Offline tests use original synthetic messages and in-memory WebSocket pairs
+with paused Tokio time. They cover liveness, reconnect/backoff, policy/auth
+failure, no peer re-offer, and cancellation while the transport continues polling.
+They do not prove the cause of earlier unexplained live disconnects. Live tests
+on Windows/Linux/Android, direct and configured TURN routes, including a brief
+service-only interruption and a real peer/network loss, remain necessary.
