@@ -216,6 +216,19 @@ jobs:
           # A #[path = "../src/..."] production module in an integration test
           # must not be discarded by the tool's default /tests/ path filter.
           cargo llvm-cov report --manifest-path linux/Cargo.toml --target x86_64-unknown-linux-gnu --no-default-ignore-filename-regex --lcov --output-path coverage/linux-raw.info
+          # Exercise the vendored backend's own pure contracts, including
+          # feature negotiation for devices unlike the CI software adapter.
+          (
+            eval "$(cargo llvm-cov show-env --manifest-path linux/Cargo.toml --target x86_64-unknown-linux-gnu --dep-coverage wgpu-hal --sh)"
+            export LLVM_PROFILE_FILE="$PWD/coverage/hal-%m-%p.profraw"
+            cargo test --locked --manifest-path linux/Cargo.toml --target x86_64-unknown-linux-gnu -p wgpu-hal --features vulkan --lib --no-run --message-format=json > coverage/hal-build.jsonl
+            binary=$(jq -r 'select(.reason == "compiler-artifact" and .target.name == "wgpu_hal" and .profile.test and .executable != null) | .executable' coverage/hal-build.jsonl)
+            test -n "$binary" && test -f "$binary"
+            "$binary" --test-threads=1
+            llvm="$(rustc --print sysroot)/lib/rustlib/x86_64-unknown-linux-gnu/bin"
+            "$llvm/llvm-profdata" merge -sparse coverage/hal-*.profraw -o coverage/hal.profdata
+            "$llvm/llvm-cov" export --format=lcov --instr-profile=coverage/hal.profdata --object "$binary" > coverage/hal-raw.info
+          )
           # Reuse the real production Wayland adapter in a disposable compositor.
           # Keep its instrumentation scoped to the fixture's own target directory.
           (
@@ -231,7 +244,7 @@ jobs:
           keep = False
           current = None
           executed = set()
-          reports = (Path('coverage/linux-raw.info'), Path('coverage/wayland-raw.info'))
+          reports = (Path('coverage/linux-raw.info'), Path('coverage/wayland-raw.info'), Path('coverage/hal-raw.info'))
           for line in (line for report in reports for line in report.read_text().splitlines()):
               if line.startswith('SF:'):
                   path = Path(line[3:]).resolve()
