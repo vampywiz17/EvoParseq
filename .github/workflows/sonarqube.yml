@@ -221,9 +221,10 @@ jobs:
           (
             eval "$(cargo llvm-cov show-env --manifest-path linux/Cargo.toml --target x86_64-unknown-linux-gnu --dep-coverage wgpu-hal --sh)"
             export LLVM_PROFILE_FILE="$PWD/coverage/hal-%m-%p.profraw"
-            cargo test --locked --manifest-path linux/Cargo.toml --target x86_64-unknown-linux-gnu -p wgpu-hal --features vulkan --lib --no-run --message-format=json > coverage/hal-build.jsonl
+            cargo test --locked --manifest-path linux/Cargo.toml --target x86_64-unknown-linux-gnu --workspace -p wgpu-hal --lib --no-run --message-format=json > coverage/hal-build.jsonl
             binary=$(jq -r 'select(.reason == "compiler-artifact" and .target.name == "wgpu_hal" and .profile.test and .executable != null) | .executable' coverage/hal-build.jsonl)
             test -n "$binary" && test -f "$binary"
+            "$binary" --list | grep -q evoparseq_contract
             "$binary" --test-threads=1
             llvm="$(rustc --print sysroot)/lib/rustlib/x86_64-unknown-linux-gnu/bin"
             "$llvm/llvm-profdata" merge -sparse coverage/hal-*.profraw -o coverage/hal.profdata
