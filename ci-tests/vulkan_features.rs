@@ -637,3 +637,141 @@ fn evoparseq_contract_device_limits_bound_arrays_workgroups_and_mapping_alignmen
     assert_eq!(robust.buffer_copy_pitch.get(), 256);
     assert_eq!(robust.ray_tracing_scratch_buffer_alignment, 256);
 }
+
+thread_local! { static SYNTHETIC_FORMAT_SUPPORT: core::cell::Cell<bool> = const { core::cell::Cell::new(false) }; }
+unsafe extern "system" fn synthetic_format_properties(
+    _: vk::PhysicalDevice,
+    _: vk::Format,
+    out: *mut vk::FormatProperties,
+) {
+    let flags = if SYNTHETIC_FORMAT_SUPPORT.with(|v| v.get()) {
+        vk::FormatFeatureFlags::SAMPLED_IMAGE
+            | vk::FormatFeatureFlags::STORAGE_IMAGE
+            | vk::FormatFeatureFlags::TRANSFER_SRC
+            | vk::FormatFeatureFlags::TRANSFER_DST
+            | vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR
+            | vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT
+    } else {
+        vk::FormatFeatureFlags::empty()
+    };
+    // Ash supplies a valid writable output structure; no driver is called.
+    unsafe {
+        *out = vk::FormatProperties {
+            linear_tiling_features: flags,
+            optimal_tiling_features: flags,
+            buffer_features: vk::FormatFeatureFlags::empty(),
+        };
+    }
+}
+unsafe extern "system" fn synthetic_image_properties(
+    _: vk::PhysicalDevice,
+    _: vk::Format,
+    _: vk::ImageType,
+    _: vk::ImageTiling,
+    _: vk::ImageUsageFlags,
+    _: vk::ImageCreateFlags,
+    out: *mut vk::ImageFormatProperties,
+) -> vk::Result {
+    if SYNTHETIC_FORMAT_SUPPORT.with(|v| v.get()) {
+        unsafe {
+            *out = vk::ImageFormatProperties::default();
+        }
+        vk::Result::SUCCESS
+    } else {
+        vk::Result::ERROR_FORMAT_NOT_SUPPORTED
+    }
+}
+unsafe extern "system" fn synthetic_query_loader(
+    _: vk::Instance,
+    name: *const core::ffi::c_char,
+) -> vk::PFN_vkVoidFunction {
+    // Function types are exactly the documented PFNs used by Ash. Missing
+    // functions retain Ash's fail-fast stub, preventing an accidental real call.
+    match unsafe { CStr::from_ptr(name) }.to_bytes() {
+        b"vkGetPhysicalDeviceFormatProperties" => Some(unsafe {
+            core::mem::transmute::<
+                vk::PFN_vkGetPhysicalDeviceFormatProperties,
+                unsafe extern "system" fn(),
+            >(synthetic_format_properties)
+        }),
+        b"vkGetPhysicalDeviceImageFormatProperties" => Some(unsafe {
+            core::mem::transmute::<
+                vk::PFN_vkGetPhysicalDeviceImageFormatProperties,
+                unsafe extern "system" fn(),
+            >(synthetic_image_properties)
+        }),
+        _ => None,
+    }
+}
+
+#[test]
+fn evoparseq_contract_advertised_video_formats_require_format_evidence_and_respect_driver_limits() {
+    let instance = unsafe {
+        ash::Instance::load(
+            &ash::StaticFn {
+                get_instance_proc_addr: synthetic_query_loader,
+            },
+            vk::Instance::null(),
+        )
+    };
+    let features = PhysicalDeviceFeatures {
+        sampler_ycbcr_conversion: Some(
+            vk::PhysicalDeviceSamplerYcbcrConversionFeatures::default()
+                .sampler_ycbcr_conversion(true),
+        ),
+        shader_float16_int8: Some(
+            vk::PhysicalDeviceShaderFloat16Int8Features::default().shader_float16(true),
+        ),
+        _16bit_storage: Some(
+            vk::PhysicalDevice16BitStorageFeatures::default()
+                .storage_buffer16_bit_access(true)
+                .uniform_and_storage_buffer16_bit_access(true),
+        ),
+        core: vk::PhysicalDeviceFeatures::default().texture_compression_astc_ldr(true),
+        ..Default::default()
+    };
+    for available in [false, true] {
+        SYNTHETIC_FORMAT_SUPPORT.with(|v| v.set(available));
+        let properties = PhysicalDeviceProperties {
+            device_api_version: vk::API_VERSION_1_3,
+            ..Default::default()
+        };
+        let (reported, downlevel) =
+            features.to_wgpu(&instance, vk::PhysicalDevice::null(), &properties);
+        assert_eq!(
+            reported.contains(wgt::Features::TEXTURE_FORMAT_NV12),
+            available
+        );
+        assert_eq!(
+            reported.contains(wgt::Features::TEXTURE_FORMAT_P010),
+            available
+        );
+        assert_eq!(
+            reported.contains(wgt::Features::TEXTURE_FORMAT_16BIT_NORM),
+            available
+        );
+        assert_eq!(
+            reported.contains(wgt::Features::FLOAT32_FILTERABLE),
+            available
+        );
+        assert_eq!(
+            reported.contains(wgt::Features::TEXTURE_COMPRESSION_ASTC_SLICED_3D),
+            available
+        );
+        assert_eq!(
+            downlevel.contains(wgt::DownlevelFlags::WEBGPU_TEXTURE_FORMAT_SUPPORT),
+            available
+        );
+        assert!(reported.contains(wgt::Features::SHADER_F16));
+        let blocked = PhysicalDeviceProperties {
+            driver: Some(
+                vk::PhysicalDeviceDriverProperties::default().driver_id(vk::DriverId::MOLTENVK),
+            ),
+            ..properties
+        };
+        let (reported, _) = features.to_wgpu(&instance, vk::PhysicalDevice::null(), &blocked);
+        assert!(!reported
+            .intersects(wgt::Features::TEXTURE_FORMAT_NV12 | wgt::Features::TEXTURE_FORMAT_P010));
+    }
+    SYNTHETIC_FORMAT_SUPPORT.with(|v| v.set(false));
+}

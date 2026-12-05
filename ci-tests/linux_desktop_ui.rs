@@ -81,7 +81,13 @@ fn render(app: &mut Desktop, ctx: &egui::Context) -> Vec<String> {
         },
         |ctx| {
             app.menu_bar(ctx);
-            egui::CentralPanel::default().show(ctx, |ui| app.settings(ui));
+            egui::CentralPanel::default().show(ctx, |ui| {
+                if app.ui_state.stats {
+                    app.stats_contents(ui);
+                } else {
+                    app.settings(ui);
+                }
+            });
         },
     );
     let mut text = Vec::new();
@@ -199,5 +205,73 @@ fn linux_open_settings_releases_active_stream_input_and_closes_session_panel() {
         assert!(!app.desktop_input.enabled);
         assert!(!playback.input_active());
         let _ = render(app, ctx);
+    });
+}
+
+#[test]
+fn linux_stats_and_session_overlay_keep_missing_telemetry_unknown() {
+    fixture(|app, ctx| {
+        let playback = crate::playback::Playback::new(ctx.clone());
+        let session = crate::telemetry::Session::new(crate::connection::Mode::Phaze);
+        session
+            .bus
+            .visible
+            .store(true, std::sync::atomic::Ordering::Release);
+        session.bus.publish(
+            session.generation,
+            crate::stats::Sample {
+                phaze: true,
+                state: "connecting".into(),
+                route: "Unknown",
+                ..Default::default()
+            },
+        );
+        app.metrics
+            .refresh(&session, &playback, None, false, Some(60.));
+        app.playback = Some(playback.clone());
+        app.telemetry = Some(session.clone());
+        app.ui_state.stats = true;
+        for tab in 0..5 {
+            app.ui_state.stats_tab = tab;
+            let _ = render(app, ctx);
+            let text = render(app, ctx);
+            assert!(
+                text.iter().any(|text| text.contains(f::MENU_STATS)),
+                "missing canonical stats title tab={tab}"
+            );
+            assert!(app.metrics.presentation(tab).is_some());
+        }
+        assert_eq!(app.metrics.sample.as_ref().unwrap().route, "Unknown");
+        assert_eq!(app.metrics.sample.as_ref().unwrap().received, None);
+        let saved = serde_json::to_value(app.settings.view().0).unwrap();
+        for service in [
+            crate::account::Service::Parsec,
+            crate::account::Service::Phaze,
+        ] {
+            app.service = service;
+            app.badge.open = true;
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1200., 1200.),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| app.session_overlay(ctx, &playback),
+            );
+            assert!(app.badge.open);
+            assert!(app.desktop_input.controls.is_some());
+            assert_eq!(serde_json::to_value(app.settings.view().0).unwrap(), saved);
+        }
+        app.badge.set_hidden(true);
+        let _ = ctx.run(Default::default(), |ctx| {
+            app.session_overlay(ctx, &playback)
+        });
+        assert!(app.desktop_input.controls.is_none());
+        assert!(app.desktop_input.badge.is_none());
+        // Missing Vulkan context must leave secondary decoder ownership untouched.
+        app.additional_displays(ctx);
+        assert!(app.screens.iter().all(Option::is_none));
     });
 }
