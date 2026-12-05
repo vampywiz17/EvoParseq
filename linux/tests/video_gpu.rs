@@ -381,3 +381,288 @@ fn linux_vulkan_plane_format_mip_and_array_transfers_preserve_every_byte() {
         device.destroy();
     });
 }
+
+#[test]
+#[ignore = "required separately in CI with the isolated Mesa software Vulkan driver"]
+fn linux_vulkan_dynamic_hal_copy_clear_and_fence_reuse_match_typed_backend_contract() {
+    use std::num::NonZeroU64;
+    use wgpu::hal;
+    let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+        backends: wgpu::Backends::VULKAN,
+        ..Default::default()
+    });
+    // All raw resources belong to this independent test device. No resource from
+    // wgpu or a live decoder is submitted to the dynamic interface.
+    unsafe {
+        let native = instance.as_hal::<hal::api::Vulkan>().unwrap();
+        let dynamic: &dyn hal::DynInstance = native;
+        let exposed = dynamic
+            .enumerate_adapters(None)
+            .into_iter()
+            .find(|a| a.info.device_type == wgpu::DeviceType::Cpu)
+            .expect("CI requires the isolated software Vulkan adapter");
+        assert_eq!(exposed.backend(), wgpu::Backend::Vulkan);
+        let opened = exposed
+            .adapter
+            .open(
+                wgpu::Features::empty(),
+                &wgpu::Limits::downlevel_defaults(),
+                &wgpu::MemoryHints::MemoryUsage,
+            )
+            .unwrap();
+        let device = &opened.device;
+        let queue = &opened.queue;
+        let source = device
+            .create_buffer(&hal::BufferDescriptor {
+                label: None,
+                size: 2048,
+                usage: wgpu::BufferUses::MAP_WRITE | wgpu::BufferUses::COPY_SRC,
+                memory_flags: hal::MemoryFlags::PREFER_COHERENT,
+            })
+            .unwrap();
+        let destination = device
+            .create_buffer(&hal::BufferDescriptor {
+                label: None,
+                size: 2048,
+                usage: wgpu::BufferUses::MAP_READ | wgpu::BufferUses::COPY_DST,
+                memory_flags: hal::MemoryFlags::PREFER_COHERENT,
+            })
+            .unwrap();
+        let expected: Vec<u8> = (0..2048).map(|i| ((i * 19 + 3) % 256) as u8).collect();
+        let mapping = device.map_buffer(&*source, 0..2048).unwrap();
+        std::ptr::copy_nonoverlapping(expected.as_ptr(), mapping.ptr.as_ptr(), expected.len());
+        device.flush_mapped_ranges(&*source, &[0..2048]);
+        device.unmap_buffer(&*source);
+        let mut fence = device.create_fence().unwrap();
+        let mut encoder = device
+            .create_command_encoder(&hal::CommandEncoderDescriptor {
+                label: Some("Synthetic dynamic dispatch"),
+                queue: &**queue,
+            })
+            .unwrap();
+        encoder.begin_encoding(None).unwrap();
+        encoder.transition_buffers(&[
+            hal::BufferBarrier {
+                buffer: &*source,
+                usage: hal::StateTransition {
+                    from: wgpu::BufferUses::MAP_WRITE,
+                    to: wgpu::BufferUses::COPY_SRC,
+                },
+            },
+            hal::BufferBarrier {
+                buffer: &*destination,
+                usage: hal::StateTransition {
+                    from: wgpu::BufferUses::empty(),
+                    to: wgpu::BufferUses::COPY_DST,
+                },
+            },
+        ]);
+        encoder.copy_buffer_to_buffer(
+            &*source,
+            &*destination,
+            &[hal::BufferCopy {
+                src_offset: 0,
+                dst_offset: 0,
+                size: NonZeroU64::new(2048).unwrap(),
+            }],
+        );
+        encoder.transition_buffers(&[hal::BufferBarrier {
+            buffer: &*destination,
+            usage: hal::StateTransition {
+                from: wgpu::BufferUses::COPY_DST,
+                to: wgpu::BufferUses::MAP_READ,
+            },
+        }]);
+        let command = encoder.end_encoding().unwrap();
+        queue.submit(&[&*command], &[], (&mut *fence, 1)).unwrap();
+        assert!(
+            device
+                .wait(&*fence, 1, Some(Duration::from_secs(10)))
+                .unwrap()
+        );
+        assert!(device.get_fence_value(&*fence).unwrap() >= 1);
+        let mapping = device.map_buffer(&*destination, 0..2048).unwrap();
+        device.invalidate_mapped_ranges(&*destination, &[0..2048]);
+        assert_eq!(
+            std::slice::from_raw_parts(mapping.ptr.as_ptr(), 2048),
+            expected
+        );
+        device.unmap_buffer(&*destination);
+        encoder.reset_all(vec![command]);
+        encoder.begin_encoding(None).unwrap();
+        encoder.transition_buffers(&[hal::BufferBarrier {
+            buffer: &*destination,
+            usage: hal::StateTransition {
+                from: wgpu::BufferUses::MAP_READ,
+                to: wgpu::BufferUses::COPY_DST,
+            },
+        }]);
+        encoder.clear_buffer(&*destination, 0..2048);
+        encoder.transition_buffers(&[hal::BufferBarrier {
+            buffer: &*destination,
+            usage: hal::StateTransition {
+                from: wgpu::BufferUses::COPY_DST,
+                to: wgpu::BufferUses::MAP_READ,
+            },
+        }]);
+        let command = encoder.end_encoding().unwrap();
+        queue.submit(&[&*command], &[], (&mut *fence, 2)).unwrap();
+        assert!(
+            device
+                .wait(&*fence, 2, Some(Duration::from_secs(10)))
+                .unwrap()
+        );
+        let mapping = device.map_buffer(&*destination, 0..2048).unwrap();
+        device.invalidate_mapped_ranges(&*destination, &[0..2048]);
+        assert_eq!(
+            std::slice::from_raw_parts(mapping.ptr.as_ptr(), 2048),
+            [0; 2048]
+        );
+        device.unmap_buffer(&*destination);
+        encoder.reset_all(vec![command]);
+        let size = wgpu::Extent3d {
+            width: 8,
+            height: 8,
+            depth_or_array_layers: 1,
+        };
+        let texture = device
+            .create_texture(&hal::TextureDescriptor {
+                label: None,
+                size,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUses::COLOR_TARGET | wgpu::TextureUses::COPY_SRC,
+                memory_flags: hal::MemoryFlags::empty(),
+                view_formats: vec![],
+            })
+            .unwrap();
+        let range = wgpu::ImageSubresourceRange {
+            aspect: wgpu::TextureAspect::All,
+            base_mip_level: 0,
+            mip_level_count: Some(1),
+            base_array_layer: 0,
+            array_layer_count: Some(1),
+        };
+        let view = device
+            .create_texture_view(
+                &*texture,
+                &hal::TextureViewDescriptor {
+                    label: None,
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    dimension: wgpu::TextureViewDimension::D2,
+                    usage: wgpu::TextureUses::COLOR_TARGET,
+                    range,
+                },
+            )
+            .unwrap();
+        encoder.begin_encoding(None).unwrap();
+        encoder.transition_textures(&[hal::TextureBarrier {
+            texture: &*texture,
+            range,
+            usage: hal::StateTransition {
+                from: wgpu::TextureUses::UNINITIALIZED,
+                to: wgpu::TextureUses::COLOR_TARGET,
+            },
+        }]);
+        encoder
+            .begin_render_pass(&hal::RenderPassDescriptor {
+                label: None,
+                extent: size,
+                sample_count: 1,
+                color_attachments: &[Some(hal::ColorAttachment {
+                    target: hal::Attachment {
+                        view: &*view,
+                        usage: wgpu::TextureUses::COLOR_TARGET,
+                    },
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: hal::AttachmentOps::STORE,
+                    clear_value: wgpu::Color {
+                        r: 1.,
+                        g: 0.,
+                        b: 1.,
+                        a: 1.,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                multiview: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            })
+            .unwrap();
+        encoder.end_render_pass();
+        encoder.transition_textures(&[hal::TextureBarrier {
+            texture: &*texture,
+            range,
+            usage: hal::StateTransition {
+                from: wgpu::TextureUses::COLOR_TARGET,
+                to: wgpu::TextureUses::COPY_SRC,
+            },
+        }]);
+        encoder.transition_buffers(&[hal::BufferBarrier {
+            buffer: &*destination,
+            usage: hal::StateTransition {
+                from: wgpu::BufferUses::MAP_READ,
+                to: wgpu::BufferUses::COPY_DST,
+            },
+        }]);
+        encoder.copy_texture_to_buffer(
+            &*texture,
+            wgpu::TextureUses::COPY_SRC,
+            &*destination,
+            &[hal::BufferTextureCopy {
+                buffer_layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(256),
+                    rows_per_image: Some(8),
+                },
+                texture_base: hal::TextureCopyBase {
+                    mip_level: 0,
+                    array_layer: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: hal::FormatAspects::COLOR,
+                },
+                size: hal::CopyExtent {
+                    width: 8,
+                    height: 8,
+                    depth: 1,
+                },
+            }],
+        );
+        encoder.transition_buffers(&[hal::BufferBarrier {
+            buffer: &*destination,
+            usage: hal::StateTransition {
+                from: wgpu::BufferUses::COPY_DST,
+                to: wgpu::BufferUses::MAP_READ,
+            },
+        }]);
+        let command = encoder.end_encoding().unwrap();
+        queue.submit(&[&*command], &[], (&mut *fence, 3)).unwrap();
+        assert!(
+            device
+                .wait(&*fence, 3, Some(Duration::from_secs(10)))
+                .unwrap()
+        );
+        let mapping = device.map_buffer(&*destination, 0..2048).unwrap();
+        device.invalidate_mapped_ranges(&*destination, &[0..2048]);
+        for row in std::slice::from_raw_parts(mapping.ptr.as_ptr(), 2048).chunks_exact(256) {
+            for pixel in row[..32].chunks_exact(4) {
+                assert_eq!(pixel, [255, 0, 255, 255]);
+            }
+        }
+        device.unmap_buffer(&*destination);
+        encoder.reset_all(vec![command]);
+        // Discarding an unsubmitted recording must leave the encoder reusable.
+        encoder.begin_encoding(None).unwrap();
+        encoder.discard_encoding();
+        device.check_if_oom().unwrap();
+        drop(encoder);
+        device.destroy_texture_view(view);
+        device.destroy_texture(texture);
+        device.destroy_fence(fence);
+        device.destroy_buffer(destination);
+        device.destroy_buffer(source);
+    }
+}

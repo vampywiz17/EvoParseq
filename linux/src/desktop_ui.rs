@@ -823,3 +823,7 @@ impl Desktop {
         });
     }
 }
+
+#[cfg(test)]
+#[path = "../../ci-tests/linux_desktop_ui.rs"]
+mod desktop_contracts;
