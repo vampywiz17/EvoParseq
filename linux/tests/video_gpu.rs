@@ -182,3 +182,202 @@ fn linux_vulkan_indexed_indirect_msaa_and_depth_render_match_reference() {
         device.destroy();
     });
 }
+
+#[test]
+#[ignore = "required separately in CI with the isolated Mesa software Vulkan driver"]
+fn linux_vulkan_plane_format_mip_and_array_transfers_preserve_every_byte() {
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::VULKAN,
+            ..Default::default()
+        });
+        let adapter = instance
+            .request_adapter(&wgpu::RequestAdapterOptions {
+                force_fallback_adapter: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let (device, queue) = adapter
+            .request_device(&wgpu::DeviceDescriptor {
+                required_features: wgpu::Features::TEXTURE_FORMAT_16BIT_NORM,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        for (format, pixel_size) in [
+            (wgpu::TextureFormat::R8Unorm, 1u32),
+            (wgpu::TextureFormat::Rg8Unorm, 2),
+            (wgpu::TextureFormat::R16Unorm, 2),
+            (wgpu::TextureFormat::Rg16Unorm, 4),
+            (wgpu::TextureFormat::Rgba8Uint, 4),
+            (wgpu::TextureFormat::Rgba8Sint, 4),
+            (wgpu::TextureFormat::Rgba16Float, 8),
+        ] {
+            let descriptor = wgpu::TextureDescriptor {
+                label: Some("Synthetic plane-compatible transfer"),
+                size: wgpu::Extent3d {
+                    width: 8,
+                    height: 8,
+                    depth_or_array_layers: 2,
+                },
+                mip_level_count: 2,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::COPY_SRC
+                    | wgpu::TextureUsages::COPY_DST
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            };
+            let source = device.create_texture(&descriptor);
+            let destination = device.create_texture(&descriptor);
+            let _layer_view = source.create_view(&wgpu::TextureViewDescriptor {
+                dimension: Some(wgpu::TextureViewDimension::D2),
+                base_mip_level: 1,
+                mip_level_count: Some(1),
+                base_array_layer: 1,
+                array_layer_count: Some(1),
+                ..Default::default()
+            });
+            let _array_view = source.create_view(&wgpu::TextureViewDescriptor {
+                dimension: Some(wgpu::TextureViewDimension::D2Array),
+                ..Default::default()
+            });
+            let expected: Vec<u8> = (0..4 * 4 * pixel_size)
+                .map(|i| ((i * 37 + 11) % 256) as u8)
+                .collect();
+            let size = wgpu::Extent3d {
+                width: 4,
+                height: 4,
+                depth_or_array_layers: 1,
+            };
+            let src = wgpu::TexelCopyTextureInfo {
+                texture: &source,
+                mip_level: 1,
+                origin: wgpu::Origin3d { x: 0, y: 0, z: 1 },
+                aspect: wgpu::TextureAspect::All,
+            };
+            let dst = wgpu::TexelCopyTextureInfo {
+                texture: &destination,
+                mip_level: 1,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            };
+            queue.write_texture(
+                src,
+                &expected,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(4 * pixel_size),
+                    rows_per_image: Some(4),
+                },
+                size,
+            );
+            let staging = buffer(
+                &device,
+                4 * 256,
+                wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            );
+            let mut encoder = device.create_command_encoder(&Default::default());
+            encoder.copy_texture_to_texture(src, dst, size);
+            encoder.copy_texture_to_buffer(
+                dst,
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &staging,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(256),
+                        rows_per_image: Some(4),
+                    },
+                },
+                size,
+            );
+            queue.submit([encoder.finish()]);
+            let actual = read(&device, &staging);
+            for row in 0..4usize {
+                let width = (4 * pixel_size) as usize;
+                assert_eq!(
+                    &actual[row * 256..row * 256 + width],
+                    &expected[row * width..(row + 1) * width],
+                    "format={format:?} row={row}"
+                );
+            }
+        }
+        // 1D and 3D images have different Vulkan layer/extent semantics.
+        for (dimension, size) in [
+            (
+                wgpu::TextureDimension::D1,
+                wgpu::Extent3d {
+                    width: 8,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+            ),
+            (
+                wgpu::TextureDimension::D3,
+                wgpu::Extent3d {
+                    width: 4,
+                    height: 4,
+                    depth_or_array_layers: 4,
+                },
+            ),
+        ] {
+            let texture = device.create_texture(&wgpu::TextureDescriptor {
+                label: None,
+                size,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::COPY_SRC
+                    | wgpu::TextureUsages::COPY_DST
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            });
+            let _view = texture.create_view(&Default::default());
+            let expected: Vec<u8> = (0..size.width * size.height * size.depth_or_array_layers * 4)
+                .map(|i| ((i * 13) % 256) as u8)
+                .collect();
+            queue.write_texture(
+                texture.as_image_copy(),
+                &expected,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(size.width * 4),
+                    rows_per_image: Some(size.height),
+                },
+                size,
+            );
+            let staging = buffer(
+                &device,
+                u64::from(size.height * size.depth_or_array_layers) * 256,
+                wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            );
+            let mut encoder = device.create_command_encoder(&Default::default());
+            encoder.copy_texture_to_buffer(
+                texture.as_image_copy(),
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &staging,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(256),
+                        rows_per_image: Some(size.height),
+                    },
+                },
+                size,
+            );
+            queue.submit([encoder.finish()]);
+            let actual = read(&device, &staging);
+            for row in 0..(size.height * size.depth_or_array_layers) as usize {
+                let width = (size.width * 4) as usize;
+                assert_eq!(
+                    &actual[row * 256..row * 256 + width],
+                    &expected[row * width..(row + 1) * width],
+                    "dimension={dimension:?} row={row}"
+                );
+            }
+        }
+        device.destroy();
+    });
+}

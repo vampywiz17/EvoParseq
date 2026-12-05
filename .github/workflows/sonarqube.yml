@@ -221,7 +221,8 @@ jobs:
           (
             eval "$(cargo llvm-cov show-env --manifest-path linux/Cargo.toml --target x86_64-unknown-linux-gnu --dep-coverage wgpu-hal --sh)"
             export LLVM_PROFILE_FILE="$PWD/coverage/hal-%m-%p.profraw"
-            cargo test --locked --manifest-path linux/Cargo.toml --target x86_64-unknown-linux-gnu --workspace -p wgpu-hal --lib --no-run --message-format=json > coverage/hal-build.jsonl
+            cargo tree --locked --manifest-path linux/Cargo.toml --target x86_64-unknown-linux-gnu -p wgpu-hal --depth 0 --format '{f}' | grep -qw vulkan
+            cargo test --locked --manifest-path linux/Cargo.toml --target x86_64-unknown-linux-gnu -p wgpu-hal --lib --no-run --message-format=json > coverage/hal-build.jsonl
             binary=$(jq -r 'select(.reason == "compiler-artifact" and .target.name == "wgpu_hal" and .profile.test and .executable != null) | .executable' coverage/hal-build.jsonl)
             test -n "$binary" && test -f "$binary"
             "$binary" --list | grep -q evoparseq_contract
@@ -234,8 +235,10 @@ jobs:
           # Keep its instrumentation scoped to the fixture's own target directory.
           (
             eval "$(cargo llvm-cov show-env --manifest-path ci-tests/wayland-input/Cargo.toml --target x86_64-unknown-linux-gnu --sh)"
-            cargo build --locked --manifest-path ci-tests/wayland-input/Cargo.toml --target x86_64-unknown-linux-gnu
-            timeout 90s dbus-run-session -- bash ci-tests/wayland-input/run.sh "$PWD/ci-tests/wayland-input/target/x86_64-unknown-linux-gnu/debug/evoparseq-wayland-input-fixture"
+            cargo build --locked --manifest-path ci-tests/wayland-input/Cargo.toml --target x86_64-unknown-linux-gnu --message-format=json > coverage/wayland-build.jsonl
+            binary=$(jq -r 'select(.reason == "compiler-artifact" and .target.name == "evoparseq-wayland-input-fixture" and .executable != null) | .executable' coverage/wayland-build.jsonl)
+            test -n "$binary" && test -f "$binary"
+            timeout 90s dbus-run-session -- bash ci-tests/wayland-input/run.sh "$binary"
             cargo llvm-cov report --manifest-path ci-tests/wayland-input/Cargo.toml --target x86_64-unknown-linux-gnu --no-default-ignore-filename-regex --lcov --output-path coverage/wayland-raw.info
           )
           python3 - <<'PY'

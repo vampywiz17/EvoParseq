@@ -172,6 +172,7 @@ fn linux_phaze_poll_keeps_clipboard_focus_and_disconnect_permissions() {
         assert_eq!(sample.received, Some(128));
         assert_eq!(sample.turn_protocol.as_deref(), Some("TLS"));
         assert!(adapter.playback.input_ready());
+        adapter.playback.push_input(Desktop::Focus(true));
         adapter
             .playback
             .clipboard_allowed
