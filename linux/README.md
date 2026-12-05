@@ -449,6 +449,34 @@ The offline suite also includes a native/wgpu timeline interoperability fixture
 on a headless Vulkan adapter when available (software Vulkan is sufficient).
 This validates semaphore handoff, not hardware video decoding or display latency.
 
+## Synthetic release-coverage contracts
+
+The Sonar workflow runs all Linux application unit tests and the offline
+`video_contract`, `video_planes` and `video_gpu` integration suites. Vulkan
+contracts require the workflow's Mesa CPU adapter, not a physical GPU or host
+session. Generated input is checked against exact buffer, pixel and geometry
+references. Cache roundtrips and geometry compaction must preserve those results.
+The wgpu experimental geometry API is enabled only on the test-owned device;
+it is not an application renderer feature or a change to live device creation.
+
+`video_surface` runs through the same disposable Mutter/Wayland fixture used by
+native input tests. It checks acquired texture extents, supported presentation
+modes, reconfiguration and resource retirement. It does not assert scanout,
+hardware decoding or display latency. Vulkan plane/readback fixtures likewise
+operate only on synthetic data, never on a live session's decoded frames.
+
+The workflow also executes the vendored HAL's unit tests, including a CPU buffer
+reference using its explicitly enabled Noop backend. That backend executes buffer
+copies and clears; these checks make no claim about rendering or compute output.
+The ordinary application cannot select it through these tests.
+
+The default ignored marker on driver/compositor integration tests is deliberate:
+the coverage workflow explicitly runs them with `--ignored` in the isolated
+software environment. A missing required backend or failed assertion fails CI.
+No end-user installation, credentials or manual calibration is required.
+Coverage includes the actual dependency dispatch callers and merges all measured
+hits; it does not omit uncovered production files or change the 80% gate.
+
 ## Per-surface lifetime tracking (0.1.19)
 
 The existing two compressed-input/command/query slots are unchanged. The original

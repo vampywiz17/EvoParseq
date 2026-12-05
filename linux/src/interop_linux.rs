@@ -743,3 +743,7 @@ fn linux_phaze_drop_and_cancel_restore_input_after_wayland_drag() -> Result<()> 
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "../../ci-tests/linux_phaze_adapter.rs"]
+mod adapter_contracts;
