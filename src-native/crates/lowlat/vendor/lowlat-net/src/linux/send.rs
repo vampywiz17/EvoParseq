@@ -28,6 +28,12 @@ const _: () = assert!(V6_SOURCE_FIELD as usize == mem::size_of::<libc::in6_pktin
 #[repr(align(8))]
 struct Control([u8; 64]);
 
+/// Whether segmentation offload may be tried at all: always here; a kernel
+/// that cannot segment says so with an error, see [`offload_unsupported`].
+pub(crate) fn offload_default() -> bool {
+    true
+}
+
 /// Whether a refused offload send says the kernel cannot segment, as opposed
 /// to refusing this batch.
 ///

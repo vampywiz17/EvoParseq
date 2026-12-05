@@ -23,6 +23,23 @@ const CONTROL_LEN: usize =
 #[repr(align(8))]
 struct Control([u8; CONTROL_LEN]);
 
+/// Whether segmentation offload may be tried at all.
+///
+/// **Not under Wine.** Its `WSASendMsg` accepts the segment size control
+/// message and ignores it, returning success: the whole staged burst leaves as
+/// one oversized datagram that the peer discards, and since no error comes
+/// back, [`offload_unsupported`] never gets the chance to switch offload off.
+/// Observed with CrossOver on macOS as a session that establishes and then
+/// receives no answer to anything. Wine is recognised by the export its
+/// `ntdll` carries and a Windows `ntdll` does not.
+pub(crate) fn offload_default() -> bool {
+    let wine = super::compatibility::is_wine();
+    if wine {
+        lowlat_common::log_info!("net: running under Wine, segmentation offload off");
+    }
+    !wine
+}
+
 /// Whether a refused offload send says the system cannot segment, as opposed
 /// to refusing this batch.
 ///
