@@ -860,39 +860,39 @@ mod tests {
                 .enable_all()
                 .build()
                 .unwrap()
-                .block_on(async {        
-                use webrtc::peer_connection::policy::ice_transport_policy::RTCIceTransportPolicy;
-                let dir = Directory::new();
-                let manager = Manager::open(dir.file());
-                let mut s = Settings::fresh();
-                assert!(!s.force_relay);
-                s.force_relay = true;
-                assert!(s.validate().is_err()); // no TURN server
-                s.turn_urls = vec![
-                    "turns:relay.example.invalid:443".into(),
-                    "turn:relay.example.invalid:3478?transport=udp".into(),
-                    "turn:relay.example.invalid:3478?transport=tcp".into(),
-                ];
-                s.custom_username = "fixture".into();
-                manager
-                    .save(s, "fixture-password", "", false, false)
-                    .unwrap();
-                let manager = Manager::open(dir.file());
-                assert!(manager.view().0.force_relay);
-                let config = manager.resolve_configuration().await.unwrap();
-                assert_eq!(config.ice_transport_policy, RTCIceTransportPolicy::Relay);
-                assert_eq!(config.ice_servers[0].urls, [PARSEC_STUN]);
-                assert_eq!(config.ice_servers[1].urls, manager.view().0.turn_urls);
-                let mut s = manager.view().0;
-                s.stun_only = true;
-                assert!(s.validate().is_err());
-                s.stun_only = false;
-                s.force_relay = false;
-                manager.save(s, "", "", false, false).unwrap();
-                let config = manager.resolve_configuration().await.unwrap();
-                assert_eq!(config.ice_transport_policy, RTCIceTransportPolicy::All);
-                assert_eq!(config.ice_servers[1].urls, manager.view().0.turn_urls);
-                assert!(!serde_json::from_str::<Settings>("{}").unwrap().force_relay);
+                .block_on(async {
+                    use webrtc::peer_connection::policy::ice_transport_policy::RTCIceTransportPolicy;
+                    let dir = Directory::new();
+                    let manager = Manager::open(dir.file());
+                    let mut s = Settings::fresh();
+                    assert!(!s.force_relay);
+                    s.force_relay = true;
+                    assert!(s.validate().is_err()); // no TURN server
+                    s.turn_urls = vec![
+                        "turns:relay.example.invalid:443".into(),
+                        "turn:relay.example.invalid:3478?transport=udp".into(),
+                        "turn:relay.example.invalid:3478?transport=tcp".into(),
+                    ];
+                    s.custom_username = "fixture".into();
+                    manager
+                        .save(s, "fixture-password", "", false, false)
+                        .unwrap();
+                    let manager = Manager::open(dir.file());
+                    assert!(manager.view().0.force_relay);
+                    let config = manager.resolve_configuration().await.unwrap();
+                    assert_eq!(config.ice_transport_policy, RTCIceTransportPolicy::Relay);
+                    assert_eq!(config.ice_servers[0].urls, [PARSEC_STUN]);
+                    assert_eq!(config.ice_servers[1].urls, manager.view().0.turn_urls);
+                    let mut s = manager.view().0;
+                    s.stun_only = true;
+                    assert!(s.validate().is_err());
+                    s.stun_only = false;
+                    s.force_relay = false;
+                    manager.save(s, "", "", false, false).unwrap();
+                    let config = manager.resolve_configuration().await.unwrap();
+                    assert_eq!(config.ice_transport_policy, RTCIceTransportPolicy::All);
+                    assert_eq!(config.ice_servers[1].urls, manager.view().0.turn_urls);
+                    assert!(!serde_json::from_str::<Settings>("{}").unwrap().force_relay);
                 });
         });
     }
