@@ -298,19 +298,50 @@ pub fn hevc_444_available(
 // packed 8-bit 4:4:4 path; it uses the same conversion/output pass as NV12.
 // YUY2 is the 8-bit fallback for decoders that do not offer NV12 (CrossOver's
 // Media Foundation decoder on macOS); it also goes through the VideoProcessor.
+fn processor_format_supported(format: DXGI_FORMAT, wine: bool) -> bool {
+    matches!(
+        format,
+        DXGI_FORMAT_NV12 | DXGI_FORMAT_P010 | DXGI_FORMAT_AYUV | DXGI_FORMAT_Y410
+    ) || (wine && format == DXGI_FORMAT_YUY2)
+}
+
+fn mf_output_formats(
+    wine: bool,
+    ten_bit: bool,
+) -> [Option<(windows::core::GUID, &'static str)>; 2] {
+    if ten_bit {
+        [Some((MFVideoFormat_P010, "video-output-set-p010")), None]
+    } else {
+        [
+            Some((MFVideoFormat_NV12, "video-output-set-nv12")),
+            wine.then_some((MFVideoFormat_YUY2, "video-output-set-yuy2")),
+        ]
+    }
+}
+
+fn decoded_surface_format(format: DXGI_FORMAT) -> (Option<&'static str>, Option<u8>) {
+    match format {
+        DXGI_FORMAT_NV12 => (Some("4:2:0"), Some(8)),
+        DXGI_FORMAT_P010 => (Some("4:2:0"), Some(10)),
+        DXGI_FORMAT_AYUV => (Some("4:4:4"), Some(8)),
+        DXGI_FORMAT_Y410 => (Some("4:4:4"), Some(10)),
+        DXGI_FORMAT_YUY2 => (Some("4:2:2"), Some(8)),
+        _ => (None, None),
+    }
+}
+
+fn wine_output_list_end(wine: bool, code: windows::core::HRESULT) -> bool {
+    wine && code == MF_E_NO_MORE_TYPES
+}
+
 fn validate_processor_texture(
     desc: &D3D11_TEXTURE2D_DESC,
     subresource: u32,
     visible: (u32, u32),
 ) -> Result<()> {
-    if !matches!(
-        desc.Format,
-        DXGI_FORMAT_NV12
-            | DXGI_FORMAT_P010
-            | DXGI_FORMAT_AYUV
-            | DXGI_FORMAT_Y410
-            | DXGI_FORMAT_YUY2
-    ) || desc.MipLevels != 1
+    let wine_yuy2 = desc.Format == DXGI_FORMAT_YUY2 && crate::windows_compat::is_wine();
+    if !processor_format_supported(desc.Format, wine_yuy2)
+        || desc.MipLevels != 1
         || desc.ArraySize == 0
         || subresource >= desc.ArraySize
         || visible.0 > desc.Width
@@ -1847,13 +1878,17 @@ impl Session {
     }
     /// The decoder's output type at `wanted`, if it offers one.
     ///
-    /// Enumeration ends at the decoder's last type with `MF_E_NO_MORE_TYPES`,
-    /// which here means "not offered" rather than a failure.
-    unsafe fn find_output_type(&self, wanted: windows::core::GUID) -> Result<Option<IMFMediaType>> {
+    /// Only Wine treats `MF_E_NO_MORE_TYPES` as "not offered" so it can try
+    /// YUY2. Native Windows preserves the original enumeration error.
+    unsafe fn find_output_type(
+        &self,
+        wanted: windows::core::GUID,
+        wine: bool,
+    ) -> Result<Option<IMFMediaType>> {
         for index in 0..32 {
             let media = match self.mf()?.GetOutputAvailableType(0, index) {
                 Ok(media) => media,
-                Err(error) if error.code() == MF_E_NO_MORE_TYPES => return Ok(None),
+                Err(error) if wine_output_list_end(wine, error.code()) => return Ok(None),
                 Err(error) => return api("video-output-enumerate", Err(error)),
             };
             if api("video-output-subtype", media.GetGUID(&MF_MT_SUBTYPE))? == wanted {
@@ -1863,37 +1898,18 @@ impl Session {
         Ok(None)
     }
     unsafe fn output_type(&mut self) -> Result<()> {
-        let preferred = if self.ten_bit {
-            MFVideoFormat_P010
-        } else {
-            MFVideoFormat_NV12
-        };
-        let mut chosen = self.find_output_type(preferred)?.map(|media| {
-            (
-                media,
-                if self.ten_bit {
-                    "video-output-set-p010"
-                } else {
-                    "video-output-set-nv12"
-                },
-            )
-        });
-        // CrossOver's Media Foundation H.264 decoder deliberately withholds
-        // NV12 on macOS but still offers YUY2, which the D3D11 VideoProcessor
-        // (DXVK) converts through the same output pass.
-        if chosen.is_none() && !self.ten_bit {
-            chosen = self
-                .find_output_type(MFVideoFormat_YUY2)?
-                .map(|media| (media, "video-output-set-yuy2"));
-            if chosen.is_some() {
+        let wine = crate::windows_compat::is_wine();
+        for (format, stage) in mf_output_formats(wine, self.ten_bit).into_iter().flatten() {
+            let Some(media) = self.find_output_type(format, wine)? else {
+                continue;
+            };
+            if format == MFVideoFormat_YUY2 {
                 crate::event_log::record(
                     "INFO",
                     "video_output_yuy2_fallback",
-                    serde_json::json!({"reason":"nv12_not_offered"}),
+                    serde_json::json!({"reason":"wine_nv12_not_offered"}),
                 );
             }
-        }
-        if let Some((media, stage)) = chosen {
             api(stage, self.mf()?.SetOutputType(0, &media, 0))?;
             // Geometry can remain unspecified until the first decoded sample.
             self.output_format = None;
@@ -2230,12 +2246,9 @@ impl Session {
                 s.frames_decoded = s.frames_decoded.saturating_add(1);
                 s.gpu_surface_output = true;
                 s.d3d11_decoder_surface = Some(decoder_surface);
-                s.decoded_chroma = Some("4:2:0");
-                s.decoded_bit_depth = Some(if texture_desc.Format == DXGI_FORMAT_P010 {
-                    10
-                } else {
-                    8
-                });
+                let (chroma, depth) = decoded_surface_format(texture_desc.Format);
+                s.decoded_chroma = chroma;
+                s.decoded_bit_depth = depth;
                 let (w, h) = display_extents(
                     (source.right - source.left) as u32,
                     (source.bottom - source.top) as u32,
@@ -3862,6 +3875,53 @@ mod tests {
         desc.MipLevels = 1;
         desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
         assert!(validate_processor_texture(&desc, 0, (1920, 1080)).is_err());
+    }
+
+    #[test]
+    fn yuy2_is_never_a_native_windows_output_candidate() {
+        for wine in [false, true] {
+            assert_eq!(
+                mf_output_formats(wine, true),
+                [Some((MFVideoFormat_P010, "video-output-set-p010")), None]
+            );
+            assert_eq!(
+                mf_output_formats(wine, false)[0],
+                Some((MFVideoFormat_NV12, "video-output-set-nv12"))
+            );
+            assert_eq!(
+                mf_output_formats(wine, false)[1],
+                wine.then_some((MFVideoFormat_YUY2, "video-output-set-yuy2"))
+            );
+            for format in [
+                DXGI_FORMAT_NV12,
+                DXGI_FORMAT_P010,
+                DXGI_FORMAT_AYUV,
+                DXGI_FORMAT_Y410,
+            ] {
+                assert!(processor_format_supported(format, wine));
+            }
+            assert_eq!(processor_format_supported(DXGI_FORMAT_YUY2, wine), wine);
+            assert!(!processor_format_supported(
+                DXGI_FORMAT_B8G8R8A8_UNORM,
+                wine
+            ));
+            assert!(!wine_output_list_end(wine, windows::core::HRESULT(-1)));
+            assert_eq!(wine_output_list_end(wine, MF_E_NO_MORE_TYPES), wine);
+        }
+    }
+
+    #[test]
+    fn decoder_surface_diagnostics_report_actual_chroma_and_depth() {
+        for (format, chroma, depth) in [
+            (DXGI_FORMAT_NV12, "4:2:0", 8),
+            (DXGI_FORMAT_P010, "4:2:0", 10),
+            (DXGI_FORMAT_AYUV, "4:4:4", 8),
+            (DXGI_FORMAT_Y410, "4:4:4", 10),
+            (DXGI_FORMAT_YUY2, "4:2:2", 8),
+        ] {
+            assert_eq!(decoded_surface_format(format), (Some(chroma), Some(depth)));
+        }
+        assert_eq!(decoded_surface_format(DXGI_FORMAT_UNKNOWN), (None, None));
     }
 
     #[test]

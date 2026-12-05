@@ -33,14 +33,7 @@ struct Control([u8; CONTROL_LEN]);
 /// receives no answer to anything. Wine is recognised by the export its
 /// `ntdll` carries and a Windows `ntdll` does not.
 pub(crate) fn offload_default() -> bool {
-    use lowlat_common::dynlib::Library;
-    type GetVersion = unsafe extern "C" fn() -> *const core::ffi::c_char;
-    let Some(ntdll) = Library::open_system(c"ntdll.dll") else {
-        return true;
-    };
-    // SAFETY: `wine_get_version` takes nothing and returns a static string;
-    // only whether it resolves is used, and it is never called.
-    let wine = unsafe { ntdll.symbol::<GetVersion>(c"wine_get_version") }.is_some();
+    let wine = super::compatibility::is_wine();
     if wine {
         lowlat_common::log_info!("net: running under Wine, segmentation offload off");
     }

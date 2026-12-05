@@ -123,6 +123,9 @@ mod viewport;
 mod wake_lock;
 #[cfg(windows)]
 mod window;
+#[cfg(windows)]
+#[path = "../crates/windows_compat.rs"]
+mod windows_compat;
 fn main() {
     #[cfg(windows)]
     native_core::main();

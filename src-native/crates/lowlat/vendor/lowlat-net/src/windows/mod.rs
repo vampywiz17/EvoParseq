@@ -11,6 +11,8 @@
 //! system call.
 
 mod addrs;
+#[path = "../../../../../windows_compat.rs"]
+mod compatibility;
 mod control;
 mod deadline;
 mod io;
