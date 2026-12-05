@@ -312,6 +312,7 @@ pub struct Reliable {
     highest: Option<u64>,
     serial: u64,
     packets: BTreeMap<u64, Vec<u8>>,
+    receive_buffers: crate::receive_buffers::ReceiveBuffers,
     ack_bitmap: u64,
     bandwidth: crate::bandwidth::Bandwidth,
     tx_next: u64,
@@ -435,6 +436,10 @@ impl Reliable {
             .filter(|(at, _)| now.saturating_duration_since(*at) < Duration::from_secs(10))
             .map(|(_, elapsed)| elapsed)
     }
+    /// Call after all synchronous sinks have consumed the borrowed messages.
+    pub(crate) fn recycle_received(&mut self, frames: Vec<Vec<u8>>) {
+        self.receive_buffers.recycle_batch(frames);
+    }
     #[cfg(test)]
     fn receive(&mut self, b: &[u8]) -> Result<Received> {
         self.receive_at(b, Instant::now())
@@ -541,7 +546,8 @@ impl Reliable {
         if !duplicate {
             ensure!(self.buffered + len <= MAX_FRAME, "Reassembly memory limit");
             self.buffered += len;
-            self.packets.insert(seq, b[..len].to_vec());
+            let fragment = self.receive_buffers.fragment(&b[..len]);
+            self.packets.insert(seq, fragment);
             if b[1] == 0 {
                 self.bandwidth.ordinary(seq, b.len(), now);
             }
@@ -551,18 +557,26 @@ impl Reliable {
                 self.frontier += 1;
             }
         }
-        let mut frames = Vec::new();
+        let mut frames = self.receive_buffers.take_batch();
         while let Some(first) = self.packets.get(&self.next) {
             let count = u16::from_le_bytes(first[2..4].try_into().unwrap()) as u64;
             if first[0] == 5 {
-                self.buffered -= self.packets.remove(&self.next).unwrap().len();
+                let part = self.packets.remove(&self.next).unwrap();
+                self.buffered -= part.len();
+                self.receive_buffers.recycle_fragment(part);
                 self.next += 1;
                 continue;
             }
             if self.frontier - self.next < count {
                 break;
             }
-            let mut frame = Vec::new();
+            let payload_bytes = self
+                .packets
+                .range(self.next..)
+                .take(count as usize)
+                .map(|(_, part)| part.len() - 14)
+                .sum();
+            let mut frame = self.receive_buffers.message(payload_bytes);
             for i in 0..count {
                 let part = self.packets.remove(&(self.next + i)).unwrap();
                 self.buffered -= part.len();
@@ -572,6 +586,7 @@ impl Reliable {
                     "Inconsistent fragment group"
                 );
                 frame.extend(&part[14..]);
+                self.receive_buffers.recycle_fragment(part);
             }
             self.bandwidth.complete_message(self.next, count);
             self.next += count;
@@ -749,6 +764,128 @@ fn wire_contracts() -> Result<()> {
         nal_types(&[0, 0, 0, 1, 0x67, 9, 0, 0, 1, 0x68]) == vec![7, 8],
         "NAL test"
     );
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn recycled_receive_storage_preserves_reordering_duplicates_and_exact_acks() -> Result<()> {
+    let mut sender = Reliable::default();
+    let mut reused = Reliable::default();
+    let mut cold = Reliable::default();
+    let at = Instant::now();
+    for (cycle, size) in [3000, 3, 5000, 20, 3000, 1, 5000].into_iter().enumerate() {
+        let body = vec![cycle as u8; size];
+        let packets = sender.frame(&body)?;
+        sender.transmitted(at);
+        let mut delivered = Vec::new();
+        // A duplicate arrives before the hole is filled, then all fragments
+        // arrive backwards. Compare every ACK against a receiver which never
+        // gets its delivered storage back, at the same receive timestamp.
+        for packet in std::iter::once(packets.last().unwrap()).chain(packets.iter().rev()) {
+            let (frames, ack) = reused.receive_at(packet, at)?;
+            let (reference, reference_ack) = cold.receive_at(packet, at)?;
+            assert_eq!(frames, reference);
+            assert_eq!(ack, reference_ack);
+            delivered.extend(frames.iter().cloned());
+            reused.recycle_received(frames);
+            if let Some(ack) = ack {
+                sender.receive_at(&ack, at)?;
+            }
+        }
+        assert_eq!(delivered, [body]);
+        assert_eq!(sender.pending().count(), 0);
+        assert_eq!(reused.buffered, 0);
+        assert!(reused.packets.is_empty());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn fragmented_messages_reuse_payload_capacity_after_warmup() -> Result<()> {
+    let mut sender = Reliable::default();
+    let mut receiver = Reliable::default();
+    let at = Instant::now();
+    let body = vec![17; 5000];
+    let mut warmed = None;
+    for _ in 0..50 {
+        let mut messages = 0;
+        for packet in sender.frame(&body)?.iter().rev() {
+            let (frames, ack) = receiver.receive_at(packet, at)?;
+            for frame in &frames {
+                assert_eq!(frame, &body);
+                messages += 1;
+            }
+            receiver.recycle_received(frames);
+            sender.receive_at(&ack.unwrap(), at)?;
+        }
+        assert_eq!(messages, 1);
+        let growths = receiver.receive_buffers.growths();
+        assert_eq!(growths, *warmed.get_or_insert(growths));
+    }
+    assert_eq!(warmed, Some((5, 1)));
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn held_frames_stay_owned_and_padding_storage_can_be_reused() -> Result<()> {
+    let mut sender = Reliable::default();
+    let mut receiver = Reliable::default();
+    let first = sender.frame(b"held message")?.remove(0);
+    let (held, _) = receiver.receive(&first)?;
+    let mut padding = sender.frame(b"padding")?.remove(0);
+    padding[0] = 5;
+    let (frames, _) = receiver.receive(&padding)?;
+    assert!(frames.is_empty());
+    receiver.recycle_received(frames);
+    let second = sender.frame(b"next")?.remove(0);
+    let (frames, _) = receiver.receive(&second)?;
+    assert_eq!(held, [b"held message".to_vec()]);
+    assert_eq!(frames, [b"next".to_vec()]);
+    assert_eq!(receiver.buffered, 0);
+    receiver.recycle_received(held);
+    receiver.recycle_received(frames);
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn malformed_fragments_cannot_reserve_messages_from_untrusted_counts() -> Result<()> {
+    let mut receiver = Reliable::default();
+    assert!(receiver.receive(&[1; 13]).is_err());
+    let mut packet = vec![1; u16::MAX as usize];
+    packet[1] = 0;
+    packet[2..4].copy_from_slice(&u16::MAX.to_le_bytes());
+    packet[4..12].copy_from_slice(&16384u64.to_le_bytes());
+    packet[12..14].copy_from_slice(&u16::MAX.to_le_bytes());
+    assert!(receiver.receive(&packet).is_err());
+    assert_eq!(receiver.receive_buffers.growths(), (0, 0));
+    let count = MAX_FRAME / packet.len();
+    for seq in 0..count {
+        packet[4..12].copy_from_slice(&(seq as u64).to_le_bytes());
+        let (frames, _) = receiver.receive(&packet)?;
+        assert!(frames.is_empty());
+        receiver.recycle_received(frames);
+    }
+    packet[4..12].copy_from_slice(&(count as u64).to_le_bytes());
+    assert!(receiver.receive(&packet).is_err());
+    assert_eq!(receiver.buffered, count * packet.len());
+    assert_eq!(receiver.receive_buffers.growths(), (count, 0));
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn inconsistent_fragment_groups_remain_rejected_with_recycled_storage() -> Result<()> {
+    let mut sender = Reliable::default();
+    let mut receiver = Reliable::default();
+    let mut packets = sender.frame(&vec![4; 2000])?;
+    packets[1][2..4].copy_from_slice(&1u16.to_le_bytes());
+    let (frames, _) = receiver.receive(&packets[1])?;
+    receiver.recycle_received(frames);
+    assert!(receiver.receive(&packets[0]).is_err());
     Ok(())
 }
 
