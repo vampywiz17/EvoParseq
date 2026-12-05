@@ -2,6 +2,92 @@
 
 ## Unreleased
 
+## v0.9.9-dev.4 — Phaze reliability and Linux HEVC 4:4:4 (2026-12-05)
+
+This development preview builds on **EvoParseq v0.9.9-dev.3**. It includes
+Windows x64, the distribution-signed Android TV APK and the experimental Linux
+x86_64 Flatpak. All three clients report **0.9.9-dev.4**.
+
+**This is a development preview. EvoParseq v0.9.8 remains the stable release.**
+
+### What's new and improved
+
+- **Phaze Automatic routing:** use the shared Automatic, Direct only and Force
+  TURN policies. Automatic can try configured TURN when direct candidate
+  probing fails, while explicit route choices remain respected. Android
+  lowlat retries remain limited to failures before session establishment, and
+  route telemetry stays unknown until peer authentication provides evidence.
+  [#37](https://github.com/vampywiz17/EvoParseq/pull/37) ·
+  [#45](https://github.com/vampywiz17/EvoParseq/pull/45)
+- **Phaze session recovery and input:** keep an authenticated peer session alive
+  through recoverable signaling interruptions, using bounded reconnect behavior
+  and the stock service's observed heartbeat timings. Preserve application
+  datagram boundaries for simultaneous mouse and keyboard events so separate
+  input messages are not rejoined by the DTLS sender.
+  [#52](https://github.com/vampywiz17/EvoParseq/pull/52) ·
+  [#54](https://github.com/vampywiz17/EvoParseq/pull/54)
+- **Linux HEVC 4:4:4:** add capability-gated Vulkan Video decoding for supported
+  HEVC 4:4:4 profiles across Parsec and Phaze sessions. Existing 4:2:0 support
+  remains available, and unsupported format combinations are rejected.
+  Presentation uses the existing GPU color-conversion pass; this is
+  GPU-resident processing, not the application's Zero copy mode.
+  [#48](https://github.com/vampywiz17/EvoParseq/pull/48)
+- **Session startup:** show a bounded animated EvoParseq logo while the first
+  video frame is pending on Windows, Linux and Android TV. The indicator ends
+  on the platform's first presentation/output event; this does not establish
+  physical display scanout.
+  [#47](https://github.com/vampywiz17/EvoParseq/pull/47)
+- **Lowlat wait precision:** request more precise native waits on Windows and
+  Linux/Android while preserving existing protocol deadlines and wake sources.
+  WebRTC and Phaze transport behavior is unchanged. No live latency improvement
+  is claimed.
+  [#49](https://github.com/vampywiz17/EvoParseq/pull/49)
+- **Phaze receive-buffer reuse:** retain bounded per-session idle buffers to
+  reduce repeated receive-side allocations; cache sizes and active reassembly
+  limits remain bounded. No measured performance gain is claimed.
+  [#55](https://github.com/vampywiz17/EvoParseq/pull/55)
+- **Dependency maintenance:** update the affected Curve25519/Dalek dependency
+  graphs to patched releases without changing protocol or cryptographic wire
+  behavior.
+  [#46](https://github.com/vampywiz17/EvoParseq/pull/46)
+- **Offline regression coverage:** expand synthetic video, Vulkan and Linux
+  desktop/Wayland fixture tests in CI. These tests use generated data and
+  isolated fixtures rather than real credentials, user profiles or live
+  streaming media.
+  [#50](https://github.com/vampywiz17/EvoParseq/pull/50) ·
+  [#58](https://github.com/vampywiz17/EvoParseq/pull/58)
+
+### Compatibility and validation
+
+The Linux HEVC 4:4:4 path depends on the host stream format and Vulkan Video
+capabilities of the selected GPU and driver. Hardware-dependent playback,
+refresh behavior and scheduling vary by device; CI does not establish live
+performance or physical scanout.
+
+### Compatibility and updating
+
+Windows requires Windows 11 x64 and Direct3D feature level 11.0+. Android TV
+requires Android 10 (API 29) or later on ARMv7 or ARM64. The Linux preview
+requires Wayland, PipeWire, Flatpak 1.15.6 or later and compatible Vulkan Video
+support. Platform, GPU and host capabilities vary; see README and the linked
+feature PRs for details.
+
+Windows: close the client and extract **EvoParseq-v0.9.9-dev.4-win64.zip**. The
+legacy **ParsecWebTurn-v0.9.9-dev.4-win64.zip** contains the same executable
+under its previous name. The ZIPs exclude user settings.
+
+Android TV: install **EvoParseq-TV.apk** or select the prerelease channel in
+Settings > Updates. The APK uses the existing distribution signing identity.
+
+Linux: install **EvoParseq-Linux-v0.9.9-dev.4-x86_64.flatpak**. The application ID
+and settings directory remain the same.
+
+Verify downloads with **SHA256SUMS.txt**.
+
+Changes since the previous dev release:
+https://github.com/vampywiz17/EvoParseq/compare/v0.9.9-dev.3...v0.9.9-dev.4
+
+
 ## v0.9.9-dev.3 — Phaze multi-display and refresh-rate fixes (2026-11-27)
 
 This development preview builds on **EvoParseq v0.9.9-dev.2**. It includes
