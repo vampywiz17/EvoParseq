@@ -471,3 +471,169 @@ fn evoparseq_contract_present_modes_and_surface_color_spaces_do_not_get_reinterp
         );
     }
 }
+
+#[test]
+fn evoparseq_contract_required_extensions_follow_core_promotions_and_requested_features() {
+    fn extension(name: &CStr) -> vk::ExtensionProperties {
+        let mut out = vk::ExtensionProperties::default();
+        for (dst, src) in out.extension_name.iter_mut().zip(name.to_bytes_with_nul()) {
+            *dst = *src as core::ffi::c_char;
+        }
+        out.spec_version = 1;
+        out
+    }
+    let optional = [
+        khr::maintenance2::NAME,
+        khr::maintenance3::NAME,
+        khr::image_format_list::NAME,
+        khr::driver_properties::NAME,
+        khr::timeline_semaphore::NAME,
+        khr::shader_float16_int8::NAME,
+        ext::image_robustness::NAME,
+        khr::shader_integer_dot_product::NAME,
+        khr::swapchain_mutable_format::NAME,
+        ext::robustness2::NAME,
+        khr::external_memory_fd::NAME,
+        ext::external_memory_dma_buf::NAME,
+        ext::memory_budget::NAME,
+    ];
+    for api in [
+        vk::API_VERSION_1_0,
+        vk::API_VERSION_1_1,
+        vk::API_VERSION_1_2,
+        vk::API_VERSION_1_3,
+    ] {
+        let props = PhysicalDeviceProperties {
+            device_api_version: api,
+            supported_extensions: optional.iter().map(|name| extension(name)).collect(),
+            ..Default::default()
+        };
+        let plain = props.get_required_extensions(wgt::Features::empty());
+        assert!(plain.contains(&khr::swapchain::NAME));
+        assert_eq!(
+            plain.contains(&khr::maintenance1::NAME),
+            api < vk::API_VERSION_1_1
+        );
+        assert_eq!(
+            plain.contains(&khr::timeline_semaphore::NAME),
+            api < vk::API_VERSION_1_2
+        );
+        assert_eq!(
+            plain.contains(&ext::image_robustness::NAME),
+            api < vk::API_VERSION_1_3
+        );
+        assert!(!plain.contains(&khr::ray_query::NAME));
+        assert!(!plain.contains(&ext::mesh_shader::NAME));
+        assert!(plain.contains(&khr::external_memory_fd::NAME));
+        let selected = props.get_required_extensions(wgt::Features::all());
+        for name in [
+            khr::deferred_host_operations::NAME,
+            khr::acceleration_structure::NAME,
+            khr::buffer_device_address::NAME,
+            khr::ray_query::NAME,
+            ext::mesh_shader::NAME,
+            ext::conservative_rasterization::NAME,
+        ] {
+            assert!(selected.contains(&name));
+        }
+        assert_eq!(
+            selected.contains(&ext::descriptor_indexing::NAME),
+            api < vk::API_VERSION_1_2
+        );
+        assert_eq!(
+            selected.contains(&khr::spirv_1_4::NAME),
+            api < vk::API_VERSION_1_2
+        );
+        assert_eq!(
+            selected.contains(&khr::maintenance4::NAME),
+            api < vk::API_VERSION_1_3
+        );
+        assert!(!props.supports_extension(c"VK_NOT_A_REAL_EXTENSION"));
+    }
+    let props = PhysicalDeviceProperties {
+        device_api_version: vk::API_VERSION_1_3,
+        ..Default::default()
+    };
+    assert!(!props
+        .get_required_extensions(wgt::Features::empty())
+        .contains(&ext::memory_budget::NAME));
+}
+
+#[test]
+fn evoparseq_contract_device_limits_bound_arrays_workgroups_and_mapping_alignment() {
+    let raw = vk::PhysicalDeviceLimits::default()
+        .max_image_dimension2_d(8192)
+        .max_image_array_layers(256)
+        .max_bound_descriptor_sets(u32::MAX)
+        .max_vertex_input_bindings(u32::MAX)
+        .max_uniform_buffer_range(u32::MAX)
+        .max_storage_buffer_range(u32::MAX)
+        .max_compute_work_group_count([128, 64, 256])
+        .max_compute_work_group_size([256, 128, 64])
+        .max_vertex_output_components(96)
+        .max_fragment_input_components(64)
+        .optimal_buffer_copy_offset_alignment(4)
+        .optimal_buffer_copy_row_pitch_alignment(256);
+    let mut props = PhysicalDeviceProperties {
+        properties: vk::PhysicalDeviceProperties {
+            limits: raw,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let minimal = props.to_wgpu_limits();
+    assert_eq!(minimal.max_texture_dimension_2d, 8192);
+    assert_eq!(minimal.max_texture_array_layers, 256);
+    assert_eq!(minimal.max_compute_workgroups_per_dimension, 64);
+    assert_eq!(minimal.max_compute_workgroup_size_x, 256);
+    assert_eq!(minimal.max_inter_stage_shader_components, 64);
+    assert_eq!(minimal.max_bind_groups, crate::MAX_BIND_GROUPS as u32);
+    assert_eq!(minimal.max_vertex_buffers, crate::MAX_VERTEX_BUFFERS as u32);
+    assert_eq!(minimal.max_binding_array_elements_per_shader_stage, 0);
+    assert_eq!(minimal.max_task_workgroups_per_dimension, 0);
+    assert_eq!(minimal.max_buffer_size, i32::MAX as u64);
+    props.properties.vendor_id = crate::auxil::db::nvidia::VENDOR;
+    assert_eq!(props.to_wgpu_limits().max_buffer_size, 1u64 << 52);
+    props.descriptor_indexing = Some(
+        vk::PhysicalDeviceDescriptorIndexingPropertiesEXT::default()
+            .max_descriptor_set_update_after_bind_sampled_images(40)
+            .max_descriptor_set_update_after_bind_storage_images(30)
+            .max_descriptor_set_update_after_bind_storage_buffers(20)
+            .max_per_stage_descriptor_update_after_bind_sampled_images(10)
+            .max_per_stage_descriptor_update_after_bind_storage_images(8)
+            .max_per_stage_descriptor_update_after_bind_storage_buffers(6)
+            .max_descriptor_set_update_after_bind_samplers(12)
+            .max_per_stage_descriptor_update_after_bind_samplers(5),
+    );
+    props.mesh_shader = Some(
+        vk::PhysicalDeviceMeshShaderPropertiesEXT::default()
+            .max_task_work_group_count([9, 7, 8])
+            .max_task_work_group_total_count(63)
+            .max_mesh_multiview_view_count(2)
+            .max_mesh_output_layers(4),
+    );
+    props.acceleration_structure = Some(
+        vk::PhysicalDeviceAccelerationStructurePropertiesKHR::default()
+            .max_geometry_count(16)
+            .max_primitive_count(32)
+            .max_instance_count(64)
+            .min_acceleration_structure_scratch_offset_alignment(256),
+    );
+    props.robustness2 = Some(
+        vk::PhysicalDeviceRobustness2PropertiesEXT::default()
+            .robust_uniform_buffer_access_size_alignment(16),
+    );
+    let rich = props.to_wgpu_limits();
+    assert_eq!(rich.max_binding_array_elements_per_shader_stage, 6);
+    assert_eq!(rich.max_binding_array_sampler_elements_per_shader_stage, 5);
+    assert_eq!(rich.max_task_workgroups_per_dimension, 7);
+    assert_eq!(rich.max_blas_geometry_count, 16);
+    assert_eq!(rich.max_tlas_instance_count, 64);
+    let precise = props.to_hal_alignments(false);
+    let robust = props.to_hal_alignments(true);
+    assert_eq!(precise.uniform_bounds_check_alignment.get(), 1);
+    assert_eq!(robust.uniform_bounds_check_alignment.get(), 16);
+    assert_eq!(robust.buffer_copy_offset.get(), 4);
+    assert_eq!(robust.buffer_copy_pitch.get(), 256);
+    assert_eq!(robust.ray_tracing_scratch_buffer_alignment, 256);
+}
