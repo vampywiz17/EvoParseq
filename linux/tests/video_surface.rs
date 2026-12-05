@@ -22,7 +22,6 @@ struct Fixture {
     graphics: Option<Graphics>,
     frames: usize,
     resized: bool,
-    resize_requested: bool,
     attempts: usize,
 }
 impl ApplicationHandler for Fixture {
@@ -95,7 +94,6 @@ impl ApplicationHandler for Fixture {
         match event {
             WindowEvent::Resized(size) if size.width > 0 && size.height > 0 => {
                 if (size.width, size.height) != (g.config.width, g.config.height) {
-                    self.resized |= self.resize_requested;
                     g.config.width = size.width;
                     g.config.height = size.height;
                     g.surface.configure(&g.device, &g.config);
@@ -106,7 +104,9 @@ impl ApplicationHandler for Fixture {
                 self.attempts += 1;
                 assert!(
                     self.attempts <= 24,
-                    "surface never recovered after reconfiguration"
+                    "surface did not complete resize/presentation: frames={}, resized={}",
+                    self.frames,
+                    self.resized
                 );
                 let frame = match g.surface.get_current_texture() {
                     Ok(frame) => frame,
@@ -120,6 +120,7 @@ impl ApplicationHandler for Fixture {
                 assert_eq!(frame.texture.width(), g.config.width);
                 assert_eq!(frame.texture.height(), g.config.height);
                 assert_eq!(frame.texture.format(), g.config.format);
+                self.resized |= (frame.texture.width(), frame.texture.height()) == (480, 270);
                 let view = frame.texture.create_view(&Default::default());
                 let mut encoder = g.device.create_command_encoder(&Default::default());
                 {
@@ -154,10 +155,11 @@ impl ApplicationHandler for Fixture {
                 drop(view);
                 self.frames += 1;
                 if self.frames == 1 {
-                    self.resize_requested = true;
-                    let _ = g
-                        .window
-                        .request_inner_size(winit::dpi::PhysicalSize::new(480, 270));
+                    // Wayland compositor window-size requests are advisory. Verify
+                    // the explicit Vulkan swapchain extent contract instead.
+                    g.config.width = 480;
+                    g.config.height = 270;
+                    g.surface.configure(&g.device, &g.config);
                 }
                 if self.frames >= 6 && self.resized {
                     events.exit();
