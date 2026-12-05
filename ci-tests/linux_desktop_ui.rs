@@ -83,7 +83,7 @@ fn render(app: &mut Desktop, ctx: &egui::Context) -> Vec<String> {
             app.menu_bar(ctx);
             egui::CentralPanel::default().show(ctx, |ui| {
                 if app.ui_state.stats {
-                    app.stats_contents(ui);
+                    app.statistics_contents(ui);
                 } else {
                     app.settings(ui);
                 }
