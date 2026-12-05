@@ -1,6 +1,13 @@
 name: Host adapter ARMv7 benchmark
 on:
   workflow_dispatch:
+  pull_request:
+    branches: [dev]
+    paths:
+      - .github/workflows/host-interop-armv7-benchmark.yml
+      - ci-tests/host-interop-armv7/**
+      - android-tv/native/patches/purecrypto-*.patch
+      - android-tv/native/Cargo.toml
 permissions:
   contents: read
 jobs:
@@ -34,3 +41,14 @@ jobs:
           cargo build --locked --release --target armv7-unknown-linux-gnueabihf --features patched
           echo "DTLS with RustCrypto AES-GCM" | tee -a "$GITHUB_STEP_SUMMARY"
           qemu-arm -cpu cortex-a7 -L /usr/arm-linux-gnueabihf target/armv7-unknown-linux-gnueabihf/release/evoparseq-host-interop-armv7 | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Compare Android optimization profiles with identical authenticated fixtures
+        env:
+          CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_LINKER: arm-linux-gnueabihf-gcc
+        working-directory: ci-tests/host-interop-armv7
+        run: |
+          set -euo pipefail
+          for profile in android-size android-speed; do
+            cargo build --locked --profile "$profile" --target armv7-unknown-linux-gnueabihf --features patched
+            echo "Android $profile (emulated Cortex-A7, not a device throughput claim)" | tee -a "$GITHUB_STEP_SUMMARY"
+            qemu-arm -cpu cortex-a7 -L /usr/arm-linux-gnueabihf "target/armv7-unknown-linux-gnueabihf/$profile/evoparseq-host-interop-armv7" | tee -a "$GITHUB_STEP_SUMMARY"
+          done

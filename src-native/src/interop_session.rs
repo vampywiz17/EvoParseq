@@ -711,3 +711,124 @@ pub fn log_display_refresh(event: &evoparseq_host_interop::display_refresh::Diag
 pub fn log_network_event(event: &evoparseq_host_interop::NetworkEvent) {
     crate::event_log::record("INFO", "phaze_network", serde_json::json!(event));
 }
+
+// The Android adapter currently supplies these playback observations. Keep the
+// OS-free sampling and safe field selection here, tested on desktop CI too.
+#[cfg(any(target_os = "android", test))]
+pub mod playback_diagnostics {
+    use serde_json::{json, Value};
+    use std::time::{Duration, Instant};
+
+    #[derive(Default)]
+    pub struct Sampler {
+        last: Option<Instant>,
+    }
+    impl Sampler {
+        pub fn due(&mut self, now: Instant, enabled: bool) -> bool {
+            if !enabled
+                || self.last.is_some_and(|last| {
+                    now.saturating_duration_since(last) < Duration::from_secs(2)
+                })
+            {
+                return false;
+            }
+            self.last = Some(now);
+            true
+        }
+    }
+
+    /// Whitelist existing observations; never export the raw status/error object.
+    /// Surface release is not proof of compositor presentation or scanout.
+    pub fn fields(
+        status: &Value,
+        queue: &crate::video_output::Snapshot,
+        release_fps: f64,
+        payload_mbps: Option<f64>,
+    ) -> Value {
+        let video = &status["video"];
+        let network = &status["network"];
+        let text = |value: &Value| value.as_str().filter(|s| s.len() <= 128).map(str::to_owned);
+        let positive = |value: &Value| value.as_u64().filter(|v| *v > 0);
+        let wait = &queue.local_timing.compressed_wait;
+        json!({
+            "schema_version":1,
+            "received_mbps": network["received_mbps"].as_f64(),
+            "video_payload_mbps":payload_mbps,
+            "rtt_ms":network["rtt_ms"].as_f64(),
+            "surface_release_fps":release_fps,
+            "surface_output_releases":video["submitted"].as_u64(),
+            "surface_output_skips":video["skipped"].as_u64(),
+            "decoder":text(&video["decoder"]), "codec":text(&video["codec"]),
+            "observed_stage":text(&video["stage"]),
+            "width":positive(&video["width"]), "height":positive(&video["height"]),
+            "bit_depth":positive(&video["depth"]),
+            "compressed_units_accepted":queue.frames_queued,
+            "compressed_units_dropped":queue.frames_dropped,
+            "queue_depth":queue.queue_depth, "queue_peak_depth":queue.queue_peak_depth,
+            "queue_bytes":queue.queue_bytes,
+            "waiting_for_idr":queue.waiting_for_idr, "recovering":queue.recovering,
+            "queue_wait_samples":wait.count,
+            "queue_wait_latest_ms":(wait.count>0).then_some(wait.latest_ms),
+            "queue_wait_peak_ms":(wait.count>0).then_some(wait.peak_ms),
+        })
+    }
+
+    #[test]
+    fn sampling_is_opt_in_bounded_and_does_not_burst_after_pauses() {
+        let now = Instant::now();
+        let mut sampler = Sampler::default();
+        assert!(!sampler.due(now, false));
+        assert!(sampler.due(now, true));
+        assert!(!sampler.due(now + Duration::from_millis(1999), true));
+        assert!(sampler.due(now + Duration::from_secs(2), true));
+        assert!(!sampler.due(now, false));
+        assert!(!sampler.due(now, true));
+        assert!(sampler.due(now + Duration::from_secs(100), true));
+        assert!(!sampler.due(now + Duration::from_secs(100), true));
+    }
+
+    #[test]
+    fn only_observed_playback_fields_are_exported_without_error_or_credentials() {
+        let status = json!({"video":{"submitted":120,"skipped":2,"width":1920,"height":1080,"depth":8,
+            "codec":"H.264","decoder":"fixture.decoder","stage":"waiting for input buffer", "error":"private error"},
+            "network":{"received_mbps":30.0,"rtt_ms":2.0,"token":"private token"},"secret":"private"});
+        let mut queue = crate::video_output::Snapshot {
+            frames_queued: 125,
+            frames_dropped: 3,
+            queue_depth: 2,
+            queue_peak_depth: 5,
+            queue_bytes: 2000,
+            ..Default::default()
+        };
+        let initial = fields(&status, &queue, 60.0, Some(29.0));
+        assert!(initial["queue_wait_latest_ms"].is_null());
+        queue
+            .local_timing
+            .compressed_wait
+            .record(Duration::from_millis(7));
+        let measured = fields(&status, &queue, 60.0, Some(29.0));
+        assert_eq!(measured["surface_output_releases"], 120);
+        assert_eq!(measured["surface_output_skips"], 2);
+        assert_eq!(measured["queue_wait_latest_ms"], 7.0);
+        assert_eq!(measured["queue_wait_peak_ms"], 7.0);
+        assert_eq!(measured["compressed_units_dropped"], 3);
+        assert_eq!(measured["video_payload_mbps"], 29.0);
+        assert!(!measured.to_string().contains("private"));
+        let missing = fields(
+            &json!({"video":{"width":0,"decoder":"x".repeat(129)}}),
+            &Default::default(),
+            0.0,
+            None,
+        );
+        for field in [
+            "decoder",
+            "width",
+            "height",
+            "bit_depth",
+            "rtt_ms",
+            "video_payload_mbps",
+        ] {
+            assert!(missing[field].is_null());
+        }
+    }
+}

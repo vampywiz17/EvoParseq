@@ -32,3 +32,6 @@ symphonia-core = { version = "=0.6.1", default-features = false }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util"] }
+
+[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
+libc = "0.2"

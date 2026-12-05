@@ -212,6 +212,7 @@ jobs:
           cargo llvm-cov --locked --manifest-path linux/Cargo.toml --target x86_64-unknown-linux-gnu --dep-coverage wgpu-hal --no-report --test video_contract -- --test-threads=1
           cargo llvm-cov --locked --manifest-path linux/Cargo.toml --target x86_64-unknown-linux-gnu --dep-coverage wgpu-hal --no-report --test video_planes -- --ignored --test-threads=1
           mkdir -p coverage
+          cargo llvm-cov --locked --manifest-path src-native/crates/host-interop/Cargo.toml --target x86_64-unknown-linux-gnu --lcov --output-path coverage/host-linux-raw.info -- --test-threads=1
           # A #[path = "../src/..."] production module in an integration test
           # must not be discarded by the tool's default /tests/ path filter.
           cargo llvm-cov report --manifest-path linux/Cargo.toml --target x86_64-unknown-linux-gnu --no-default-ignore-filename-regex --lcov --output-path coverage/linux-raw.info
@@ -233,6 +234,14 @@ jobs:
                   lines.append(line)
                   if line.startswith('DA:') and int(line.split(',')[1]) > 0:
                       executed.add(current)
+          for line in Path('coverage/host-linux-raw.info').read_text().splitlines():
+              if line.startswith('SF:'):
+                  path = Path(line[3:]).resolve()
+                  keep = path.is_relative_to(root)
+                  if keep:
+                      line = 'SF:' + path.relative_to(root).as_posix()
+              if keep:
+                  lines.append(line)
           assert any(line.startswith('SF:linux/src/') for line in lines), 'Missing measured Linux coverage'
           required = {'linux/src/video_planes.rs', 'linux/src/video_vulkan/hevc_parameters.rs', 'src-native/src/video_format.rs'}
           assert required <= executed, f'Missing executed production-module coverage: {required - executed}'

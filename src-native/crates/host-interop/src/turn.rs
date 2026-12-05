@@ -55,9 +55,11 @@ impl Io {
         }
         Ok(())
     }
-    async fn receive(&self, bytes: &mut [u8]) -> io::Result<usize> {
+    async fn receive(&self, bytes: &mut [u8]) -> io::Result<(usize, crate::ReceiveTime)> {
         match self {
-            Self::Udp(socket) => socket.recv(bytes).await,
+            Self::Udp(socket) => crate::datagram::receive_udp(socket, bytes)
+                .await
+                .map(|(n, _, time)| (n, time)),
             Self::Stream { reader, .. } => {
                 // One dedicated reader owns complete frames. Cancellation only
                 // occurs when the carrier is destroyed, never between timer ticks.
@@ -77,7 +79,7 @@ impl Io {
                     let mut pad = [0; 3];
                     reader.read_exact(&mut pad[..(4 - n % 4) % 4]).await?;
                 }
-                Ok(n)
+                Ok((n, crate::ReceiveTime::application(Instant::now())))
             }
         }
     }
@@ -122,7 +124,7 @@ impl std::fmt::Display for Refused {
     }
 }
 impl std::error::Error for Refused {}
-type Packet = (Vec<u8>, SocketAddr);
+type Packet = (Vec<u8>, SocketAddr, crate::ReceiveTime);
 struct Inner {
     io: Io,
     reliable: bool,
@@ -349,6 +351,7 @@ impl Relay {
         ensure!(!addresses.is_empty(), "TURN server has no IPv4 endpoint");
         let io = if carrier == Carrier::Udp {
             let socket = UdpSocket::bind("0.0.0.0:0").await?;
+            crate::datagram::enable_receive_time(&socket);
             socket.connect(addresses[0]).await?;
             Io::Udp(socket)
         } else {
@@ -403,7 +406,7 @@ impl Relay {
             let mut buffer = vec![0; 65556];
             let mut closed = receiver.failed.subscribe();
             loop {
-                let count = tokio::select! {_=closed.changed()=>break,result=receiver.io.receive(&mut buffer)=>match result{Ok(n)=>n,Err(_)=>{receiver.failed.send_replace(true);break;}}};
+                let (count, time) = tokio::select! {_=closed.changed()=>break,result=receiver.io.receive(&mut buffer)=>match result{Ok(n)=>n,Err(_)=>{receiver.failed.send_replace(true);break;}}};
                 let Ok(message) = wire::parse(&buffer[..count]) else {
                     continue;
                 };
@@ -419,7 +422,7 @@ impl Relay {
                         }
                     }
                     Inbound::Indication { peer, data } => {
-                        let _ = tx.try_send((data.to_vec(), peer));
+                        let _ = tx.try_send((data.to_vec(), peer, time));
                     }
                     _ => {} // No ChannelBind is used: unregistered channels are not admitted.
                 }
@@ -530,12 +533,20 @@ impl crate::Datagram for &Relay {
         Ok(data.len())
     }
     async fn recv_from(&self, data: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+        self.recv_from_timed(data)
+            .await
+            .map(|(n, peer, _)| (n, peer))
+    }
+    async fn recv_from_timed(
+        &self,
+        data: &mut [u8],
+    ) -> io::Result<(usize, SocketAddr, crate::ReceiveTime)> {
         let mut closed = self.inner.failed.subscribe();
         if *closed.borrow() {
             return Err(io::Error::other("TURN allocation lost"));
         }
         let mut packets = self.packets.lock().await;
-        let (packet, peer) = loop {
+        let (packet, peer, time) = loop {
             let expires = self
                 .inner
                 .expires
@@ -556,6 +567,76 @@ impl crate::Datagram for &Relay {
             return Err(io::Error::other("TURN receive buffer too small"));
         }
         data[..packet.len()].copy_from_slice(&packet);
-        Ok((packet.len(), peer))
+        Ok((packet.len(), peer, time))
+    }
+}
+
+#[cfg(test)]
+mod timing_tests {
+    use super::*;
+    use crate::Datagram;
+
+    #[tokio::test]
+    async fn relay_queue_keeps_original_arrival_instead_of_dequeue_time() -> Result<()> {
+        let socket = UdpSocket::bind("127.0.0.1:0").await?;
+        let (tx, rx) = mpsc::channel(64);
+        let relay = Relay {
+            address: socket.local_addr()?,
+            inner: Arc::new(Inner {
+                io: Io::Udp(socket),
+                reliable: false,
+                credentials: Mutex::new(Credentials {
+                    username: Zeroizing::new(String::new()),
+                    password: Zeroizing::new(String::new()),
+                    realm: Vec::new(),
+                    nonce: Vec::new(),
+                    key: None,
+                }),
+                control: AsyncMutex::new(()),
+                pending: Mutex::new(BTreeMap::new()),
+                permissions: Mutex::new(BTreeMap::new()),
+                denied: Mutex::new(BTreeMap::new()),
+                failed: watch::channel(false).0,
+                expires: Mutex::new(Some(Instant::now() + Duration::from_secs(60))),
+            }),
+            packets: AsyncMutex::new(rx),
+            tasks: Vec::new(),
+        };
+        let arrival = crate::ReceiveTime {
+            application: Instant::now() - Duration::from_millis(100),
+            kernel_ns: Some(1234),
+        };
+        tx.send((b"payload".to_vec(), relay.address, arrival))
+            .await?;
+        let mut bytes = [0; 32];
+        let (n, peer, time) = (&relay).recv_from_timed(&mut bytes).await?;
+        assert_eq!(&bytes[..n], b"payload");
+        assert_eq!(peer, relay.address);
+        assert_eq!(time.application, arrival.application);
+        assert_eq!(time.kernel_ns, Some(1234));
+        tx.send((b"plain".to_vec(), peer, arrival)).await?;
+        assert_eq!((&relay).recv_from(&mut bytes).await?, (5, peer));
+        relay.inner.failed.send_replace(true);
+        assert!((&relay).recv_from_timed(&mut bytes).await.is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stream_timestamp_is_taken_after_a_complete_frame() -> Result<()> {
+        let (client, mut server) = tokio::io::duplex(128);
+        let (reader, writer) = tokio::io::split(Box::new(client) as StreamIo);
+        let io = Io::Stream {
+            reader: AsyncMutex::new(reader),
+            writer: AsyncMutex::new(writer),
+        };
+        // A ChannelData frame with one byte and its required padding.
+        server.write_all(&[0x40, 1, 0, 1, 42, 0, 0, 0]).await?;
+        let before = Instant::now();
+        let mut bytes = [0; 32];
+        let (n, time) = io.receive(&mut bytes).await?;
+        assert_eq!(&bytes[..n], &[0x40, 1, 0, 1, 42]);
+        assert!(time.application >= before);
+        assert!(time.kernel_ns.is_none());
+        Ok(())
     }
 }
