@@ -61,6 +61,11 @@ lto = "thin"
 codegen-units = 1
 opt-level = "s"
 
+# The DTLS hot path must retain speed optimization as well as its AEAD crates.
+# Isolated ARMv7 profiles measure this override separately from buffer reuse.
+[profile.release.package.purecrypto]
+opt-level = 3
+
 [profile.release.package."aes:0.8.4"]
 opt-level = 3
 

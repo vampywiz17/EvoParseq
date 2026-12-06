@@ -321,6 +321,7 @@ pub struct Reliable {
     buffered: usize,
     input_packets: u64,
     input_retries: u64,
+    receive_counts: Option<crate::receive_progress::FragmentCounts>,
 }
 struct Pending {
     bytes: Vec<u8>,
@@ -341,6 +342,26 @@ pub struct InputDelivery {
 const RETRY_INTERVAL: Duration = Duration::from_millis(250);
 const MAX_RETRIES: u8 = 20;
 impl Reliable {
+    pub(crate) fn receive_diagnostics(&mut self, enabled: bool) {
+        if enabled {
+            self.receive_counts.get_or_insert_with(Default::default);
+        } else {
+            self.receive_counts = None;
+        }
+    }
+    pub(crate) fn take_receive_progress(
+        &mut self,
+    ) -> (crate::receive_progress::FragmentCounts, usize, u64) {
+        let counts = self
+            .receive_counts
+            .as_mut()
+            .map(std::mem::take)
+            .unwrap_or_default();
+        let span = self.highest.map_or(0, |highest| {
+            highest.saturating_add(1).saturating_sub(self.frontier)
+        });
+        (counts, self.packets.len(), span)
+    }
     pub fn fits(&self, len: usize, limit: usize) -> bool {
         self.outgoing.len() + len.div_ceil(1170) <= limit
     }
@@ -444,7 +465,19 @@ impl Reliable {
     fn receive(&mut self, b: &[u8]) -> Result<Received> {
         self.receive_at(b, Instant::now())
     }
+    pub(crate) fn bandwidth_event(&mut self) -> Option<crate::NetworkEvent> {
+        self.bandwidth.take_event()
+    }
+
     pub(crate) fn receive_at(&mut self, b: &[u8], now: Instant) -> Result<Received> {
+        self.receive_timed(b, now, crate::ReceiveTime::application(now))
+    }
+    pub(crate) fn receive_timed(
+        &mut self,
+        b: &[u8],
+        now: Instant,
+        arrival: crate::ReceiveTime,
+    ) -> Result<Received> {
         if b.is_empty() {
             bail!("Empty reliable packet")
         }
@@ -504,7 +537,7 @@ impl Reliable {
         }
         if b[0] == 6 {
             let ack = if let Some(highest) = self.highest {
-                self.bandwidth.probe(b, highest, now);
+                self.bandwidth.probe(b, highest, arrival);
                 self.bandwidth
                     .take_feedback()
                     .and_then(|sample| self.ack(Some(sample)))
@@ -543,13 +576,19 @@ impl Reliable {
             }
         }
         let duplicate = seq < self.next || self.packets.contains_key(&seq);
+        if let Some(counts) = &mut self.receive_counts {
+            counts.received += 1;
+            counts.retry_marked += u64::from(b[1] != 0);
+            counts.duplicates += u64::from(duplicate);
+            counts.reordered += u64::from(!duplicate && seq < anchor);
+        }
         if !duplicate {
             ensure!(self.buffered + len <= MAX_FRAME, "Reassembly memory limit");
             self.buffered += len;
             let fragment = self.receive_buffers.fragment(&b[..len]);
             self.packets.insert(seq, fragment);
             if b[1] == 0 {
-                self.bandwidth.ordinary(seq, b.len(), now);
+                self.bandwidth.ordinary(seq, b.len(), arrival);
             }
         }
         if seq == self.frontier {
@@ -927,6 +966,82 @@ fn receive_frontier_releases_buffered_frames_and_keeps_ack_window() -> Result<()
         &ack.unwrap()[10..],
         &[4u64, 68, 3].map(u64::to_le_bytes).concat()
     );
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn feedback_uses_receive_time_without_changing_ack_frontier_or_rtt() -> Result<()> {
+    let start = Instant::now();
+    let mut sender = Reliable::default();
+    let mut receiver = Reliable::default();
+    let packets = sender.frame(&vec![9; 1170 * 20])?;
+    for (index, packet) in packets.iter().enumerate() {
+        let application = start + Duration::from_micros(index as u64 * 800);
+        let time = crate::ReceiveTime {
+            application,
+            kernel_ns: Some(1_000_000_000 + index as u64 * 300_000),
+        };
+        let (_, ack) = receiver.receive_timed(packet, application, time)?;
+        let ack = ack.unwrap();
+        if index + 1 == packets.len() {
+            let (low, high) = ack_bandwidth(&ack).unwrap();
+            assert!((low - packet.len() as f64 / 0.0003).abs() < 0.001);
+            assert_eq!(low, high);
+            assert_eq!(ack[0], 4);
+            assert!(matches!(
+                receiver.bandwidth_event(),
+                Some(crate::NetworkEvent::BandwidthFeedback {
+                    timing: "kernel_software",
+                    ..
+                })
+            ));
+            assert!(receiver.bandwidth_event().is_none());
+        } else {
+            assert_eq!(ack[0], 3);
+        }
+    }
+    assert_eq!(receiver.next, packets.len() as u64);
+    assert!(receiver.rtt(start + Duration::from_secs(1)).is_none());
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn receive_diagnostics_observe_retries_without_changing_frames_or_acknowledgments() -> Result<()> {
+    let packets = Reliable::default().frame(&vec![9; 2341])?;
+    assert_eq!(packets.len(), 3);
+    let mut baseline = Reliable::default();
+    let mut observed = Reliable::default();
+    observed.receive_diagnostics(false);
+    observed.receive_diagnostics(true);
+    assert_eq!(
+        observed.receive(&packets[1])?,
+        baseline.receive(&packets[1])?
+    );
+    observed.receive_diagnostics(true); // polling opt-in does not discard counts
+    let (counts, buffered, span) = observed.take_receive_progress();
+    assert_eq!((counts.received, buffered, span), (1, 1, 2));
+    let mut retried = packets[1].clone();
+    retried[1] = 1;
+    for packet in [&retried, &packets[0], &packets[2]] {
+        assert_eq!(observed.receive(packet)?, baseline.receive(packet)?);
+    }
+    let (counts, buffered, span) = observed.take_receive_progress();
+    assert_eq!(
+        (
+            counts.received,
+            counts.retry_marked,
+            counts.duplicates,
+            counts.reordered
+        ),
+        (3, 1, 1, 1)
+    );
+    assert_eq!((buffered, span), (0, 0));
+    assert_eq!(observed.take_receive_progress().0.received, 0);
+    observed.receive_diagnostics(false);
+    assert_eq!(observed.receive(&retried)?, baseline.receive(&retried)?);
+    assert_eq!(observed.take_receive_progress().0.received, 0);
     Ok(())
 }
 

@@ -46,6 +46,7 @@ pub fn run(request: Request, stop: &AtomicBool, status: &Mutex<Value>) -> Result
             received: 0,
             video_payload_bytes: 0,
             frames: 0,
+            playback_log: Default::default(),
         },
         config,
         pcm,
@@ -87,6 +88,7 @@ struct Adapter<'a> {
     received: u64,
     video_payload_bytes: u64,
     frames: u64,
+    playback_log: crate::interop_session::playback_diagnostics::Sampler,
 }
 
 impl interop_client::Platform for Adapter<'_> {
@@ -168,12 +170,22 @@ impl interop_client::Platform for Adapter<'_> {
             if let Some(mbps) = payload_mbps {
                 overlay["video_payload_rate"] = format!("{mbps:.1} Mbit/s video").into();
             }
-            *self.status.lock().unwrap_or_else(|e| e.into_inner()) = json!({
+            let snapshot = json!({
                 "state": if video.submitted > 0 { "Streaming" } else { "Connecting…" },
                 "ended": false, "video": video, "audio": self.receiver.snapshot(),
                 "audio_output": self.audio.snapshot(), "overlay": overlay,
                 "network": {"transport":"Phaze","carrier":state.routing.carrier(),"route":state.routing.route(),"rtt_ms":rtt,"received_mbps":rate,"received_bytes":[state.received],"sent_bytes":[state.sent]},
             });
+            if self.playback_log.due(now, crate::event_log::enabled()) {
+                let details = crate::interop_session::playback_diagnostics::fields(
+                    &snapshot,
+                    &self.video.queue_diagnostic(),
+                    fps,
+                    payload_mbps,
+                );
+                crate::event_log::record("INFO", "phaze_playback", details);
+            }
+            *self.status.lock().unwrap_or_else(|e| e.into_inner()) = snapshot;
             self.sampled = now;
             self.received = state.received;
             self.video_payload_bytes = payload_bytes.unwrap_or(0);

@@ -407,6 +407,9 @@ impl evoparseq_host_interop::Sink for View {
     fn network_event(&mut self, event: &evoparseq_host_interop::NetworkEvent) {
         crate::interop_session::log_network_event(event);
     }
+    fn network_diagnostics_enabled(&self) -> bool {
+        crate::event_log::enabled()
+    }
     fn display_refresh_diagnostic(
         &mut self,
         event: &evoparseq_host_interop::display_refresh::Diagnostic<'_>,
