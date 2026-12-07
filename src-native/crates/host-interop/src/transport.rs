@@ -1250,10 +1250,12 @@ mod tests {
                 let from = if self.alternate.load(std::sync::atomic::Ordering::Relaxed)
                     && bytes.first() == Some(&25)
                 {
-                    // A non-CID handshake tail must not cross this source
-                    // boundary, even beside genuine protected peer records.
-                    bytes[len..len + 13].fill(0);
-                    bytes[len..len + 3].copy_from_slice(&[22, 0xfe, 0xfd]);
+                    // Place the non-CID record before the protected close:
+                    // close dispatch returns immediately, so a trailing record
+                    // would never exercise the per-record rejection branch.
+                    bytes.copy_within(..len, 13);
+                    bytes[..13].fill(0);
+                    bytes[..3].copy_from_slice(&[22, 0xfe, 0xfd]);
                     len += 13;
                     SocketAddr::from(([127, 0, 0, 2], 9))
                 } else {
