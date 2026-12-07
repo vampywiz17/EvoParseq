@@ -73,10 +73,8 @@ pub(crate) fn admits_source(
     let Some(cid) = local_cid.filter(|cid| !cid.is_empty()) else {
         return false;
     };
-    let Some(record) = Records::new(datagram, cid.len()).next() else {
-        return false;
-    };
-    record.first() == Some(&25) && record.get(11..11 + cid.len()) == Some(cid)
+    Records::new(datagram, cid.len())
+        .any(|record| record.first() == Some(&25) && record.get(11..11 + cid.len()) == Some(cid))
 }
 
 /// Failure-only telemetry distinguishes carrier/source/framing/DTLS progress.
@@ -164,4 +162,29 @@ fn receive_progress_keeps_missing_telemetry_unknown() {
     ] {
         assert!(event[key].is_null());
     }
+}
+
+#[test]
+fn mixed_datagrams_only_admit_each_matching_cid_record() {
+    let cid = [7; 8];
+    let mut valid = vec![25, 0xfe, 0xfd];
+    valid.extend([0; 8]);
+    valid.extend(cid);
+    valid.extend([0, 2, 20, 21]);
+    let mut wrong = valid.clone();
+    wrong[11] = 8;
+    let mut handshake = vec![22, 0xfe, 0xfd];
+    handshake.extend([0; 10]);
+    let datagram = [
+        wrong.as_slice(),
+        handshake.as_slice(),
+        valid.as_slice(),
+        handshake.as_slice(),
+    ]
+    .concat();
+    assert!(admits_source(&datagram, false, Some(&cid)));
+    let admitted = Records::new(&datagram, cid.len())
+        .filter(|record| admits_source(record, false, Some(&cid)))
+        .collect::<Vec<_>>();
+    assert_eq!(admitted, [valid.as_slice()]);
 }

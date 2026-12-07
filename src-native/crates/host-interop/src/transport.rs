@@ -953,6 +953,15 @@ pub async fn run(
         loop {
             let record = records.next();
             if let Some(record) = record {
+                // An admitted datagram can mix multiple record types/CIDs.
+                // Only this association's protected records may cross the
+                // alternate-source boundary; CID remains just demultiplexing.
+                if alternate_source
+                    && !crate::dtls_records::admits_source(record, false, c.local_connection_id())
+                {
+                    receive_progress.rejected_sources += 1;
+                    continue;
+                }
                 receive_progress.records += 1;
                 receive_progress.last_record = Some(arrival);
                 c.feed(record)
@@ -980,6 +989,7 @@ pub async fn run(
                     continue;
                 }
                 Some(wire::Envelope::Close(reason)) => {
+                    sink.network_event(&receive_progress.event(Instant::now()));
                     sink.network_event(&crate::NetworkEvent::PeerClosed {
                         reason,
                         heartbeat_age_ms: last_heartbeat.elapsed().as_millis() as u64,
@@ -1236,10 +1246,15 @@ mod tests {
                 self.socket.send_to(bytes, peer).await
             }
             async fn recv_from(&self, bytes: &mut [u8]) -> std::io::Result<(usize, SocketAddr)> {
-                let (len, from) = self.socket.recv_from(bytes).await?;
+                let (mut len, from) = self.socket.recv_from(bytes).await?;
                 let from = if self.alternate.load(std::sync::atomic::Ordering::Relaxed)
                     && bytes.first() == Some(&25)
                 {
+                    // A non-CID handshake tail must not cross this source
+                    // boundary, even beside genuine protected peer records.
+                    bytes[len..len + 13].fill(0);
+                    bytes[len..len + 3].copy_from_slice(&[22, 0xfe, 0xfd]);
+                    len += 13;
                     SocketAddr::from(([127, 0, 0, 2], 9))
                 } else {
                     from
@@ -1482,6 +1497,14 @@ mod tests {
             let error = result.unwrap_err();
             assert!(client.authenticated);
             assert!(client.events.iter().any(|e| e["event"] == "signaling_lost"));
+            if mode == "alternate_source_close" {
+                assert!(client
+                    .events
+                    .iter()
+                    .any(|e| e["event"] == "peer_receive_progress"
+                        && e["alternate_source_messages"].as_u64().unwrap() > 0
+                        && e["rejected_sources"].as_u64().unwrap() > 0));
+            }
             match mode {
                 "remote_close" | "alternate_source_close" => assert!(client
                     .events
