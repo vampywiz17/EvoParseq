@@ -51,6 +51,16 @@ pub enum NetworkEvent {
         heartbeat_age_ms: u64,
         pending_commands: usize,
     },
+    PeerReceiveProgress {
+        datagrams: u64,
+        rejected_sources: u64,
+        records: u64,
+        decrypted_messages: u64,
+        alternate_source_messages: u64,
+        last_datagram_age_ms: Option<u64>,
+        last_record_age_ms: Option<u64>,
+        last_decrypted_age_ms: Option<u64>,
+    },
     PeerHeartbeatTimeout {
         heartbeat_age_ms: u64,
         pending_commands: usize,

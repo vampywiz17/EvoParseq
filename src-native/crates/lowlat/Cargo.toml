@@ -16,7 +16,7 @@ native-core = ["lowlat-client/cursor-cache"]
 # Async runtimes belong to the applications; this adapter uses the native driver.
 [dependencies]
 anyhow = "1"
-serde_json = "1.0.154"
+serde_json = "1.0.157"
 lowlat-client = { path = "vendor/lowlat-client", features = ["external-video", "turn-stream", "usb-hid-input"] }
 lowlat-core = { path = "vendor/lowlat-core" }
 lowlat-crypto = { git = "https://github.com/nomi-san/lowlat", rev = "5f8db5689e55de0d396b0520824caa9fc053dd86" }
