@@ -779,8 +779,10 @@ pub async fn run(
     let mut reported = Instant::now();
     let mut arrival = reported;
     let mut bandwidth_reported = false;
+    let mut receive_progress = crate::dtls_records::ReceiveProgress::default();
     loop {
         if last_heartbeat.elapsed() >= crate::liveness::PEER_TIMEOUT {
+            sink.network_event(&receive_progress.event(Instant::now()));
             sink.network_event(&crate::NetworkEvent::PeerHeartbeatTimeout {
                 heartbeat_age_ms: last_heartbeat.elapsed().as_millis() as u64,
                 pending_commands: reliable.pending().count(),
@@ -798,6 +800,7 @@ pub async fn run(
             bail!("Phaze first video timed out");
         }
         let mut datagram_len = 0;
+        let mut alternate_source = false;
         let mut stream_request = None;
         let mut recovery_output = None;
         let mut first_bandwidth_feedback = None;
@@ -903,6 +906,7 @@ pub async fn run(
                         }
                         if outstanding >= 63 {
                             release_and_close(&mut c,&mut reliable,&socket,peer,usb_probe.as_mut()).await;
+                            sink.network_event(&receive_progress.event(Instant::now()));
                             bail!("Phaze input acknowledgment window exhausted; reconnect to continue");
                         }
                         for p in reliable.frame(&command.encode(target))? { send(&mut c,&p)?; }
@@ -925,13 +929,19 @@ pub async fn run(
                     Err(_)=>bail!("Phaze UDP receive failed")
                 };
                 let Some(src)=socket.endpoint(src) else { continue };
-                if src!=peer { continue }
+                arrival=Instant::now();
+                receive_progress.datagrams += 1;
+                receive_progress.last_datagram = Some(arrival);
+                if !crate::dtls_records::admits_source(&buf[..n], src == peer, c.local_connection_id()) {
+                    receive_progress.rejected_sources += 1;
+                    continue;
+                }
+                alternate_source = src != peer;
                 if n>=8 && buf[4..8]==0x2112a442u32.to_be_bytes() {
                     handle_stun(&socket,&buf[..n],src,ufrag,pwd,&a).await?;
                     continue
                 }
                 received=received.saturating_add(n as u64);
-                arrival=Instant::now();
                 c.set_now(start.elapsed());
                 datagram_len = n;
             }
@@ -943,6 +953,8 @@ pub async fn run(
         loop {
             let record = records.next();
             if let Some(record) = record {
+                receive_progress.records += 1;
+                receive_progress.last_record = Some(arrival);
                 c.feed(record)
                     .map_err(|_| anyhow::anyhow!("Phaze DTLS record rejected"))?;
             }
@@ -955,6 +967,9 @@ pub async fn run(
                 }
                 break;
             }
+            receive_progress.decrypted_messages += 1;
+            receive_progress.last_decrypted = Some(arrival);
+            receive_progress.alternate_source_messages += u64::from(alternate_source);
             let payload = match wire::envelope(&b) {
                 Some(wire::Envelope::Heartbeat) => {
                     last_heartbeat = Instant::now();
@@ -1158,6 +1173,7 @@ pub async fn run(
             }
         }
         if let Err(error) = reliable.retry_due(Instant::now(), |packet| send(&mut c, packet)) {
+            sink.network_event(&receive_progress.event(Instant::now()));
             sink.network_event(&crate::NetworkEvent::CommandRetryFailed {
                 heartbeat_age_ms: last_heartbeat.elapsed().as_millis() as u64,
                 pending_commands: reliable.pending().count(),
@@ -1199,7 +1215,41 @@ mod tests {
     /// STUN -> pinned DTLS -> heartbeat/close path, not a second policy model.
     #[tokio::test]
     async fn encrypted_peer_lifetime_is_independent_of_signaling_recovery() -> Result<()> {
+        struct ReportedSource {
+            socket: UdpSocket,
+            selected: SocketAddr,
+            alternate: Arc<std::sync::atomic::AtomicBool>,
+        }
+        impl crate::Datagram for ReportedSource {
+            fn candidates(&self) -> std::io::Result<Vec<SocketAddr>> {
+                crate::Datagram::candidates(&self.socket)
+            }
+            fn endpoint(&self, address: SocketAddr) -> Option<SocketAddr> {
+                crate::Datagram::endpoint(&self.socket, address)
+            }
+            async fn send_to(&self, bytes: &[u8], peer: SocketAddr) -> std::io::Result<usize> {
+                assert_eq!(
+                    dual_endpoint(peer),
+                    dual_endpoint(self.selected),
+                    "receipt must not redirect the selected sending route"
+                );
+                self.socket.send_to(bytes, peer).await
+            }
+            async fn recv_from(&self, bytes: &mut [u8]) -> std::io::Result<(usize, SocketAddr)> {
+                let (len, from) = self.socket.recv_from(bytes).await?;
+                let from = if self.alternate.load(std::sync::atomic::Ordering::Relaxed)
+                    && bytes.first() == Some(&25)
+                {
+                    SocketAddr::from(([127, 0, 0, 2], 9))
+                } else {
+                    from
+                };
+                Ok((len, from))
+            }
+        }
         struct Client {
+            alternate: Arc<std::sync::atomic::AtomicBool>,
+            alternate_enabled: bool,
             ready: Arc<tokio::sync::Notify>,
             lost: Arc<tokio::sync::Notify>,
             events: Vec<serde_json::Value>,
@@ -1209,6 +1259,8 @@ mod tests {
             fn stage(&mut self, stage: &'static str) {
                 self.authenticated |= stage == "dtls_authenticated";
                 if stage == "waiting_outputs" {
+                    self.alternate
+                        .store(self.alternate_enabled, std::sync::atomic::Ordering::Relaxed);
                     self.ready.notify_one();
                 }
             }
@@ -1234,7 +1286,12 @@ mod tests {
                 Ok(true)
             }
         }
-        for mode in ["remote_close", "heartbeat_timeout", "signal_stop"] {
+        for mode in [
+            "remote_close",
+            "alternate_source_close",
+            "heartbeat_timeout",
+            "signal_stop",
+        ] {
             let client_identity = Identity::generate()?;
             let server_identity = Identity::generate()?;
             let fingerprint = server_identity.fingerprint.clone();
@@ -1274,7 +1331,15 @@ mod tests {
             };
             let ready = Arc::new(tokio::sync::Notify::new());
             let lost = Arc::new(tokio::sync::Notify::new());
+            let alternate = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let carrier = ReportedSource {
+                socket: local_socket()?,
+                selected: address,
+                alternate: alternate.clone(),
+            };
             let mut client = Client {
+                alternate,
+                alternate_enabled: mode == "alternate_source_close",
                 ready: ready.clone(),
                 lost: lost.clone(),
                 events: vec![],
@@ -1344,7 +1409,10 @@ mod tests {
                                         if !hello {
                                             hello = true;
                                             lost.notified().await;
-                                            if mode == "remote_close" {
+                                            if matches!(
+                                                mode,
+                                                "remote_close" | "alternate_source_close"
+                                            ) {
                                                 server.send(&[0xcd, 1, 2]).map_err(|e| {
                                                     anyhow::anyhow!("Fixture close: {e:?}")
                                                 })?;
@@ -1371,7 +1439,7 @@ mod tests {
                     if !datagram.is_empty() {
                         socket.send_to(&datagram, from).await?;
                     }
-                    if hello && mode == "remote_close" {
+                    if hello && matches!(mode, "remote_close" | "alternate_source_close") {
                         return Ok(());
                     }
                 }
@@ -1380,7 +1448,7 @@ mod tests {
                 tokio::join!(
                     async {
                         let result = Box::pin(run(
-                            local_socket().unwrap(),
+                            carrier,
                             client_identity,
                             1,
                             "client",
@@ -1415,7 +1483,7 @@ mod tests {
             assert!(client.authenticated);
             assert!(client.events.iter().any(|e| e["event"] == "signaling_lost"));
             match mode {
-                "remote_close" => assert!(client
+                "remote_close" | "alternate_source_close" => assert!(client
                     .events
                     .iter()
                     .any(|e| e["event"] == "peer_closed" && e["reason"] == "remote_timeout")),
@@ -1815,6 +1883,38 @@ mod tests {
             assert_eq!(delivery.acknowledged, delivery.sent);
             assert_eq!(delivery.retransmitted, 0);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn alternate_source_cid_records_still_require_aead_and_replay_checks() -> Result<()> {
+        let (mut client, mut peer) = authenticated_dtls_pair()?;
+        peer.send(&wire::HEARTBEAT)
+            .map_err(|e| anyhow::anyhow!("Fixture send: {e:?}"))?;
+        let packet = peer
+            .pop()
+            .map_err(|e| anyhow::anyhow!("Fixture pop: {e:?}"))?;
+        assert!(crate::dtls_records::admits_source(
+            &packet,
+            false,
+            client.local_connection_id()
+        ));
+        let mut forged = packet.clone();
+        *forged.last_mut().unwrap() ^= 0x80;
+        client
+            .feed(&forged)
+            .map_err(|e| anyhow::anyhow!("Fixture forged feed: {e:?}"))?;
+        assert!(
+            client.recv().unwrap().is_empty(),
+            "a visible CID must not authenticate a forged record"
+        );
+        client.feed(&packet).unwrap();
+        assert_eq!(client.recv().unwrap(), wire::HEARTBEAT);
+        client.feed(&packet).unwrap();
+        assert!(
+            client.recv().unwrap().is_empty(),
+            "replay must not refresh application liveness"
+        );
         Ok(())
     }
 
