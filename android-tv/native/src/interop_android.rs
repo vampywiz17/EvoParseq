@@ -155,6 +155,13 @@ impl interop_client::Platform for Adapter<'_> {
                 video.height,
                 video.depth,
             );
+            if let Some(fec) = state.fec {
+                overlay["fec"] = fec
+                    .rows()
+                    .map(|(label, value)| format!("{label}: {value}"))
+                    .join("\n")
+                    .into();
+            }
             let payload_bytes = state.stream.payload_bytes();
             let payload_mbps = payload_bytes.map(|bytes| {
                 bytes.saturating_sub(self.video_payload_bytes) as f64 * 8.0
@@ -172,7 +179,7 @@ impl interop_client::Platform for Adapter<'_> {
                 "state": if video.submitted > 0 { "Streaming" } else { "Connecting…" },
                 "ended": false, "video": video, "audio": self.receiver.snapshot(),
                 "audio_output": self.audio.snapshot(), "overlay": overlay,
-                "network": {"transport":"Phaze","carrier":state.routing.carrier(),"route":state.routing.route(),"rtt_ms":rtt,"received_mbps":rate,"received_bytes":[state.received],"sent_bytes":[state.sent]},
+                "network": {"transport":"Phaze","carrier":state.routing.carrier(),"route":state.routing.route(),"rtt_ms":rtt,"received_mbps":rate,"fec":state.fec,"received_bytes":[state.received],"sent_bytes":[state.sent]},
             });
             self.sampled = now;
             self.received = state.received;

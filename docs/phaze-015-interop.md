@@ -21,15 +21,17 @@ establish that a reliable command was accepted.
 Individual ACKs remain 18 bytes and ordinary bulk ACKs 34 bytes. A type-4 timing
 ACK is now 62 bytes: the two f64 bandwidth values remain at 34..50, followed by
 three cumulative u32 receiver words (processed packets, retry/repair-marked
-packets, and loss bursts). The receiver measures its ordinary contiguous data
-and retransmissions; it does not invent FEC recovery counts. The 13-byte type-6
+packets, and loss bursts). The receiver counts contiguous ordinary data once, marking both retransmitted
+and validated FEC-recovered packets as loss. Recovered packets are excluded
+from ordinary arrival-rate sampling. The 13-byte type-6
 bandwidth probe fields are unchanged.
 
 Type 7 carries additional FEC repair/parity for ordinary reliable sequences.
-This patch leaves parity unconsumed and relies on the existing bounded ARQ
-retransmission path. Parity never advances the receive frontier, delivers
-application data, or acknowledges a missing ordinary packet. This is framing
-compatibility, not an implementation of the stock client's FEC recovery engine.
+The adapter now implements bounded authenticated parity recovery and automatic
+outgoing redundancy; see [packet repair](phaze-fec.md). Parity itself never
+consumes a reliable sequence. Only a reconstructed packet that passes reliable
+fragment validation can advance the receive frontier or acknowledge missing data.
+Ordinary bounded ARQ remains the fallback when repair is unavailable.
 This adapter targets the current 0.15 wire format; no unauthenticated version
 heuristic, speculative legacy probe, timer change or route switch is added.
 

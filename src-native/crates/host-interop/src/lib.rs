@@ -9,6 +9,7 @@ mod datagram;
 pub mod display_layout;
 pub mod display_refresh;
 mod dtls_records;
+mod fec;
 mod input;
 mod liveness;
 mod signaling;
@@ -32,7 +33,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{sync::Arc, time::Duration};
 use tokio_tungstenite::tungstenite::Message;
-pub use wire::{InputDelivery, Output, VideoConfig};
+pub use wire::{FecDelivery, InputDelivery, Output, VideoConfig};
 use zeroize::{Zeroize, Zeroizing};
 const API: &str = "https://api.phaze.app";
 
@@ -258,6 +259,7 @@ pub trait Sink {
     /// DTLS carrier bytes, excluding TURN encapsulation and handshake traffic.
     fn traffic(&mut self, _received: u64, _sent: u64) {}
     fn input_delivery(&mut self, _delivery: InputDelivery) {}
+    fn fec_delivery(&mut self, _delivery: FecDelivery) {}
     /// Local reliable-command ACK round trip, including peer ACK scheduling.
     /// None means no unambiguous sample in the last ten seconds.
     fn rtt(&mut self, _elapsed: Option<Duration>) {}
