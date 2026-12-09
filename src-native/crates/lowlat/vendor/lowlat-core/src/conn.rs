@@ -28,7 +28,7 @@
 
 use core::net::{IpAddr, SocketAddr};
 
-use sha1::{Digest, Sha1};
+use sha2::{Digest, Sha256};
 
 use crate::error::{Error, Result};
 use crate::stun::{self, Message, Method, TransactionId};
@@ -848,9 +848,11 @@ impl<'a> Conn<'a> {
 }
 
 /// The identifier for the `counter`th transaction under `seed`: the first
-/// twelve bytes of a digest of the two.
+/// twelve bytes of SHA-256(seed || counter_be). The per-attempt seed comes
+/// from the shell's CSPRNG. A peer only echoes this opaque 96-bit identifier;
+/// it never derives it. Authentication still uses the protocol's HMAC-SHA1.
 pub(crate) fn derive_transaction_id(seed: &[u8; 16], counter: u32) -> TransactionId {
-    let mut hash = Sha1::new();
+    let mut hash = Sha256::new();
     hash.update(seed);
     hash.update(counter.to_be_bytes());
     let digest = hash.finalize();
@@ -1877,6 +1879,43 @@ mod tests {
         )
         .unwrap();
         assert_eq!(conn.candidate_count(), 1);
+    }
+
+    #[test]
+    fn transaction_identifiers_match_independent_sha256_vectors() {
+        // Independent hashlib SHA-256 values, truncated to the wire's 96 bits.
+        // Distinct counters exercise byte order and the full u32 input range.
+        for (counter, expected) in [
+            (
+                0u32,
+                [
+                    0xd8, 0xe5, 0x03, 0xb0, 0xe3, 0x7a, 0x0a, 0x13, 0xfb, 0x9c, 0x91, 0x6c,
+                ],
+            ),
+            (
+                1u32,
+                [
+                    0x76, 0x8c, 0x53, 0xeb, 0x9e, 0x8b, 0x25, 0x63, 0xe3, 0xcc, 0xc9, 0x6f,
+                ],
+            ),
+            (
+                16909060u32,
+                [
+                    0xbe, 0x25, 0x9f, 0xdc, 0x63, 0x79, 0x4b, 0x06, 0xd3, 0x05, 0x26, 0x84,
+                ],
+            ),
+            (
+                4294967295u32,
+                [
+                    0x00, 0x56, 0xfb, 0x3a, 0xd9, 0x72, 0xe8, 0x32, 0xe2, 0xfd, 0xfc, 0xc2,
+                ],
+            ),
+        ] {
+            assert_eq!(
+                derive_transaction_id(&SEED, counter),
+                TransactionId(expected)
+            );
+        }
     }
 
     #[test]

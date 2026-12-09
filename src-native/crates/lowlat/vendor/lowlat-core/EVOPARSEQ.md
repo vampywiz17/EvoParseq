@@ -7,7 +7,8 @@ This is the pinned open-source protocol dependency.
 Only `relay.rs`, `turn.rs` and new `turn/stream.rs` receive the TURN changes from
 [lowlat PR #2](https://github.com/nomi-san/lowlat/pull/2), pinned to
 `befd5a29c7a331111f11378c0b5623de788e9769`. All other retained protocol code
-stays at the original pin, apart from the omissions below, avoiding unrelated newer upstream changes. Unused
+stays at the original pin, apart from the documented omissions and local
+transaction-identifier hardening below, avoiding unrelated newer upstream changes. Unused
 cursor/PNG decoding, controller report conversion, microphone and inactive
 PMTU-probe modules and their fixtures are omitted. Existing framed input remains
 forwarded untouched by the transport-only client.
@@ -29,3 +30,17 @@ The receive-only cursor parser/cache is adapted from upstream revision
 only enabled by the native-core feature; no upstream PNG decoder, SDK, renderer,
 host-side cursor encoder or extra dependency is imported. Existing Win32 cursor
 creation and PNG decoding remain the application's.
+
+## SHA-256 transaction identifiers (2026-12-09)
+
+`conn::derive_transaction_id` now truncates SHA-256(seed || counter_be) to
+12 bytes instead of using SHA-1. The native shell still supplies an independently
+random 128-bit seed per attempt. Connectivity checks, reflexive discovery and
+TURN share this local derivation. A server/peer echoes the opaque identifier;
+it does not compute it. Wire length, transaction correlation, retransmission
+reuse, authentication, timers, carrier selection and fallback are unchanged.
+The no_std/no-alloc SHA-256 primitive uses RustCrypto sha2 0.10, already present
+in application graphs. SHA-1 is retained solely for protocol HMAC authentication.
+Independent digest vectors and existing transaction/lifecycle fixtures cover it.
+See [hash review](../../../../../docs/lowlat-hash-review.md) for the TURN MD5
+constraint and the observed Cloudflare algorithm advertisement.

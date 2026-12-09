@@ -2575,6 +2575,7 @@ dependencies = [
  "hmac 0.12.1",
  "md-5",
  "sha1 0.10.7",
+ "sha2 0.10.9",
  "zeroize",
 ]
 
