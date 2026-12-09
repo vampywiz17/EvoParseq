@@ -45,6 +45,7 @@ fn fixture(run: impl FnOnce(&mut Adapter<'_>, &mut interop_client::State)) {
         received: 128,
         sent: 64,
         rtt: Some(Duration::from_millis(5)),
+        fec: None,
         audio_bytes: 32,
         routing: Default::default(),
         hid_devices: (false, false),
