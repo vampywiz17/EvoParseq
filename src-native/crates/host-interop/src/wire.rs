@@ -1050,9 +1050,9 @@ fn fragmented_messages_reuse_payload_capacity_after_warmup() -> Result<()> {
     let mut sender = Reliable::default();
     let mut receiver = Reliable::default();
     let at = Instant::now();
-    let body = vec![17; 5 * 1170];
+    let body = vec![17; 5000];
     let mut warmed = None;
-    for cycle in 0..80 {
+    for cycle in 0..crate::fec::HISTORY + 50 {
         let mut messages = 0;
         for packet in sender.frame(&body)?.iter().rev() {
             let (frames, ack) = receiver.receive_at(packet, at)?;
@@ -1065,11 +1065,17 @@ fn fragmented_messages_reuse_payload_capacity_after_warmup() -> Result<()> {
         }
         assert_eq!(messages, 1);
         let growths = receiver.receive_buffers.growths();
-        if cycle >= 55 {
+        if cycle >= crate::fec::HISTORY {
             assert_eq!(growths, *warmed.get_or_insert(growths));
         }
     }
-    assert_eq!(warmed, Some((crate::fec::HISTORY + 5, 1)));
+    // Keep the original unequal fragment sizes. In addition to the retained
+    // ring and five in-flight buffers, its short-tail buffers grow at most once
+    // when reused for a full fragment after a ring rotation.
+    assert_eq!(
+        warmed,
+        Some((crate::fec::HISTORY + 5 + crate::fec::HISTORY.div_ceil(5), 1))
+    );
     Ok(())
 }
 
