@@ -2,6 +2,39 @@
 
 ## Unreleased
 
+## v0.9.9-dev.5 — Phaze 0.15 reliability, FEC and lowlat transaction IDs (2026-12-09)
+
+This development preview builds on **EvoParseq v0.9.9-dev.4**. It includes Windows x64, the distribution-signed Android TV APK and the experimental Linux x86_64 Flatpak. All three clients report **0.9.9-dev.5**.
+
+**This is a development preview. EvoParseq v0.9.8 remains the stable release.**
+
+### What's new and improved
+
+- **Phaze 0.15 reliable delivery:** match the current reliable-packet framing and extended timing acknowledgements, and report receiver packet, retransmission and loss-burst counters. Existing authentication, route selection and bounded retransmission behavior remain in place. ([#61](https://github.com/vampywiz17/EvoParseq/pull/61))
+- **Native Phaze FEC recovery:** validate bounded parity and recover eligible missing packets before retransmission, while preserving ordered delivery and the existing ARQ fallback. Expose repair and automatic-sender statistics in Connection stats. Live stock-host confirmation remains pending. ([#63](https://github.com/vampywiz17/EvoParseq/pull/63))
+- **Phaze receive-source compatibility:** allow protected records carrying the negotiated non-empty connection ID from another source address to reach DTLS authentication and replay checks. Outbound traffic continues to the selected destination; this does not implement address migration. ([#60](https://github.com/vampywiz17/EvoParseq/pull/60))
+- **lowlat transaction IDs:** derive the existing 96-bit transaction identifier from SHA-256. TURN authentication retains the legacy path where SHA-256 integrity negotiation is unavailable; the tested endpoints do not establish universal provider support. ([#64](https://github.com/vampywiz17/EvoParseq/pull/64))
+- **Dependency maintenance:** replace yanked serde 1.0.229 with 1.0.230 in first-party declarations and lockfiles. ([#61](https://github.com/vampywiz17/EvoParseq/pull/61))
+
+### Compatibility and validation
+
+The #16 release pull request's Windows and Linux validation, Android APK, Linux Flatpak, measured coverage and SonarQube checks passed on the current dev commit. These CI results do not confirm live Phaze stock-host interoperability; the 0.15 FEC recovery path still needs that validation.
+
+Phaze reliable framing targets the observed 0.15 wire format. Optional repair packets remain bounded and ordinary retransmission is retained. lowlat's SHA-256 change applies to transaction IDs; it does not change TURN MESSAGE-INTEGRITY negotiation or the selected carrier.
+
+### Compatibility and updating
+
+Windows requires Windows 11 x64 and Direct3D feature level 11.0+. Android TV requires Android 10 (API 29) or later on ARMv7 or ARM64. The Linux preview requires Wayland, PipeWire, Flatpak 1.15.6 or later and compatible Vulkan Video support.
+
+- **Windows:** close the client and extract **EvoParseq-v0.9.9-dev.5-win64.zip**. The legacy **ParsecWebTurn-v0.9.9-dev.5-win64.zip** contains the same executable under its previous name. ZIPs exclude user settings.
+- **Android TV:** install **EvoParseq-TV.apk** or select the prerelease channel in Settings > Updates. The APK uses the existing distribution signing identity; its versionCode is 40.
+- **Linux:** install **EvoParseq-Linux-v0.9.9-dev.5-x86_64.flatpak**. The application ID and settings directory remain the same.
+
+Verify downloads with **SHA256SUMS.txt**.
+
+Changes since the previous dev release: https://github.com/vampywiz17/EvoParseq/compare/v0.9.9-dev.4...v0.9.9-dev.5
+
+
 ## v0.9.9-dev.4 — Phaze reliability and Linux HEVC 4:4:4 (2026-12-05)
 
 This development preview builds on **EvoParseq v0.9.9-dev.3**. It includes
