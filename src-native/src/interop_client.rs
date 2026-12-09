@@ -43,6 +43,7 @@ pub struct State {
     pub received: u64,
     pub sent: u64,
     pub rtt: Option<Duration>,
+    pub fec: Option<evoparseq_host_interop::FecDelivery>,
     pub audio_bytes: u64,
     pub routing: interop_session::RouteState,
     /// Selected virtual USB devices, independent of the normal Parsec LOWLAT profile.
@@ -75,6 +76,7 @@ impl<P: Platform> Client<P> {
                 received: 0,
                 sent: 0,
                 rtt: None,
+                fec: None,
                 audio_bytes: 0,
                 routing: Default::default(),
                 hid_devices: (false, false),
@@ -103,6 +105,7 @@ impl<P: Platform> Client<P> {
         >,
     {
         self.state.routing = Default::default();
+        self.state.fec = None;
         let remote = evoparseq_host_interop::Session::from_token(token)?;
         interop_session::connect_route(
             &remote,
@@ -129,6 +132,9 @@ impl<P: Platform> Sink for Client<P> {
     }
     fn display_layout(&self) -> evoparseq_host_interop::display_layout::DisplayLayout {
         self.display_layout
+    }
+    fn fec_delivery(&mut self, delivery: evoparseq_host_interop::FecDelivery) {
+        self.state.fec = Some(delivery);
     }
     fn network_event(&mut self, event: &evoparseq_host_interop::NetworkEvent) {
         crate::interop_session::log_network_event(event);
@@ -361,6 +367,12 @@ mod tests {
                 },
             );
             assert_eq!(client.platform.cursor, Some(vec![1, 2, 3, 255]));
+            let delivery = evoparseq_host_interop::FecDelivery {
+                recovered: 7,
+                ..Default::default()
+            };
+            Sink::fec_delivery(&mut client, delivery);
+            assert_eq!(client.state.fec, Some(delivery));
             let before = client.state.stream.config();
             Sink::display_refresh_diagnostic(
                 &mut client,

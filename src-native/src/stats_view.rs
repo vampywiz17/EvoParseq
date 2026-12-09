@@ -32,6 +32,7 @@ impl Tab {
     fn section(label: &str) -> Self {
         match label {
             crate::app_style::forms::STAT_NETWORK
+            | crate::app_style::forms::STAT_PHAZE_FEC
             | crate::app_style::forms::STAT_LOWLAT_DELIVERY
             | crate::app_style::forms::STAT_SECURITY => Self::Network,
             crate::app_style::forms::STAT_VIDEO => Self::Video,
@@ -463,6 +464,13 @@ fn rows_with_missing(
     }
     #[cfg(not(feature = "lowlat"))]
     webrtc_network_rows(s, &mut row);
+    if s.phaze {
+        row(crate::app_style::forms::STAT_PHAZE_FEC, String::new());
+        let fresh = recent_fresh.then_some(s.phaze_fec).flatten();
+        for (label, value) in fresh.unwrap_or_default().rows() {
+            row(label, if fresh.is_some() { value } else { "N/A".into() });
+        }
+    }
     row(crate::app_style::forms::STAT_VIDEO, String::new());
     if s.phaze {
         row(
@@ -1424,4 +1432,40 @@ mod tests {
         assert!(text.contains("RTT 2.5ms"));
         assert!(text.contains("RX 10.0Mbps"));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn phaze_fec_rows_show_measured_values_unknowns_and_network_tab() {
+    let mut sample = Sample {
+        phaze: true,
+        ..Default::default()
+    };
+    let view = rows(&sample, &Values::default(), (None, None, None));
+    assert!(view.contains(&("FEC packets recovered".into(), "N/A".into())));
+    sample.phaze_fec = Some(evoparseq_host_interop::FecDelivery {
+        repairs_received: 25,
+        repairs_sent: 4,
+        recovered: 3,
+        ..Default::default()
+    });
+    let view = rows(&sample, &Values::default(), (None, None, None));
+    for (label, value) in [
+        ("FEC packets recovered", "3"),
+        ("FEC repair packets received", "25"),
+        ("FEC repair packets sent", "4"),
+    ] {
+        assert!(view.contains(&(label.into(), value.into())));
+    }
+    assert_eq!(
+        Tab::section(crate::app_style::forms::STAT_PHAZE_FEC),
+        Tab::Network
+    );
+    sample.at -= crate::stats_recent::WINDOW + std::time::Duration::from_secs(1);
+    assert!(rows(&sample, &Values::default(), (None, None, None))
+        .contains(&("FEC packets recovered".into(), "N/A".into())));
+    sample.phaze = false;
+    assert!(!rows(&sample, &Values::default(), (None, None, None))
+        .iter()
+        .any(|(label, _)| label.starts_with("FEC")));
 }

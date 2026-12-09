@@ -48,6 +48,7 @@ struct View {
     interval_buttons: [u32; 2],
     interval_keys: [u32; 2],
     last_input_delivery: evoparseq_host_interop::InputDelivery,
+    fec: Option<evoparseq_host_interop::FecDelivery>,
     interval_pictures: u32,
     routing: interop_session::RouteState,
 }
@@ -283,6 +284,7 @@ impl View {
             self.generation,
             crate::stats::Sample {
                 phaze: true,
+                phaze_fec: self.fec,
                 state: state.into(),
                 protocol: format!("Phaze / {}", self.routing.carrier()),
                 dtls: if self.authenticated {
@@ -447,6 +449,9 @@ impl evoparseq_host_interop::Sink for View {
     }
     fn rtt(&mut self, elapsed: Option<Duration>) {
         self.rtt = elapsed;
+    }
+    fn fec_delivery(&mut self, delivery: evoparseq_host_interop::FecDelivery) {
+        self.fec = Some(delivery);
     }
     fn input_delivery(&mut self, delivery: evoparseq_host_interop::InputDelivery) {
         if !crate::event_log::enabled() || delivery == self.last_input_delivery {
@@ -980,6 +985,7 @@ pub(super) fn run(session: &Session, peer: &str, manager: Arc<Manager>) -> Resul
         interval_buttons: [0; 2],
         interval_keys: [0; 2],
         last_input_delivery: Default::default(),
+        fec: None,
         interval_pictures: 0,
         routing: Default::default(),
     };
@@ -1170,6 +1176,7 @@ mod tests {
                 interval_buttons: [0; 2],
                 interval_keys: [0; 2],
                 last_input_delivery: Default::default(),
+                fec: None,
                 interval_pictures: 0,
                 routing: Default::default(),
             };
@@ -1205,6 +1212,11 @@ mod tests {
             assert_eq!(&request[13..17], &90_u32.to_be_bytes());
             view.stream_request_sent(7, initial_config);
             view.stage("dtls_authenticated");
+            let fec = evoparseq_host_interop::FecDelivery {
+                recovered: 7,
+                ..Default::default()
+            };
+            view.fec_delivery(fec);
             view.traffic(2048, 1024);
             assert!(view.authenticated);
             assert_eq!((view.received, view.sent), (2048, 1024));
@@ -1214,6 +1226,7 @@ mod tests {
                 .stats
                 .read()
                 .context("Missing first telemetry sample")?;
+            assert_eq!(before.phaze_fec, Some(fec));
             before.video_payload_bytes = Some(4_000);
             view.video(&[0; 129_000], false)?;
             view.traffic(127048, 63524);

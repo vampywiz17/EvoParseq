@@ -18,6 +18,7 @@ pub struct MemoryUsage {
 #[derive(Clone)]
 pub struct Sample {
     pub phaze: bool,
+    pub phaze_fec: Option<evoparseq_host_interop::FecDelivery>,
     #[cfg(feature = "lowlat")]
     pub lowlat: Option<evoparseq_lowlat::lowlat::Snapshot>,
     pub at: Instant,
@@ -55,6 +56,7 @@ impl Default for Sample {
     fn default() -> Self {
         Self {
             phaze: false,
+            phaze_fec: None,
             #[cfg(feature = "lowlat")]
             lowlat: None,
             at: Instant::now(),

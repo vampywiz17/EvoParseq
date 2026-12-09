@@ -336,6 +336,7 @@ pub const STAT_SECURITY: &str = "SECURITY";
 pub const STAT_DTLS_STATE: &str = "DTLS state";
 pub const STAT_ENCRYPTION: &str = "Encryption";
 pub const STAT_HOST_ENCODE_TIME: &str = "Host encode time";
+pub const STAT_PHAZE_FEC: &str = "Phaze packet repair";
 pub const STAT_LOWLAT_DELIVERY: &str = "LOWLAT DELIVERY";
 pub const STAT_DUPLICATE_FRAGMENTS: &str = "Duplicate fragments";
 pub const STAT_OUTSIDE_RECEIVE_WINDOW: &str = "Outside receive window";

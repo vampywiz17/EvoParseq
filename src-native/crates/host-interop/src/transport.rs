@@ -1211,6 +1211,7 @@ pub async fn run(
             let now = Instant::now();
             sink.rtt(reliable.rtt(now));
             sink.input_delivery(reliable.input_delivery(now));
+            sink.fec_delivery(reliable.fec_delivery());
             sink.traffic(received, sent);
             reported = Instant::now();
         }
@@ -1271,8 +1272,12 @@ mod tests {
             lost: Arc<tokio::sync::Notify>,
             events: Vec<serde_json::Value>,
             authenticated: bool,
+            fec: Option<crate::FecDelivery>,
         }
         impl Sink for Client {
+            fn fec_delivery(&mut self, delivery: crate::FecDelivery) {
+                self.fec = Some(delivery);
+            }
             fn stage(&mut self, stage: &'static str) {
                 self.authenticated |= stage == "dtls_authenticated";
                 if stage == "waiting_outputs" {
@@ -1304,6 +1309,7 @@ mod tests {
             }
         }
         for mode in [
+            "fec_recovery",
             "remote_close",
             "alternate_source_close",
             "heartbeat_timeout",
@@ -1361,6 +1367,7 @@ mod tests {
                 lost: lost.clone(),
                 events: vec![],
                 authenticated: false,
+                fec: None,
             };
             let signaling = futures_util::stream::once(async move {
                 ready.notified().await;
@@ -1380,6 +1387,7 @@ mod tests {
                 let mut bytes = vec![0; 65536];
                 let mut reliable = wire::Reliable::default();
                 let mut hello = false;
+                let mut fec_verified = false;
                 loop {
                     let (len, from) = socket.recv_from(&mut bytes).await?;
                     if len >= 20 && bytes[4..8] == 0x2112a442u32.to_be_bytes() {
@@ -1418,6 +1426,24 @@ mod tests {
                                         return Ok::<_, anyhow::Error>(())
                                     }
                                     Some(wire::Envelope::Reliable(payload)) => {
+                                        if mode == "fec_recovery"
+                                            && hello
+                                            && matches!(payload.first(), Some(2..=4))
+                                        {
+                                            ensure!(payload.len() >= 18);
+                                            if u64::from_le_bytes(
+                                                payload[10..18].try_into().unwrap(),
+                                            ) == 6
+                                            {
+                                                fec_verified = true;
+                                                tokio::time::sleep(Duration::from_millis(600))
+                                                    .await;
+                                                server.send(&[0xcd, 1, 2]).map_err(|e| {
+                                                    anyhow::anyhow!("Fixture close: {e:?}")
+                                                })?;
+                                            }
+                                            continue;
+                                        }
                                         if !hello {
                                             // Independent native-0.15 boundary check; do not
                                             // let a mirrored Reliable encoder hide a regression.
@@ -1449,6 +1475,31 @@ mod tests {
                                         if !hello {
                                             hello = true;
                                             lost.notified().await;
+                                            if mode == "fec_recovery" {
+                                                // Independent native-layout packets over pinned DTLS.
+                                                // Sequences 2 and 3 never arrive as ordinary data.
+                                                for seq in [0u64, 1, 4, 5] {
+                                                    let mut native = vec![1, 0];
+                                                    native.extend(seq.to_le_bytes());
+                                                    native.extend([1, 0, 15, 0, 0xf0 + seq as u8]);
+                                                    send(&mut server, &native)?;
+                                                }
+                                                send(
+                                                    &mut server,
+                                                    &[
+                                                        7, 49, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 15, 0,
+                                                        0xf6,
+                                                    ],
+                                                )?;
+                                                send(
+                                                    &mut server,
+                                                    &[
+                                                        7, 49, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 15, 0,
+                                                        0xf5,
+                                                    ],
+                                                )?;
+                                            }
+
                                             if matches!(
                                                 mode,
                                                 "remote_close" | "alternate_source_close"
@@ -1479,7 +1530,10 @@ mod tests {
                     if !datagram.is_empty() {
                         socket.send_to(&datagram, from).await?;
                     }
-                    if hello && matches!(mode, "remote_close" | "alternate_source_close") {
+                    if hello
+                        && (matches!(mode, "remote_close" | "alternate_source_close")
+                            || fec_verified)
+                    {
                         return Ok(());
                     }
                 }
@@ -1530,8 +1584,11 @@ mod tests {
                         && e["alternate_source_messages"].as_u64().unwrap() > 0
                         && e["rejected_sources"].as_u64().unwrap() > 0));
             }
+            if mode == "fec_recovery" {
+                assert_eq!(client.fec.unwrap().recovered, 2);
+            }
             match mode {
-                "remote_close" | "alternate_source_close" => assert!(client
+                "fec_recovery" | "remote_close" | "alternate_source_close" => assert!(client
                     .events
                     .iter()
                     .any(|e| e["event"] == "peer_closed" && e["reason"] == "remote_timeout")),

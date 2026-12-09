@@ -581,6 +581,7 @@ impl interop_client::Platform for Adapter<'_> {
                 self.telemetry.generation,
                 crate::stats::Sample {
                     phaze: true,
+                    phaze_fec: session.fec,
                     state: if output.is_some() {
                         "connected"
                     } else {

@@ -1,7 +1,7 @@
 use crate::display_layout::DisplayLayout;
 use anyhow::{bail, ensure, Result};
 use serde::Serialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 type Received = (Vec<Vec<u8>>, Option<Vec<u8>>);
 /// Protected peer heartbeat: separate from ordinary reliable/application frames.
@@ -322,28 +322,31 @@ pub struct Reliable {
     buffered: usize,
     input_packets: u64,
     input_retries: u64,
+    fec_rx: crate::fec::Receiver,
+    fec_tx: crate::fec::Sender,
+    repaired: BTreeSet<u64>,
 }
 /// Cumulative receiver counters appended to Phaze 0.15 timing ACKs.
 /// Count each packet once as the contiguous frontier advances. Repair packets
 /// are optional parity and do not consume reliable sequence numbers. This
-/// receiver uses ordinary retransmission, so repaired packets are not claimed.
+/// receiver marks retransmitted and FEC-recovered packets as loss.
 #[derive(Default)]
 struct ReceiveLoss {
     processed: u32,
-    retransmitted: u32,
+    loss_marked: u32,
     bursts: u32,
-    previous_retransmitted: bool,
+    previous_loss_marked: bool,
 }
 impl ReceiveLoss {
-    fn observe(&mut self, retransmitted: bool) {
+    fn observe(&mut self, loss_marked: bool) {
         self.processed = self.processed.wrapping_add(1);
-        if retransmitted {
-            self.retransmitted = self.retransmitted.wrapping_add(1);
-            if !self.previous_retransmitted {
+        if loss_marked {
+            self.loss_marked = self.loss_marked.wrapping_add(1);
+            if !self.previous_loss_marked {
                 self.bursts = self.bursts.wrapping_add(1);
             }
         }
-        self.previous_retransmitted = retransmitted;
+        self.previous_loss_marked = loss_marked;
     }
 }
 
@@ -361,6 +364,47 @@ pub struct InputDelivery {
     pub acknowledged: u64,
     pub retransmitted: u64,
     pub oldest_unacknowledged_attempt: Option<Duration>,
+}
+
+/// Authenticated session counters. Sent repairs are framed redundancy, never
+/// pending reliable commands; recovered counts only validated missing packets.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct FecDelivery {
+    pub repairs_received: u64,
+    pub repairs_sent: u64,
+    pub recovered: u64,
+    pub ignored: u64,
+    pub retained_packet_bytes: usize,
+    pub sender_repair_enabled: bool,
+}
+impl FecDelivery {
+    /// Shared presentation consumed by desktop and TV adapters.
+    pub fn rows(self) -> [(&'static str, String); 4] {
+        [
+            (
+                "FEC sending",
+                if self.sender_repair_enabled {
+                    "Active (automatic)"
+                } else {
+                    "Standby (automatic)"
+                }
+                .into(),
+            ),
+            (
+                "FEC repair packets received",
+                self.repairs_received.to_string(),
+            ),
+            ("FEC repair packets sent", self.repairs_sent.to_string()),
+            ("FEC packets recovered", self.recovered.to_string()),
+        ]
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum RecoveryCheck {
+    Valid,
+    Deferred,
+    Invalid,
 }
 
 const RETRY_INTERVAL: Duration = Duration::from_millis(250);
@@ -382,6 +426,7 @@ impl Reliable {
             "Invalid fragment count"
         );
         let input = matches!(payload.first(), Some(8..=11 | 13));
+        let start = self.tx_next;
         let mut out = Vec::new();
         for chunk in payload.chunks(1170) {
             let mut b = vec![1, 0];
@@ -405,6 +450,9 @@ impl Reliable {
         if input {
             self.input_packets += count as u64;
         }
+        out.extend(self.fec_tx.parity(start, self.tx_next, |seq| {
+            self.outgoing.get(&seq).map(|p| p.bytes.as_slice())
+        }));
         Ok(out)
     }
     pub fn pending(&self) -> impl Iterator<Item = &[u8]> {
@@ -471,6 +519,149 @@ impl Reliable {
         self.receive_at(b, Instant::now())
     }
     pub(crate) fn receive_at(&mut self, b: &[u8], now: Instant) -> Result<Received> {
+        let repair = if b.first() == Some(&7) {
+            self.fec_rx.repair(b, self.next)
+        } else {
+            None
+        };
+        let mut result = if b.first() == Some(&7) {
+            (Vec::new(), None)
+        } else {
+            self.receive_plain_at(b, now, false)?
+        };
+        if !self.fec_rx.has_repairs() {
+            return Ok(result);
+        }
+        let Some(highest) = self.highest else {
+            return Ok(result);
+        };
+        let mut seeds = [0; crate::fec::MAX_RECOVERIES + 1];
+        let mut count = 0;
+        if matches!(b.first(), Some(1 | 5)) && b.len() >= 14 {
+            seeds[0] = u64::from_le_bytes(b[2..10].try_into().unwrap());
+            count = 1;
+        }
+        let mut deferred = if count > 0 {
+            self.fec_rx.resume_deferred()
+        } else {
+            Vec::new()
+        };
+        let mut recovered = false;
+        let mut feedback = result.1.as_deref().and_then(ack_bandwidth);
+        for _ in 0..crate::fec::MAX_RECOVERIES {
+            let candidate = repair
+                .and_then(|key| {
+                    self.fec_rx
+                        .for_repair(key, self.next, highest, &self.packets)
+                })
+                .or_else(|| {
+                    seeds[..count].iter().find_map(|&seq| {
+                        self.fec_rx.for_data(seq, self.next, highest, &self.packets)
+                    })
+                });
+            let candidate = candidate.or_else(|| {
+                deferred.iter().find_map(|&key| {
+                    self.fec_rx
+                        .for_repair(key, self.next, highest, &self.packets)
+                })
+            });
+            let Some(candidate) = candidate else {
+                break;
+            };
+            match self.recovery_check(&candidate.packet, candidate.sequence) {
+                RecoveryCheck::Valid => {}
+                RecoveryCheck::Invalid => {
+                    self.fec_rx.discard(candidate.key);
+                    continue;
+                }
+                RecoveryCheck::Deferred => {
+                    self.fec_rx.defer(candidate.key);
+                    continue;
+                }
+            }
+            let (mut frames, ack) = self.receive_plain_at(&candidate.packet, now, true)?;
+            result.0.append(&mut frames);
+            self.receive_buffers.recycle_batch(frames);
+            feedback = feedback.or_else(|| ack.as_deref().and_then(ack_bandwidth));
+            self.fec_rx.accepted();
+            recovered = true;
+            deferred.extend(self.fec_rx.resume_deferred());
+            seeds[count] = candidate.sequence;
+            count += 1;
+        }
+        if recovered {
+            result.1 = self.ack(feedback);
+        }
+        self.fec_rx.prune(self.next);
+        Ok(result)
+    }
+
+    // Validate optional repair before changing ACK, loss or application state.
+    // Establish the message boundary from known headers; unknown earlier holes
+    // defer validation without losing parity instead of guessing a group.
+    fn recovery_check(&self, bytes: &[u8], sequence: u64) -> RecoveryCheck {
+        if bytes.len() < 14 || sequence < self.next {
+            return RecoveryCheck::Invalid;
+        }
+        if self.buffered + bytes.len() > MAX_FRAME {
+            return RecoveryCheck::Deferred;
+        }
+        let mut start = self.next;
+        while start <= sequence {
+            let first = if start == sequence {
+                bytes
+            } else {
+                let Some(first) = self.packets.get(&start) else {
+                    return RecoveryCheck::Deferred;
+                };
+                first.as_slice()
+            };
+            let count = if first[0] == 5 {
+                1
+            } else {
+                u64::from(u16::from_le_bytes(first[10..12].try_into().unwrap()))
+            };
+            if count == 0 || count > 16384 {
+                return RecoveryCheck::Invalid;
+            }
+            let end = start.saturating_add(count);
+            if sequence < end {
+                if u64::from(u16::from_le_bytes(bytes[10..12].try_into().unwrap())) != count {
+                    return RecoveryCheck::Invalid;
+                }
+                return if self.packets.range(start..end).all(|(_, part)| {
+                    part[0] == 1
+                        && u64::from(u16::from_le_bytes(part[10..12].try_into().unwrap())) == count
+                }) {
+                    RecoveryCheck::Valid
+                } else {
+                    RecoveryCheck::Invalid
+                };
+            }
+            start = end;
+        }
+        RecoveryCheck::Invalid
+    }
+
+    pub fn fec_delivery(&self) -> FecDelivery {
+        let rx = self.fec_rx.stats();
+        FecDelivery {
+            repairs_received: rx.repairs,
+            repairs_sent: self.fec_tx.repairs,
+            recovered: rx.recovered,
+            ignored: rx.ignored,
+            retained_packet_bytes: rx.retained_bytes + self.fec_tx.retained_bytes(),
+            sender_repair_enabled: self.fec_tx.enabled(),
+        }
+    }
+
+    fn retain_received(&mut self, seq: u64, part: Vec<u8>) {
+        if let Some(old) = self.fec_rx.remember(seq, part) {
+            self.receive_buffers.recycle_fragment(old);
+        }
+    }
+
+    fn receive_plain_at(&mut self, b: &[u8], now: Instant, repaired: bool) -> Result<Received> {
         if b.is_empty() {
             bail!("Empty reliable packet")
         }
@@ -493,7 +684,13 @@ impl Reliable {
                 {
                     self.rtt = Some((now, elapsed));
                 }
-                self.outgoing.retain(|&id, _| id != seq && id >= frontier);
+                self.outgoing.retain(|&id, packet| {
+                    let keep = id != seq && id >= frontier;
+                    if !keep {
+                        self.fec_tx.remember(id, std::mem::take(&mut packet.bytes));
+                    }
+                    keep
+                });
             }
             return Ok((Vec::new(), None));
         }
@@ -519,8 +716,19 @@ impl Reliable {
                 if acknowledged && packet.retries == 0 {
                     latest_sent = latest_sent.max(packet.last_sent);
                 }
+                if acknowledged {
+                    self.fec_tx
+                        .remember(*seq, std::mem::take(&mut packet.bytes));
+                }
                 !acknowledged
             });
+            if b[0] == 4 {
+                let serial = u64::from_le_bytes(b[2..10].try_into().unwrap());
+                let counts = std::array::from_fn(|i| {
+                    u32::from_le_bytes(b[50 + i * 4..54 + i * 4].try_into().unwrap())
+                });
+                self.fec_tx.feedback(serial, counts, now);
+            }
             // One sample per ACK, from its newest newly acknowledged packet.
             // Duplicate ACKs and packets never flushed provide no measurement.
             if let Some(elapsed) = latest_sent.and_then(|sent| now.checked_duration_since(sent)) {
@@ -540,9 +748,7 @@ impl Reliable {
             return Ok((Vec::new(), ack));
         }
         if !matches!(b[0], 1 | 5) {
-            // Type 7 is additional FEC parity in 0.15. It is not application
-            // data or an ACK. Ordinary type-1 retransmission remains the
-            // recovery path; never acknowledge a missing packet from parity.
+            // Unknown optional packet types do not consume reliable sequences.
             return Ok((Vec::new(), None));
         }
         ensure!(b.len() >= 14, "Truncated fragment");
@@ -577,13 +783,17 @@ impl Reliable {
             self.buffered += len;
             let fragment = self.receive_buffers.fragment(&b[..len]);
             self.packets.insert(seq, fragment);
-            if b[1] == 0 {
+            if repaired {
+                self.repaired.insert(seq);
+            }
+            if b[1] == 0 && !repaired {
                 self.bandwidth.ordinary(seq, b.len(), now);
             }
         }
         if seq == self.frontier {
             while let Some(packet) = self.packets.get(&self.frontier) {
-                self.loss.observe(packet[1] != 0);
+                self.loss
+                    .observe((packet[1] != 0) | self.repaired.remove(&self.frontier));
                 self.frontier += 1;
             }
         }
@@ -593,7 +803,7 @@ impl Reliable {
             if first[0] == 5 {
                 let part = self.packets.remove(&self.next).unwrap();
                 self.buffered -= part.len();
-                self.receive_buffers.recycle_fragment(part);
+                self.retain_received(self.next, part);
                 self.next += 1;
                 continue;
             }
@@ -616,7 +826,7 @@ impl Reliable {
                     "Inconsistent fragment group"
                 );
                 frame.extend(&part[14..]);
-                self.receive_buffers.recycle_fragment(part);
+                self.retain_received(self.next + i, part);
             }
             self.bandwidth.complete_message(self.next, count);
             self.next += count;
@@ -645,7 +855,7 @@ impl Reliable {
             ack.extend(low.to_le_bytes());
             ack.extend(high.to_le_bytes());
             ack.extend(self.loss.processed.to_le_bytes());
-            ack.extend(self.loss.retransmitted.to_le_bytes());
+            ack.extend(self.loss.loss_marked.to_le_bytes());
             ack.extend(self.loss.bursts.to_le_bytes());
         }
         Some(ack)
@@ -842,7 +1052,7 @@ fn fragmented_messages_reuse_payload_capacity_after_warmup() -> Result<()> {
     let at = Instant::now();
     let body = vec![17; 5000];
     let mut warmed = None;
-    for _ in 0..50 {
+    for cycle in 0..crate::fec::HISTORY + 50 {
         let mut messages = 0;
         for packet in sender.frame(&body)?.iter().rev() {
             let (frames, ack) = receiver.receive_at(packet, at)?;
@@ -855,9 +1065,17 @@ fn fragmented_messages_reuse_payload_capacity_after_warmup() -> Result<()> {
         }
         assert_eq!(messages, 1);
         let growths = receiver.receive_buffers.growths();
-        assert_eq!(growths, *warmed.get_or_insert(growths));
+        if cycle >= crate::fec::HISTORY {
+            assert_eq!(growths, *warmed.get_or_insert(growths));
+        }
     }
-    assert_eq!(warmed, Some((5, 1)));
+    // Keep the original unequal fragment sizes. In addition to the retained
+    // ring and five in-flight buffers, its short-tail buffers grow at most once
+    // when reused for a full fragment after a ring rotation.
+    assert_eq!(
+        warmed,
+        Some((crate::fec::HISTORY + 5 + crate::fec::HISTORY.div_ceil(5), 1))
+    );
     Ok(())
 }
 
@@ -1473,15 +1691,15 @@ mod phaze_015_tests {
     fn cumulative_loss_words_wrap_like_native_u32_counters() {
         let mut loss = ReceiveLoss {
             processed: u32::MAX,
-            retransmitted: u32::MAX,
+            loss_marked: u32::MAX,
             bursts: u32::MAX,
-            previous_retransmitted: false,
+            previous_loss_marked: false,
         };
         loss.observe(true);
-        assert_eq!((loss.processed, loss.retransmitted, loss.bursts), (0, 0, 0));
+        assert_eq!((loss.processed, loss.loss_marked, loss.bursts), (0, 0, 0));
         loss.observe(false);
         loss.observe(true);
-        assert_eq!((loss.processed, loss.retransmitted, loss.bursts), (2, 1, 1));
+        assert_eq!((loss.processed, loss.loss_marked, loss.bursts), (2, 1, 1));
     }
 
     #[test]
@@ -1504,6 +1722,247 @@ mod phaze_015_tests {
         assert_eq!(frames, [vec![20]]);
         tx.receive(&ack.unwrap())?;
         assert_eq!(tx.pending().count(), 0);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod fec_integration_tests {
+    use super::*;
+
+    const ROW0: [u8; 15] = [7, 49, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 15, 0, 0x16];
+    const ROW1: [u8; 15] = [7, 49, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 15, 0, 0x15];
+    fn six(tx: &mut Reliable) -> Result<Vec<Vec<u8>>> {
+        (16..22)
+            .map(|value| Ok(tx.frame(&[value])?.remove(0)))
+            .collect()
+    }
+
+    #[test]
+    fn native_parity_cascades_before_retry_and_acks_each_packet_once() -> Result<()> {
+        for parity_first in [false, true] {
+            let at = Instant::now();
+            let mut tx = Reliable::default();
+            let packets = six(&mut tx)?;
+            tx.transmitted(at);
+            let mut rx = Reliable::default();
+            let mut delivered = Vec::new();
+            let mut feed = |rx: &mut Reliable, packet: &[u8]| -> Result<()> {
+                let (frames, ack) = rx.receive_at(packet, at)?;
+                delivered.extend(frames.iter().cloned());
+                rx.recycle_received(frames);
+                if let Some(ack) = ack {
+                    tx.receive_at(&ack, at)?;
+                }
+                Ok(())
+            };
+            if parity_first {
+                feed(&mut rx, &ROW0)?;
+                feed(&mut rx, &ROW1)?;
+            }
+            for i in [0, 1, 4, 5] {
+                feed(&mut rx, &packets[i])?;
+            }
+            if !parity_first {
+                feed(&mut rx, &ROW0)?;
+                feed(&mut rx, &ROW1)?;
+            }
+            assert_eq!(rx.fec_delivery().recovered, 2);
+            assert_eq!(rx.loss.processed, 6);
+            assert_eq!(rx.loss.loss_marked, 2);
+            assert_eq!(rx.loss.bursts, 1);
+            for i in [2, 3] {
+                feed(&mut rx, &packets[i])?;
+            }
+            assert_eq!(delivered, (16..22).map(|v| vec![v]).collect::<Vec<_>>());
+            assert_eq!(tx.pending().count(), 0);
+            assert!(rx.repaired.is_empty());
+            assert_eq!(rx.fec_delivery().recovered, 2);
+            tx.retry_due(at + RETRY_INTERVAL, |_| panic!("FEC already acknowledged"))?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn measured_feedback_enables_sender_and_repairs_fragmented_message() -> Result<()> {
+        let at = Instant::now();
+        let mut tx = Reliable::default();
+        let mut rx = Reliable::default();
+        for i in 0..40 {
+            let packets = tx.frame(&[18])?;
+            assert_eq!(packets.len(), 1);
+            if i % 2 == 1 {
+                let (frames, ack) = rx.receive_at(&packets[0], at)?;
+                rx.recycle_received(frames);
+                tx.receive_at(&ack.unwrap(), at)?;
+            }
+        }
+        tx.transmitted(at);
+        let mut retries = Vec::new();
+        tx.retry_due(at + RETRY_INTERVAL, |b| {
+            retries.push(b.to_vec());
+            Ok(())
+        })?;
+        assert_eq!(retries.len(), 20);
+        for packet in retries {
+            let (frames, _) = rx.receive_at(&packet, at + RETRY_INTERVAL)?;
+            rx.recycle_received(frames);
+        }
+        assert_eq!(
+            (rx.loss.processed, rx.loss.loss_marked, rx.loss.bursts),
+            (40, 20, 20)
+        );
+        tx.receive_at(&rx.ack(Some((1.0, 2.0))).unwrap(), at + RETRY_INTERVAL)?;
+        assert!(tx.fec_delivery().sender_repair_enabled);
+        assert_eq!(tx.pending().count(), 0);
+        let body = vec![17; 3000];
+        let packets = tx.frame(&body)?;
+        assert_eq!(packets.iter().filter(|p| p[0] == 1).count(), 3);
+        assert!(packets.iter().any(|p| p[0] == 7));
+        assert_eq!(tx.pending().count(), 3);
+        assert_eq!(tx.input_delivery(at).sent, 0);
+        let mut messages = Vec::new();
+        for packet in packets
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != 1)
+            .map(|(_, p)| p)
+        {
+            let (frames, ack) = rx.receive_at(packet, at + RETRY_INTERVAL)?;
+            messages.extend(frames);
+            if let Some(ack) = ack {
+                tx.receive_at(&ack, at + RETRY_INTERVAL)?;
+            }
+        }
+        assert_eq!(messages, [body]);
+        assert_eq!(rx.fec_delivery().recovered, 1);
+        assert_eq!(tx.pending().count(), 0);
+        assert_eq!(rx.loss.loss_marked, 21);
+        assert!(
+            rx.fec_delivery().retained_packet_bytes
+                <= 2 * crate::fec::HISTORY * crate::fec::MAX_PACKET + 512 * 1024
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn incomplete_or_invalid_optional_repair_keeps_arq_state() -> Result<()> {
+        let mut tx = Reliable::default();
+        let packets = six(&mut tx)?;
+        let mut rx = Reliable::default();
+        for i in [0, 1, 4, 5] {
+            rx.receive(&packets[i])?;
+        }
+        // Missing data 2 claims two fragments while its message boundary is one.
+        let mut invalid = ROW0;
+        invalid[10] ^= 2;
+        assert!(rx.receive(&invalid)?.0.is_empty());
+        assert_eq!(rx.frontier, 2);
+        assert_eq!(rx.fec_delivery().recovered, 0);
+        assert_eq!(rx.fec_delivery().ignored, 1);
+        assert!(rx.receive(&[7])?.0.is_empty());
+        assert!(rx.receive(&ROW1)?.0.is_empty()); // two missing members
+        let delivered = rx.receive(&packets[2])?.0;
+        // The ordinary arrival unlocks recovery of 3, then buffered 4/5.
+        assert_eq!(rx.fec_delivery().recovered, 1);
+        assert_eq!(delivered, [vec![18], vec![19], vec![20], vec![21]]);
+        assert_eq!(rx.frontier, 6);
+        assert!(Reliable::default()
+            .fec_delivery()
+            .rows()
+            .iter()
+            .all(|(_, v)| !v.is_empty()));
+        assert_eq!(
+            FecDelivery {
+                sender_repair_enabled: true,
+                ..Default::default()
+            }
+            .rows()[0]
+                .1,
+            "Active (automatic)"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn deferred_parity_survives_unknown_boundary_and_resumes_after_data_or_repair() -> Result<()> {
+        let at = Instant::now();
+        let mut tx = Reliable::default();
+        let packets = six(&mut tx)?;
+        let row3 = [7, 49, 0, 0, 0, 0, 0, 0, 0, 3, 1, 0, 15, 0, 0x15];
+        for repair_earlier in [false, true] {
+            let mut rx = Reliable::default();
+            for i in [0, 1, 3, 5] {
+                rx.receive_at(&packets[i], at)?;
+            }
+            assert!(rx.receive_at(&row3, at)?.0.is_empty());
+            assert_eq!(rx.fec_delivery().ignored, 0);
+            let cached = rx.fec_delivery().retained_packet_bytes;
+            let (frames, ack) =
+                rx.receive_at(if repair_earlier { &ROW0 } else { &packets[2] }, at)?;
+            assert_eq!(frames, [vec![18], vec![19], vec![20], vec![21]]);
+            assert_eq!(
+                rx.fec_delivery().recovered,
+                if repair_earlier { 2 } else { 1 }
+            );
+            assert_eq!(rx.fec_delivery().ignored, 0);
+            assert_eq!(&ack.unwrap()[10..18], &6u64.to_le_bytes());
+            assert!(cached > 0);
+            assert_eq!(rx.fec_rx.resume_deferred().len(), 0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn deferred_memory_pressure_keeps_parity_until_capacity_is_available() -> Result<()> {
+        let mut tx = Reliable::default();
+        let packets = six(&mut tx)?;
+        let mut rx = Reliable::default();
+        for i in [0, 1, 3, 4, 5] {
+            rx.receive(&packets[i])?;
+        }
+        let actual = rx.buffered;
+        rx.buffered = MAX_FRAME;
+        assert!(rx.receive(&ROW0)?.0.is_empty());
+        assert_eq!(rx.fec_delivery().ignored, 0);
+        rx.buffered = actual;
+        // Sequence 0 is not a member of this equation. Boundary/capacity
+        // retries must also work when the new ordinary seed is unrelated.
+        assert_eq!(
+            rx.receive(&packets[0])?.0,
+            [vec![18], vec![19], vec![20], vec![21]]
+        );
+        assert_eq!(rx.fec_delivery().recovered, 1);
+        assert_eq!(rx.fec_delivery().ignored, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn recovery_preflight_requires_known_consistent_bounded_group() -> Result<()> {
+        let mut tx = Reliable::default();
+        let packets = six(&mut tx)?;
+        let mut rx = Reliable::default();
+        assert_eq!(rx.recovery_check(&[], 0), RecoveryCheck::Invalid);
+        assert_eq!(rx.recovery_check(&packets[2], 2), RecoveryCheck::Deferred);
+        let mut invalid = packets[0].clone();
+        for count in [0u16, 16385] {
+            invalid[10..12].copy_from_slice(&count.to_le_bytes());
+            assert_eq!(rx.recovery_check(&invalid, 0), RecoveryCheck::Invalid);
+        }
+        rx.receive(&packets[0])?;
+        assert_eq!(rx.recovery_check(&packets[0], 0), RecoveryCheck::Invalid);
+        rx.buffered = MAX_FRAME;
+        assert_eq!(rx.recovery_check(&packets[1], 1), RecoveryCheck::Deferred);
+        rx.buffered = 0;
+        let mut second = packets[2].clone();
+        second[10..12].copy_from_slice(&2u16.to_le_bytes());
+        rx.receive(&second)?;
+        assert_eq!(rx.recovery_check(&packets[1], 1), RecoveryCheck::Valid);
+        let mut candidate = packets[1].clone();
+        candidate[10..12].copy_from_slice(&2u16.to_le_bytes());
+        assert_eq!(rx.recovery_check(&candidate, 1), RecoveryCheck::Valid);
+        candidate[10..12].copy_from_slice(&3u16.to_le_bytes());
+        assert_eq!(rx.recovery_check(&candidate, 1), RecoveryCheck::Invalid);
         Ok(())
     }
 }
