@@ -36,7 +36,7 @@ evoparseq-lowlat = { path = "../src-native/crates/lowlat" }
 pipewire = { version = "=0.8.0", features = ["v0_3_49"] }
 libopus_sys = { version = "=0.3.3", features = ["bundled", "static"] }
 rtrb = "=0.4.1"
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1.0.230", features = ["derive"] }
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "sync", "time", "net"] }
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "handshake", "rustls-tls-webpki-roots"] }
 webrtc = "=0.14.0"
