@@ -1,5 +1,5 @@
 //! Initial Phaze carrier policy. This is not ICE and never switches a live session.
-use anyhow::{Context, Result};
+use anyhow::Result;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
@@ -51,8 +51,11 @@ pub async fn connect(mode: Mode, connector: &mut impl Connector) -> Result<()> {
     let result = connector.direct().await;
     match result {
         Err(direct) if mode == Mode::Automatic && direct.is::<CandidateUnavailable>() => {
-            connector.relay().await.with_context(|| {
-                format!("Phaze automatic TURN fallback failed after direct probing ({direct:#})")
+            connector.relay().await.map_err(|relay| {
+                let message = format!(
+                    "Phaze TURN session failed ({relay}); direct probing failed earlier ({direct:#})"
+                );
+                relay.context(message)
             })
         }
         other => other,
@@ -133,9 +136,12 @@ mod tests {
             relay: Some(Err(anyhow::anyhow!("relay fixture failed"))),
             calls: vec![],
         };
-        let error = format!("{:#}", connect(Mode::Automatic, &mut f).await.unwrap_err());
-        assert!(error.contains("relay fixture failed"));
-        assert!(error.contains("fixture candidate timeout"));
+        let error = connect(Mode::Automatic, &mut f).await.unwrap_err();
+        // The product logs Display, not the full anyhow chain. Its primary
+        // message must include the actual relay session failure as well.
+        assert!(error.to_string().contains("relay fixture failed"));
+        assert!(error.to_string().contains("fixture candidate timeout"));
+        assert_eq!(error.root_cause().to_string(), "relay fixture failed");
         assert_eq!(f.calls, ["direct", "relay"]);
     }
     #[test]

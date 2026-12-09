@@ -1418,10 +1418,33 @@ mod tests {
                                         return Ok::<_, anyhow::Error>(())
                                     }
                                     Some(wire::Envelope::Reliable(payload)) => {
+                                        if !hello {
+                                            // Independent native-0.15 boundary check; do not
+                                            // let a mirrored Reliable encoder hide a regression.
+                                            ensure!(payload.len() >= 15 && payload[0] == 1);
+                                            ensure!(payload[2..10] == [0; 8]);
+                                            ensure!(payload[10..12] == [1, 0]);
+                                            ensure!(payload[14] == 18);
+                                        }
                                         let (_, ack) =
                                             reliable.receive_at(payload, Instant::now())?;
                                         if let Some(ack) = ack {
-                                            send(&mut server, &ack)?;
+                                            if !hello {
+                                                // Hand-built current stock timing ACK, including
+                                                // three new cumulative loss words, over real DTLS.
+                                                let mut native = vec![4, 0];
+                                                for word in [0u64, 1, 0, 1] {
+                                                    native.extend(word.to_le_bytes());
+                                                }
+                                                native.extend(1_000_000.0f64.to_le_bytes());
+                                                native.extend(2_000_000.0f64.to_le_bytes());
+                                                for word in [1u32, 0, 0] {
+                                                    native.extend(word.to_le_bytes());
+                                                }
+                                                send(&mut server, &native)?;
+                                            } else {
+                                                send(&mut server, &ack)?;
+                                            }
                                         }
                                         if !hello {
                                             hello = true;
