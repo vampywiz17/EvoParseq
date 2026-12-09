@@ -1212,6 +1212,11 @@ mod tests {
             assert_eq!(&request[13..17], &90_u32.to_be_bytes());
             view.stream_request_sent(7, initial_config);
             view.stage("dtls_authenticated");
+            let fec = evoparseq_host_interop::FecDelivery {
+                recovered: 7,
+                ..Default::default()
+            };
+            view.fec_delivery(fec);
             view.traffic(2048, 1024);
             assert!(view.authenticated);
             assert_eq!((view.received, view.sent), (2048, 1024));
@@ -1221,6 +1226,7 @@ mod tests {
                 .stats
                 .read()
                 .context("Missing first telemetry sample")?;
+            assert_eq!(before.phaze_fec, Some(fec));
             before.video_payload_bytes = Some(4_000);
             view.video(&[0; 129_000], false)?;
             view.traffic(127048, 63524);

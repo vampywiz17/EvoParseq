@@ -160,6 +160,10 @@ fn linux_phaze_poll_keeps_clipboard_focus_and_disconnect_permissions() {
         assert_eq!(sample.route, "Unknown");
         assert_eq!(sample.received, None);
         assert!(!adapter.playback.input_ready());
+        state.fec = Some(evoparseq_host_interop::FecDelivery {
+            recovered: 3,
+            ..Default::default()
+        });
         adapter.stage("dtls_authenticated");
         state.routing.stage("dtls_authenticated");
         adapter.next = Instant::now();
@@ -171,6 +175,7 @@ fn linux_phaze_poll_keeps_clipboard_focus_and_disconnect_permissions() {
         let sample = adapter.telemetry.bus.read().unwrap();
         assert_eq!(sample.route, "TURN");
         assert_eq!(sample.received, Some(128));
+        assert_eq!(sample.phaze_fec, state.fec);
         assert_eq!(sample.turn_protocol.as_deref(), Some("TLS"));
         assert!(adapter.playback.input_ready());
         adapter.playback.push_input(Desktop::Focus(true));

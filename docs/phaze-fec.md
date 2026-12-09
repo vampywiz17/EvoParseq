@@ -22,7 +22,9 @@ An equation with exactly one missing member can reconstruct it if its sequence
 is below the highest observed ordinary sequence and at/after the delivery head.
 The fragment count, length, receive/memory bounds and identifiable message group
 are checked before mutation or ACK. If an earlier unknown message boundary
-prevents validation, the adapter conservatively retains ARQ recovery. A recovered
+prevents validation or reassembly capacity is temporarily exhausted, the parity
+is retained within the same cache limits and reconsidered after ordinary data or
+another validated recovery. Only definite inconsistency discards it. A recovered
 member may unlock another equation. At most 64 candidate evaluations occur per
 incoming packet. Invalid optional parity is dropped without ending the session.
 Normal ordering, exactly-once delivery and reliable ACK handling are retained.

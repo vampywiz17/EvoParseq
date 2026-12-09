@@ -174,17 +174,25 @@ pub(crate) struct Recovery {
     pub(crate) sequence: u64,
     pub(crate) key: RepairKey,
 }
+struct Repair {
+    bytes: Vec<u8>,
+    deferred: bool,
+}
 struct Group {
     base: u64,
     profile: Profile,
-    parity: Vec<Option<Vec<u8>>>,
+    parity: Vec<Option<Repair>>,
 }
 impl Group {
     fn end(&self) -> u64 {
         self.base + self.profile.data_count() as u64
     }
     fn bytes(&self) -> usize {
-        self.parity.iter().flatten().map(Vec::capacity).sum()
+        self.parity
+            .iter()
+            .flatten()
+            .map(|p| p.bytes.capacity())
+            .sum()
     }
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -200,6 +208,7 @@ pub(crate) struct Receiver {
     groups: Vec<Group>,
     repair_bytes: usize,
     stats: ReceiveStats,
+    has_deferred: bool,
 }
 impl Receiver {
     pub(crate) fn remember(&mut self, sequence: u64, packet: Vec<u8>) -> Option<Vec<u8>> {
@@ -213,6 +222,39 @@ impl Receiver {
             retained_bytes: self.history.bytes + self.repair_bytes,
             ..self.stats
         }
+    }
+    pub(crate) fn defer(&mut self, key: RepairKey) {
+        if let Some(repair) = self
+            .groups
+            .iter_mut()
+            .find(|g| g.base == key.base && g.profile.id == key.profile)
+            .and_then(|g| g.parity[key.index].as_mut())
+        {
+            repair.deferred = true;
+            self.has_deferred = true;
+        }
+    }
+    // Retry only after ordinary data or a validated recovery may establish a
+    // missing boundary/free memory. Empty state has no scan or allocation.
+    pub(crate) fn resume_deferred(&mut self) -> Vec<RepairKey> {
+        if !std::mem::take(&mut self.has_deferred) {
+            return Vec::new();
+        }
+        let mut keys = Vec::new();
+        for group in &mut self.groups {
+            for (index, repair) in group.parity.iter_mut().enumerate() {
+                if let Some(repair) = repair {
+                    if std::mem::take(&mut repair.deferred) {
+                        keys.push(RepairKey {
+                            base: group.base,
+                            profile: group.profile.id,
+                            index,
+                        });
+                    }
+                }
+            }
+        }
+        keys
     }
     pub(crate) fn accepted(&mut self) {
         self.stats.recovered = self.stats.recovered.saturating_add(1);
@@ -285,7 +327,10 @@ impl Receiver {
             self.groups.len() - 1
         };
         self.repair_bytes += packet.capacity();
-        self.groups[pos].parity[index] = Some(packet);
+        self.groups[pos].parity[index] = Some(Repair {
+            bytes: packet,
+            deferred: false,
+        });
         Some(RepairKey {
             base,
             profile: profile.id,
@@ -299,7 +344,7 @@ impl Receiver {
             .find(|g| g.base == key.base && g.profile.id == key.profile)
         {
             if let Some(packet) = group.parity[key.index].take() {
-                self.repair_bytes -= packet.capacity();
+                self.repair_bytes -= packet.bytes.capacity();
                 self.stats.ignored = self.stats.ignored.saturating_add(1);
             }
         }
@@ -342,7 +387,11 @@ impl Receiver {
             .groups
             .iter()
             .find(|g| g.base == key.base && g.profile.id == key.profile)?;
-        let parity = group.parity[key.index].as_ref()?;
+        let repair = group.parity[key.index].as_ref()?;
+        if repair.deferred {
+            return None;
+        }
+        let parity = &repair.bytes;
         let lookup = |seq| {
             pending
                 .get(&seq)

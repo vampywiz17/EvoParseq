@@ -400,6 +400,13 @@ impl FecDelivery {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum RecoveryCheck {
+    Valid,
+    Deferred,
+    Invalid,
+}
+
 const RETRY_INTERVAL: Duration = Duration::from_millis(250);
 const MAX_RETRIES: u8 = 20;
 impl Reliable {
@@ -534,6 +541,11 @@ impl Reliable {
             seeds[0] = u64::from_le_bytes(b[2..10].try_into().unwrap());
             count = 1;
         }
+        let mut deferred = if count > 0 {
+            self.fec_rx.resume_deferred()
+        } else {
+            Vec::new()
+        };
         let mut recovered = false;
         let mut feedback = result.1.as_deref().and_then(ack_bandwidth);
         for _ in 0..crate::fec::MAX_RECOVERIES {
@@ -547,12 +559,25 @@ impl Reliable {
                         self.fec_rx.for_data(seq, self.next, highest, &self.packets)
                     })
                 });
+            let candidate = candidate.or_else(|| {
+                deferred.iter().find_map(|&key| {
+                    self.fec_rx
+                        .for_repair(key, self.next, highest, &self.packets)
+                })
+            });
             let Some(candidate) = candidate else {
                 break;
             };
-            if !self.valid_recovery(&candidate.packet, candidate.sequence) {
-                self.fec_rx.discard(candidate.key);
-                continue;
+            match self.recovery_check(&candidate.packet, candidate.sequence) {
+                RecoveryCheck::Valid => {}
+                RecoveryCheck::Invalid => {
+                    self.fec_rx.discard(candidate.key);
+                    continue;
+                }
+                RecoveryCheck::Deferred => {
+                    self.fec_rx.defer(candidate.key);
+                    continue;
+                }
             }
             let (mut frames, ack) = self.receive_plain_at(&candidate.packet, now, true)?;
             result.0.append(&mut frames);
@@ -560,6 +585,7 @@ impl Reliable {
             feedback = feedback.or_else(|| ack.as_deref().and_then(ack_bandwidth));
             self.fec_rx.accepted();
             recovered = true;
+            deferred.extend(self.fec_rx.resume_deferred());
             seeds[count] = candidate.sequence;
             count += 1;
         }
@@ -572,10 +598,13 @@ impl Reliable {
 
     // Validate optional repair before changing ACK, loss or application state.
     // Establish the message boundary from known headers; unknown earlier holes
-    // keep ordinary retransmission as the fallback instead of guessing a group.
-    fn valid_recovery(&self, bytes: &[u8], sequence: u64) -> bool {
-        if bytes.len() < 14 || sequence < self.next || self.buffered + bytes.len() > MAX_FRAME {
-            return false;
+    // defer validation without losing parity instead of guessing a group.
+    fn recovery_check(&self, bytes: &[u8], sequence: u64) -> RecoveryCheck {
+        if bytes.len() < 14 || sequence < self.next {
+            return RecoveryCheck::Invalid;
+        }
+        if self.buffered + bytes.len() > MAX_FRAME {
+            return RecoveryCheck::Deferred;
         }
         let mut start = self.next;
         while start <= sequence {
@@ -583,7 +612,7 @@ impl Reliable {
                 bytes
             } else {
                 let Some(first) = self.packets.get(&start) else {
-                    return false;
+                    return RecoveryCheck::Deferred;
                 };
                 first.as_slice()
             };
@@ -593,21 +622,25 @@ impl Reliable {
                 u64::from(u16::from_le_bytes(first[10..12].try_into().unwrap()))
             };
             if count == 0 || count > 16384 {
-                return false;
+                return RecoveryCheck::Invalid;
             }
             let end = start.saturating_add(count);
             if sequence < end {
                 if u64::from(u16::from_le_bytes(bytes[10..12].try_into().unwrap())) != count {
-                    return false;
+                    return RecoveryCheck::Invalid;
                 }
-                return self.packets.range(start..end).all(|(_, part)| {
+                return if self.packets.range(start..end).all(|(_, part)| {
                     part[0] == 1
                         && u64::from(u16::from_le_bytes(part[10..12].try_into().unwrap())) == count
-                });
+                }) {
+                    RecoveryCheck::Valid
+                } else {
+                    RecoveryCheck::Invalid
+                };
             }
             start = end;
         }
-        false
+        RecoveryCheck::Invalid
     }
 
     pub fn fec_delivery(&self) -> FecDelivery {
@@ -1823,13 +1856,10 @@ mod fec_integration_tests {
         assert_eq!(rx.fec_delivery().ignored, 1);
         assert!(rx.receive(&[7])?.0.is_empty());
         assert!(rx.receive(&ROW1)?.0.is_empty()); // two missing members
-        let mut delivered = rx.receive(&packets[2])?.0;
+        let delivered = rx.receive(&packets[2])?.0;
         // The ordinary arrival unlocks recovery of 3, then buffered 4/5.
         assert_eq!(rx.fec_delivery().recovered, 1);
-        assert_eq!(
-            delivered.drain(..).collect::<Vec<_>>(),
-            [vec![18], vec![19], vec![20], vec![21]]
-        );
+        assert_eq!(delivered, [vec![18], vec![19], vec![20], vec![21]]);
         assert_eq!(rx.frontier, 6);
         assert!(Reliable::default()
             .fec_delivery()
@@ -1849,31 +1879,84 @@ mod fec_integration_tests {
     }
 
     #[test]
+    fn deferred_parity_survives_unknown_boundary_and_resumes_after_data_or_repair() -> Result<()> {
+        let at = Instant::now();
+        let mut tx = Reliable::default();
+        let packets = six(&mut tx)?;
+        let row3 = [7, 49, 0, 0, 0, 0, 0, 0, 0, 3, 1, 0, 15, 0, 0x15];
+        for repair_earlier in [false, true] {
+            let mut rx = Reliable::default();
+            for i in [0, 1, 3, 5] {
+                rx.receive_at(&packets[i], at)?;
+            }
+            assert!(rx.receive_at(&row3, at)?.0.is_empty());
+            assert_eq!(rx.fec_delivery().ignored, 0);
+            let cached = rx.fec_delivery().retained_packet_bytes;
+            let (frames, ack) =
+                rx.receive_at(if repair_earlier { &ROW0 } else { &packets[2] }, at)?;
+            assert_eq!(frames, [vec![18], vec![19], vec![20], vec![21]]);
+            assert_eq!(
+                rx.fec_delivery().recovered,
+                if repair_earlier { 2 } else { 1 }
+            );
+            assert_eq!(rx.fec_delivery().ignored, 0);
+            assert_eq!(&ack.unwrap()[10..18], &6u64.to_le_bytes());
+            assert!(cached > 0);
+            assert_eq!(rx.fec_rx.resume_deferred().len(), 0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn deferred_memory_pressure_keeps_parity_until_capacity_is_available() -> Result<()> {
+        let mut tx = Reliable::default();
+        let packets = six(&mut tx)?;
+        let mut rx = Reliable::default();
+        for i in [0, 1, 3, 4, 5] {
+            rx.receive(&packets[i])?;
+        }
+        let actual = rx.buffered;
+        rx.buffered = MAX_FRAME;
+        assert!(rx.receive(&ROW0)?.0.is_empty());
+        assert_eq!(rx.fec_delivery().ignored, 0);
+        rx.buffered = actual;
+        // Sequence 0 is not a member of this equation. Boundary/capacity
+        // retries must also work when the new ordinary seed is unrelated.
+        assert_eq!(
+            rx.receive(&packets[0])?.0,
+            [vec![18], vec![19], vec![20], vec![21]]
+        );
+        assert_eq!(rx.fec_delivery().recovered, 1);
+        assert_eq!(rx.fec_delivery().ignored, 0);
+        Ok(())
+    }
+
+    #[test]
     fn recovery_preflight_requires_known_consistent_bounded_group() -> Result<()> {
         let mut tx = Reliable::default();
         let packets = six(&mut tx)?;
         let mut rx = Reliable::default();
-        assert!(!rx.valid_recovery(&[], 0));
-        assert!(!rx.valid_recovery(&packets[2], 2));
+        assert_eq!(rx.recovery_check(&[], 0), RecoveryCheck::Invalid);
+        assert_eq!(rx.recovery_check(&packets[2], 2), RecoveryCheck::Deferred);
         let mut invalid = packets[0].clone();
         for count in [0u16, 16385] {
             invalid[10..12].copy_from_slice(&count.to_le_bytes());
-            assert!(!rx.valid_recovery(&invalid, 0));
+            assert_eq!(rx.recovery_check(&invalid, 0), RecoveryCheck::Invalid);
         }
         rx.receive(&packets[0])?;
-        assert!(!rx.valid_recovery(&packets[0], 0));
+        assert_eq!(rx.recovery_check(&packets[0], 0), RecoveryCheck::Invalid);
         rx.buffered = MAX_FRAME;
-        assert!(!rx.valid_recovery(&packets[1], 1));
+        assert_eq!(rx.recovery_check(&packets[1], 1), RecoveryCheck::Deferred);
         rx.buffered = 0;
         let mut second = packets[2].clone();
         second[10..12].copy_from_slice(&2u16.to_le_bytes());
         rx.receive(&second)?;
-        assert!(rx.valid_recovery(&packets[1], 1));
+        assert_eq!(rx.recovery_check(&packets[1], 1), RecoveryCheck::Valid);
         let mut candidate = packets[1].clone();
         candidate[10..12].copy_from_slice(&2u16.to_le_bytes());
-        assert!(rx.valid_recovery(&candidate, 1));
+        assert_eq!(rx.recovery_check(&candidate, 1), RecoveryCheck::Valid);
         candidate[10..12].copy_from_slice(&3u16.to_le_bytes());
-        assert!(!rx.valid_recovery(&candidate, 1));
+        assert_eq!(rx.recovery_check(&candidate, 1), RecoveryCheck::Invalid);
         Ok(())
     }
 }
