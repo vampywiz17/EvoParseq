@@ -327,7 +327,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           New-Item -ItemType Directory -Path coverage -Force | Out-Null
-          cargo llvm-cov --locked --manifest-path src-native/crates/lowlat/Cargo.toml -p lowlat-net --features turn-stream --target ${{ matrix.target }} --lib --lcov --output-path coverage/lowlat-raw.info -- --test-threads=1
+          cargo llvm-cov --locked --manifest-path src-native/crates/lowlat/Cargo.toml -p lowlat-net -p lowlat-core --features lowlat-net/turn-stream --target ${{ matrix.target }} --lib --lcov --output-path coverage/lowlat-raw.info -- --test-threads=1
           if ($LASTEXITCODE -ne 0) { throw 'Native lowlat wait tests failed' }
           @'
           import os
