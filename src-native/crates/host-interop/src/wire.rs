@@ -113,7 +113,7 @@ impl VideoConfig {
 }
 
 pub(crate) fn ack_bandwidth(ack: &[u8]) -> Option<(f64, f64)> {
-    if ack.len() != 50 || ack[0] != 4 {
+    if ack.len() != 62 || ack[0] != 4 {
         return None;
     }
     Some((
@@ -314,6 +314,7 @@ pub struct Reliable {
     packets: BTreeMap<u64, Vec<u8>>,
     receive_buffers: crate::receive_buffers::ReceiveBuffers,
     ack_bitmap: u64,
+    loss: ReceiveLoss,
     bandwidth: crate::bandwidth::Bandwidth,
     tx_next: u64,
     outgoing: BTreeMap<u64, Pending>,
@@ -322,6 +323,30 @@ pub struct Reliable {
     input_packets: u64,
     input_retries: u64,
 }
+/// Cumulative receiver counters appended to Phaze 0.15 timing ACKs.
+/// Count each packet once as the contiguous frontier advances. Repair packets
+/// are optional parity and do not consume reliable sequence numbers. This
+/// receiver uses ordinary retransmission, so repaired packets are not claimed.
+#[derive(Default)]
+struct ReceiveLoss {
+    processed: u32,
+    retransmitted: u32,
+    bursts: u32,
+    previous_retransmitted: bool,
+}
+impl ReceiveLoss {
+    fn observe(&mut self, retransmitted: bool) {
+        self.processed = self.processed.wrapping_add(1);
+        if retransmitted {
+            self.retransmitted = self.retransmitted.wrapping_add(1);
+            if !self.previous_retransmitted {
+                self.bursts = self.bursts.wrapping_add(1);
+            }
+        }
+        self.previous_retransmitted = retransmitted;
+    }
+}
+
 struct Pending {
     bytes: Vec<u8>,
     last_sent: Option<Instant>,
@@ -360,8 +385,9 @@ impl Reliable {
         let mut out = Vec::new();
         for chunk in payload.chunks(1170) {
             let mut b = vec![1, 0];
-            b.extend((count as u16).to_le_bytes());
+            // Phaze 0.15 moved the sequence before the fragment count.
             b.extend(self.tx_next.to_le_bytes());
+            b.extend((count as u16).to_le_bytes());
             b.extend(((chunk.len() + 14) as u16).to_le_bytes());
             b.extend(chunk);
             self.outgoing.insert(
@@ -473,7 +499,7 @@ impl Reliable {
         }
         if matches!(b[0], 3 | 4) {
             ensure!(
-                b.len() == if b[0] == 3 { 34 } else { 50 },
+                b.len() == if b[0] == 3 { 34 } else { 62 },
                 "Invalid acknowledgment length"
             );
             let frontier = u64::from_le_bytes(b[10..18].try_into().unwrap());
@@ -514,11 +540,14 @@ impl Reliable {
             return Ok((Vec::new(), ack));
         }
         if !matches!(b[0], 1 | 5) {
+            // Type 7 is additional FEC parity in 0.15. It is not application
+            // data or an ACK. Ordinary type-1 retransmission remains the
+            // recovery path; never acknowledge a missing packet from parity.
             return Ok((Vec::new(), None));
         }
         ensure!(b.len() >= 14, "Truncated fragment");
-        let count = u16::from_le_bytes(b[2..4].try_into().unwrap()) as usize;
-        let seq = u64::from_le_bytes(b[4..12].try_into().unwrap());
+        let count = u16::from_le_bytes(b[10..12].try_into().unwrap()) as usize;
+        let seq = u64::from_le_bytes(b[2..10].try_into().unwrap());
         let len = u16::from_le_bytes(b[12..14].try_into().unwrap()) as usize;
         ensure!(
             len >= 14 && len <= b.len() && count > 0,
@@ -553,13 +582,14 @@ impl Reliable {
             }
         }
         if seq == self.frontier {
-            while self.packets.contains_key(&self.frontier) {
+            while let Some(packet) = self.packets.get(&self.frontier) {
+                self.loss.observe(packet[1] != 0);
                 self.frontier += 1;
             }
         }
         let mut frames = self.receive_buffers.take_batch();
         while let Some(first) = self.packets.get(&self.next) {
-            let count = u16::from_le_bytes(first[2..4].try_into().unwrap()) as u64;
+            let count = u16::from_le_bytes(first[10..12].try_into().unwrap()) as u64;
             if first[0] == 5 {
                 let part = self.packets.remove(&self.next).unwrap();
                 self.buffered -= part.len();
@@ -582,7 +612,7 @@ impl Reliable {
                 self.buffered -= part.len();
                 ensure!(
                     part[0] == 1
-                        && u16::from_le_bytes(part[2..4].try_into().unwrap()) as u64 == count,
+                        && u16::from_le_bytes(part[10..12].try_into().unwrap()) as u64 == count,
                     "Inconsistent fragment group"
                 );
                 frame.extend(&part[14..]);
@@ -614,6 +644,9 @@ impl Reliable {
         if let Some((low, high)) = feedback {
             ack.extend(low.to_le_bytes());
             ack.extend(high.to_le_bytes());
+            ack.extend(self.loss.processed.to_le_bytes());
+            ack.extend(self.loss.retransmitted.to_le_bytes());
+            ack.extend(self.loss.bursts.to_le_bytes());
         }
         Some(ack)
     }
@@ -857,19 +890,19 @@ fn malformed_fragments_cannot_reserve_messages_from_untrusted_counts() -> Result
     assert!(receiver.receive(&[1; 13]).is_err());
     let mut packet = vec![1; u16::MAX as usize];
     packet[1] = 0;
-    packet[2..4].copy_from_slice(&u16::MAX.to_le_bytes());
-    packet[4..12].copy_from_slice(&16384u64.to_le_bytes());
+    packet[10..12].copy_from_slice(&u16::MAX.to_le_bytes());
+    packet[2..10].copy_from_slice(&16384u64.to_le_bytes());
     packet[12..14].copy_from_slice(&u16::MAX.to_le_bytes());
     assert!(receiver.receive(&packet).is_err());
     assert_eq!(receiver.receive_buffers.growths(), (0, 0));
     let count = MAX_FRAME / packet.len();
     for seq in 0..count {
-        packet[4..12].copy_from_slice(&(seq as u64).to_le_bytes());
+        packet[2..10].copy_from_slice(&(seq as u64).to_le_bytes());
         let (frames, _) = receiver.receive(&packet)?;
         assert!(frames.is_empty());
         receiver.recycle_received(frames);
     }
-    packet[4..12].copy_from_slice(&(count as u64).to_le_bytes());
+    packet[2..10].copy_from_slice(&(count as u64).to_le_bytes());
     assert!(receiver.receive(&packet).is_err());
     assert_eq!(receiver.buffered, count * packet.len());
     assert_eq!(receiver.receive_buffers.growths(), (count, 0));
@@ -882,7 +915,7 @@ fn inconsistent_fragment_groups_remain_rejected_with_recycled_storage() -> Resul
     let mut sender = Reliable::default();
     let mut receiver = Reliable::default();
     let mut packets = sender.frame(&vec![4; 2000])?;
-    packets[1][2..4].copy_from_slice(&1u16.to_le_bytes());
+    packets[1][10..12].copy_from_slice(&1u16.to_le_bytes());
     let (frames, _) = receiver.receive(&packets[1])?;
     receiver.recycle_received(frames);
     assert!(receiver.receive(&packets[0]).is_err());
@@ -911,7 +944,7 @@ fn receive_frontier_releases_buffered_frames_and_keeps_ack_window() -> Result<()
         &[4u64, 3, 15].map(u64::to_le_bytes).concat()
     );
     let mut far = later[0].clone();
-    far[4..12].copy_from_slice(&67u64.to_le_bytes());
+    far[2..10].copy_from_slice(&67u64.to_le_bytes());
     let (_, ack) = receiver.receive(&far)?;
     assert_eq!(
         &ack.unwrap()[10..],
@@ -921,7 +954,7 @@ fn receive_frontier_releases_buffered_frames_and_keeps_ack_window() -> Result<()
     let ack = ack.unwrap();
     assert_eq!(&ack[..2], &[2, 0]);
     assert_eq!(&ack[2..], &[0u64, 4].map(u64::to_le_bytes).concat());
-    far[4..12].copy_from_slice(&68u64.to_le_bytes());
+    far[2..10].copy_from_slice(&68u64.to_le_bytes());
     let (_, ack) = receiver.receive(&far)?;
     assert_eq!(
         &ack.unwrap()[10..],
@@ -954,7 +987,7 @@ fn a_measured_train_extends_ack_without_advancing_sequence_for_probes() -> Resul
         assert!(frames.is_empty());
         if i == 7 {
             let ack = ack.unwrap();
-            assert_eq!(ack.len(), 50);
+            assert_eq!(ack.len(), 62);
             assert_eq!(ack[0], 4);
             assert_eq!(&ack[10..18], &5u64.to_le_bytes());
             let (lower_rate, upper_rate) = ack_bandwidth(&ack).unwrap();
@@ -1058,7 +1091,7 @@ fn ack_rtt_handles_selective_cumulative_duplicate_and_expired_samples() -> Resul
     let (_, ack) = receiver.receive(&first[0])?;
     let mut extended = ack.unwrap();
     extended[0] = 4;
-    extended.extend([0; 16]); // Unmapped feedback fields are not RTT measurements.
+    extended.extend([0; 28]); // Unmapped feedback fields are not RTT measurements.
     sender.receive_at(&extended, start + Duration::from_millis(70))?;
     assert_eq!(
         sender.rtt(start + Duration::from_millis(70)),
@@ -1220,7 +1253,7 @@ fn timing_feedback_also_acknowledges_outgoing_input() -> Result<()> {
     let (_, ack) = receiver.receive(&packet)?;
     let mut timing = ack.unwrap();
     timing[0] = 4;
-    timing.extend([0; 16]);
+    timing.extend([0; 28]);
     sender.receive(&timing)?;
     assert_eq!(sender.pending().count(), 0);
     timing.pop();
@@ -1344,4 +1377,133 @@ fn refresh_probe_changes_only_two_hz_words_and_keeps_physical_size_separate() ->
         hello(false, DisplayLayout::default())
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod phaze_015_tests {
+    use super::*;
+
+    #[test]
+    fn current_header_matches_independent_native_layout() -> Result<()> {
+        let mut tx = Reliable {
+            tx_next: 0x0102_0304_0506_0708,
+            ..Default::default()
+        };
+        assert_eq!(
+            tx.frame(&[18])?[0],
+            [1, 0, 8, 7, 6, 5, 4, 3, 2, 1, 1, 0, 15, 0, 18]
+        );
+
+        let mut rx = Reliable::default();
+        // Independent 0.15 fixture: type, retry, u64 sequence, u16 count/size.
+        let first = [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 15, 0, 18];
+        let (frames, ack) = rx.receive(&first)?;
+        assert_eq!(frames, [vec![18]]);
+        assert_eq!(&ack.unwrap()[10..18], &1u64.to_le_bytes());
+        assert_eq!(rx.loss.processed, 1);
+
+        // The formerly emitted header has count=0 under the current format.
+        let old = [1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 15, 0, 18];
+        let mut clean = Reliable::default();
+        assert!(clean
+            .receive(&old)
+            .unwrap_err()
+            .to_string()
+            .contains("Invalid fragment bounds"));
+        assert_eq!(clean.frontier, 0);
+        assert!(clean.packets.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn native_extended_ack_covers_sent_commands_and_keeps_bounds() -> Result<()> {
+        let mut tx = Reliable::default();
+        tx.frame(&[18])?;
+        tx.frame(&[20])?;
+        let mut ack = vec![4, 0];
+        for word in [0u64, 1, 1, 1] {
+            ack.extend(word.to_le_bytes());
+        }
+        ack.extend(1234.0f64.to_le_bytes());
+        ack.extend(5678.0f64.to_le_bytes());
+        for word in [2u32, 0, 0] {
+            ack.extend(word.to_le_bytes());
+        }
+        assert_eq!(ack.len(), 62);
+        assert_eq!(ack_bandwidth(&ack), Some((1234.0, 5678.0)));
+        for size in 0..62 {
+            assert!(tx.receive(&ack[..size]).is_err());
+        }
+        assert!(ack_bandwidth(&ack[..50]).is_none());
+        ack[0] = 3;
+        assert!(tx.receive(&ack).is_err());
+        ack[0] = 4;
+        ack[10..18].copy_from_slice(&3u64.to_le_bytes());
+        assert!(tx.receive(&ack).is_err());
+        assert_eq!(tx.pending().count(), 2);
+        ack[10..18].copy_from_slice(&1u64.to_le_bytes());
+        tx.receive(&ack)?;
+        assert_eq!(tx.pending().count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn loss_feedback_counts_contiguous_packets_once_and_retry_bursts() -> Result<()> {
+        let mut tx = Reliable::default();
+        let mut packets = (0..5)
+            .map(|_| tx.frame(&[18]).map(|mut p| p.remove(0)))
+            .collect::<Result<Vec<_>>>()?;
+        for index in [1, 2, 4] {
+            packets[index][1] = 1;
+        }
+        let mut rx = Reliable::default();
+        rx.receive(&packets[4])?;
+        assert_eq!(rx.loss.processed, 0);
+        for packet in &packets[..4] {
+            rx.receive(packet)?;
+        }
+        let ack = rx.ack(Some((1.0, 2.0))).unwrap();
+        assert_eq!(&ack[50..], &[5, 0, 0, 0, 3, 0, 0, 0, 2, 0, 0, 0]);
+        rx.receive(&packets[4])?;
+        assert_eq!(&rx.ack(Some((1.0, 2.0))).unwrap()[50..], &ack[50..]);
+        Ok(())
+    }
+
+    #[test]
+    fn cumulative_loss_words_wrap_like_native_u32_counters() {
+        let mut loss = ReceiveLoss {
+            processed: u32::MAX,
+            retransmitted: u32::MAX,
+            bursts: u32::MAX,
+            previous_retransmitted: false,
+        };
+        loss.observe(true);
+        assert_eq!((loss.processed, loss.retransmitted, loss.bursts), (0, 0, 0));
+        loss.observe(false);
+        loss.observe(true);
+        assert_eq!((loss.processed, loss.retransmitted, loss.bursts), (2, 1, 1));
+    }
+
+    #[test]
+    fn repair_parity_never_delivers_data_or_acknowledges_a_missing_packet() -> Result<()> {
+        let mut tx = Reliable::default();
+        let mut rx = Reliable::default();
+        let first = tx.frame(&[18])?.remove(0);
+        let second = tx.frame(&[20])?.remove(0);
+        let mut parity = vec![7, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 15, 0, 255];
+        assert_eq!(rx.receive(&parity)?, (Vec::new(), None));
+        assert!(rx.highest.is_none());
+        let (_, ack) = rx.receive(&first)?;
+        tx.receive(&ack.unwrap())?;
+        assert_eq!(tx.pending().count(), 1);
+        parity[2..10].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert_eq!(rx.receive(&parity)?, (Vec::new(), None));
+        assert_eq!(rx.frontier, 1);
+        // A missing ordinary packet is delivered/ACKed only when it arrives.
+        let (frames, ack) = rx.receive(&second)?;
+        assert_eq!(frames, [vec![20]]);
+        tx.receive(&ack.unwrap())?;
+        assert_eq!(tx.pending().count(), 0);
+        Ok(())
+    }
 }

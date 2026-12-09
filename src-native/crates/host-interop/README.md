@@ -4,6 +4,8 @@ This crate is EvoParseq's independent Rust implementation of the wire behavior
 needed to interoperate with compatible Phaze hosts. Initial observations used a
 Phaze 0.13.2 host in a maintainer-controlled test environment. The implementation
 uses original EvoParseq source and open-source Rust libraries.
+The reliable framing now targets Phaze 0.15 hosts; see
+[0.15 compatibility and FEC scope](../../../docs/phaze-015-interop.md).
 [Research and test-data provenance](../../../docs/INTEROPERABILITY.md)
 
 The adapter uses open-source Rust libraries: purecrypto (MIT) for DTLS 1.2/CID,

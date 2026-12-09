@@ -329,3 +329,11 @@ failure, no peer re-offer, and cancellation while the transport continues pollin
 They do not prove the cause of earlier unexplained live disconnects. Live tests
 on Windows/Linux/Android, direct and configured TURN routes, including a brief
 service-only interruption and a real peer/network loss, remain necessary.
+
+
+## Phaze 0.15 reliable framing
+
+[Phaze 0.15 interoperability observations](phaze-015-interop.md) record the
+operator-provided Linux/Windows 0.15.1 hashes, changed reliable data header and
+extended timing ACK, optional parity handling, and independent encrypted fixtures.
+This does not replace the authentication/CID boundary or implement native FEC.
