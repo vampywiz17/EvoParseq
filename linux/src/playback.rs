@@ -105,6 +105,14 @@ impl Playback {
         }
     }
 
+    pub fn use_phaze_queue_policy(&self) {
+        self.packets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .queue
+            .use_phaze_queue_policy();
+    }
+
     pub fn new(ui: eframe::egui::Context) -> Arc<Self> {
         Arc::new(Self {
             displays: OnceLock::new(),
@@ -426,6 +434,11 @@ impl Playback {
         }
         if state.suspended {
             state.queue.report.frames_dropped = state.queue.report.frames_dropped.saturating_add(1);
+            return Ok(false);
+        }
+        // Preserve the stock Phaze drop-incoming behavior without copying a
+        // compressed picture that cannot fit. Other transports still suspend.
+        if state.queue.discard_phaze_overflow(bytes.len()) {
             return Ok(false);
         }
         if state.queue.report.queue_depth >= MAX_FRAMES
@@ -769,4 +782,41 @@ mod loading_tests {
         cancelled.stop();
         assert!(cancelled.loading_frame(false).is_none());
     }
+}
+
+#[test]
+fn phaze_queue_pressure_preserves_primary_and_secondary_backlogs() -> Result<()> {
+    let ctx = eframe::egui::Context::default();
+    let root = Playback::new(ctx.clone());
+    root.use_phaze_queue_policy();
+    let displays = Arc::new(crate::display_routes::Displays::default());
+    root.attach_displays(&displays, 0);
+    *displays.primary.lock().unwrap() = Arc::downgrade(&root);
+    displays.open_phaze(1, 20, &ctx, false)?;
+    let peer = displays.get(1).unwrap().playback.clone();
+    for playback in [root, peer] {
+        let mut info = PacketInfo {
+            picture: true,
+            codec: crate::video_stream::Codec::H264,
+            idr: true,
+            parameters: false,
+        };
+        for _ in 0..MAX_FRAMES {
+            assert!(playback.submit_packet(&[0, 0, 1, 0x65, 1], info)?);
+            info.idr = false;
+        }
+        assert!(!playback.submit_packet(&[0, 0, 1, 0x41, 2], info)?);
+        playback.resume_if_ready(true)?;
+        {
+            let state = playback.packets.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(!state.suspended);
+            assert_eq!(state.queue.report.queue_depth, MAX_FRAMES);
+            assert_eq!(state.queue.reset_generation, 0);
+            assert!(!state.queue.report.recovering);
+            assert_eq!(state.queue.report.frames_dropped, 1);
+        }
+        assert_eq!(playback.decode_pending(|_| Ok(()))?, MAX_FRAMES);
+        assert!(playback.submit_packet(&[0, 0, 1, 0x41, 3], info)?);
+    }
+    Ok(())
 }

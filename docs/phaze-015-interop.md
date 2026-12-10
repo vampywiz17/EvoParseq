@@ -55,3 +55,41 @@ use the current header layout. New-code coverage remains subject to the existing
 The reported official-client display errors (Access lost/Access denied) are a
 separate host capture problem. Correcting reliable framing does not establish
 that those display errors are fixed.
+
+## Phaze 0.15.2 client queue-pressure behavior
+
+Read-only comparison on 2026-12-10 used the operator-supplied latest Linux
+package and installed Windows client. Both identify as 0.15.2:
+
+- Linux `phzapp` SHA-256 `4e5ee24c85ed53d57d51d5fb7e2060671ef0f127f500741efc9d807242236ef3`.
+  The encoded-picture enqueue branch at VA `0x8eb98a..0x8eb9ca` logs queue
+  pressure and returns to message processing when the incoming allocation
+  cannot be queued. Existing queued pictures remain in place.
+- Windows `phzapp.exe` SHA-256 `e74c4b7d584b75c19292317b21bafc76005bcdf0a392c2fc3374b80c9d0c6224`.
+  The encoded-picture branch at RVA `0x4ba38d` uses the queue helper at
+  `0x4bb910..0x4bb984`: allocation failure logs the named queue and returns.
+  This branch does not clear the queue, recreate the decoder, send a video
+  stop/start pair, consume a recovery attempt or disconnect the session.
+
+EvoParseq therefore explicitly selects drop-incoming behavior for Phaze video
+queues on Windows, Linux (primary and additional outputs), and Android TV.
+Queued compressed work, ordering and queue/memory limits remain bounded.
+Dropped incoming buffers use the existing bounded reuse pool. A cumulative,
+exponentially sampled overflow log avoids emitting a record for every dropped
+picture. Other transports keep their previous overflow/recovery policy.
+
+The stock Windows start/stop entry points at RVAs `0x4a4ba0`/`0x4a4c30`
+reach helpers `0x4ba930`/`0x4bab20`, which send application messages 3/4.
+This corroborates the existing interoperable stop/start commands, but does
+not establish that queue pressure should trigger them. The 3-attempt limit,
+30-second/30-progress-frame replenishment, 1-second request throttle, 5-second
+recovery deadline and native-operation watchdogs are EvoParseq policy; no
+matching stock policy has been established. They remain for actual decoder
+failures and bounded native operations, rather than ordinary Phaze queue pressure.
+
+These are observations of selected binary paths, not a published Phaze standard,
+a complete reconstruction of every decoder error path, or a live validation of
+all drivers. The inspected native decode paths can recreate decoder state on
+stream initialization flags and continue processing after a failed decode; this
+does not by itself establish equivalence with EvoParseq's HRESULT handling.
+No vendor binary or implementation is incorporated into the repository.

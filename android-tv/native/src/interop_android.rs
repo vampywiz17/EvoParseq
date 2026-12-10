@@ -23,7 +23,7 @@ pub fn run(request: Request, stop: &AtomicBool, status: &Mutex<Value>) -> Result
         controllers,
         ..
     } = request;
-    let video = crate::video_android::Pipeline::start(window, choices)?;
+    let video = crate::video_android::Pipeline::start(window, choices, true)?;
     let mut audio = audio_android::Output::prepare(prefs.audio, &audio_inventory, false);
     let pcm = crate::audio_stream::DecodedPcm::stereo(prefs.audio.maximum());
     let receiver = pcm.receiver();

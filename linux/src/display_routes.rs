@@ -84,6 +84,9 @@ impl Displays {
         let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
         ensure!(slots[stream - 1].is_none(), "Display is already open");
         let playback = Playback::new(ctx.clone());
+        if phaze_output.is_some() {
+            playback.use_phaze_queue_policy();
+        }
         playback.attach_displays(self, stream);
         playback
             .local_cursor

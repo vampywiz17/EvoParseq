@@ -331,6 +331,8 @@ pub struct Queue {
     pub stream_generation: u64,
     recovery_started: Option<Instant>,
     recovery_attempts: u8,
+    phaze_drop_on_overflow: bool,
+    phaze_overflow_drops: u64,
     recovery_healthy_since: Option<(Instant, u64)>,
     optional_setup: bool,
     request_pending: bool,
@@ -356,6 +358,8 @@ impl Default for Queue {
             stream_generation: 0,
             recovery_started: None,
             recovery_attempts: 0,
+            phaze_drop_on_overflow: false,
+            phaze_overflow_drops: 0,
             recovery_healthy_since: None,
             optional_setup: false,
             request_pending: false,
@@ -365,6 +369,34 @@ impl Default for Queue {
 }
 
 impl Queue {
+    /// Explicit Phaze session setup only; other transports retain their policy.
+    pub fn use_phaze_queue_policy(&mut self) {
+        self.phaze_drop_on_overflow = true;
+    }
+
+    /// Called after input validation, before allocating/copying an incoming
+    /// picture when an adapter already knows its size.
+    pub fn discard_phaze_overflow(&mut self, incoming_bytes: usize) -> bool {
+        if !self.phaze_drop_on_overflow
+            || (self.frames.len() < MAX_FRAMES
+                && self.report.queue_bytes.saturating_add(incoming_bytes) <= MAX_BYTES)
+        {
+            return false;
+        }
+        self.phaze_overflow_drops = self.phaze_overflow_drops.saturating_add(1);
+        self.report.frames_dropped = self.report.frames_dropped.saturating_add(1);
+        if self.phaze_overflow_drops.is_power_of_two() {
+            crate::event_log::record(
+                "WARN",
+                "video_queue_overflow_drop",
+                serde_json::json!({"reason":"phaze_compressed_queue_full",
+                    "overflow_drops":self.phaze_overflow_drops,
+                    "queue_depth":self.report.queue_depth,"queue_bytes":self.report.queue_bytes}),
+            );
+        }
+        true
+    }
+
     pub fn begin_native_call(&mut self, operation: NativeOperation, now: Instant) {
         self.check_native_call(now);
         if !self.native_stalled {
@@ -494,10 +526,17 @@ impl Queue {
             self.recycle(bytes);
             return false;
         }
+        // Stock Phaze 0.15.2 retains queued work and drops the incoming
+        // picture. Queue pressure alone must not restart the host stream,
+        // recreate the decoder or exhaust a decoder-error budget.
+        if self.discard_phaze_overflow(bytes.len()) {
+            self.recycle(bytes);
+            return false;
+        }
         if self.frames.len() >= MAX_FRAMES
             || self.report.queue_bytes.saturating_add(bytes.len()) > MAX_BYTES
         {
-            // Following deltas are unusable after a missing reference picture.
+            // Preserve the existing recovery policy of other transports.
             self.recover_for(Instant::now(), "compressed_queue_full");
             self.report.frames_dropped = self.report.frames_dropped.saturating_add(1);
             return false;
@@ -1414,6 +1453,126 @@ mod tests {
         snapshot.hardware_decode = Some(false);
         assert_eq!(snapshot.hardware_decode_status(), "No");
     }
+    #[test]
+    fn phaze_overflow_keeps_queued_frames_and_drops_only_new_arrivals() {
+        let now = Instant::now();
+        let mut q = Queue::default();
+        q.use_phaze_queue_policy();
+        for index in 0..MAX_FRAMES {
+            assert!(q.submit(&[index as u8], index == 0, false, index as i64));
+        }
+        // Both pictures and parameter/IDR packets follow the same full-queue policy.
+        for (idr, parameters) in [(false, false), (true, false), (false, true)] {
+            assert!(!q.submit(&[255], idr, parameters, 100));
+            assert_eq!(q.report.queue_depth, MAX_FRAMES);
+            assert_eq!(q.report.queue_bytes, MAX_FRAMES);
+            assert_eq!(q.reset_generation, 0);
+            assert_eq!(q.recovery_attempts, 0);
+            assert!(!q.report.recovering);
+            assert!(!q.report.waiting_for_idr);
+            assert!(q.take_keyframe_request(now).is_none());
+            assert!(q.report.failure_stage.is_none());
+        }
+        assert_eq!(q.phaze_overflow_drops, 3);
+        assert_eq!(q.report.frames_dropped, 3);
+        for index in 0..MAX_FRAMES {
+            let frame = q.pop().unwrap();
+            assert_eq!(frame.bytes, [index as u8]);
+            assert_eq!(frame.timestamp_100ns, index as i64);
+        }
+        // The worker can resume on the next ordinary picture without a stream restart.
+        assert!(q.submit(&[42], false, false, 101));
+        assert_eq!(q.pop().unwrap().bytes, [42]);
+    }
+
+    #[test]
+    fn repeated_phaze_queue_pressure_never_exhausts_a_decoder_error_budget() {
+        let now = Instant::now();
+        let mut q = Queue::default();
+        q.use_phaze_queue_policy();
+        for attempt in 0..3 {
+            assert!(q.recover(now + Duration::from_secs(attempt)));
+            q.recovered(now + Duration::from_secs(attempt));
+        }
+        for burst in 0..8 {
+            for index in 0..MAX_FRAMES {
+                assert!(q.submit(&[1], index == 0, false, index as i64));
+            }
+            for _ in 0..5 {
+                assert!(!q.submit(&[2], false, false, 100));
+            }
+            assert_eq!(q.recovery_attempts, 3);
+            assert_eq!(q.reset_generation, 3);
+            assert!(q.report.failure_stage.is_none());
+            assert!(q
+                .take_keyframe_request(now + Duration::from_secs(60 * burst))
+                .is_none());
+            while let Some(frame) = q.pop() {
+                q.recycle(frame.bytes);
+            }
+        }
+        assert_eq!(q.phaze_overflow_drops, 40);
+        assert_eq!(q.report.frames_dropped, 40);
+        // A genuine fourth decoder failure still follows the existing bounded policy.
+        assert!(!q.recover(now + Duration::from_secs(600)));
+        assert_eq!(q.report.failure_stage, Some("video-recovery-exhausted"));
+    }
+
+    #[test]
+    fn phaze_byte_budget_drops_incoming_buffers_and_preserves_input_validation() {
+        let mut q = Queue::default();
+        q.use_phaze_queue_policy();
+        let packet_bytes = crate::control::MAX_CHANNEL_MESSAGE.min(MAX_BYTES);
+        for index in 0..MAX_BYTES / packet_bytes {
+            assert!(q.submit_codec(
+                vec![1; packet_bytes],
+                index == 0,
+                false,
+                index as i64,
+                crate::video_stream::Codec::H264
+            ));
+        }
+        assert!(!q.submit(&[2], false, false, 99));
+        assert_eq!(q.report.queue_depth, MAX_BYTES / packet_bytes);
+        assert_eq!(q.report.queue_bytes, MAX_BYTES);
+        let mut retained_bytes = 0;
+        while let Some(frame) = q.pop() {
+            retained_bytes += frame.bytes.len();
+        }
+        assert_eq!(retained_bytes, MAX_BYTES);
+        assert!(q.report.failure_stage.is_none());
+        assert!(!q.submit_codec_limit(
+            vec![3; 9],
+            true,
+            false,
+            2,
+            crate::video_stream::Codec::H264,
+            8
+        ));
+        assert_eq!(q.report.failure_stage, Some("video-input-too-large"));
+    }
+
+    #[test]
+    fn phaze_setup_pressure_does_not_restart_the_stream_or_disable_native_watchdogs() {
+        let now = Instant::now();
+        let mut q = Queue::default();
+        q.use_phaze_queue_policy();
+        q.optional_setup(true);
+        q.begin_native_call(NativeOperation::Setup, now);
+        for _ in 0..MAX_FRAMES {
+            assert!(q.submit(&[1], true, false, 0));
+        }
+        assert!(!q.submit(&[2], true, false, 1));
+        assert_eq!(q.report.queue_depth, MAX_FRAMES);
+        assert_eq!(q.report.recovery_reason, None);
+        assert!(q.take_keyframe_request(now).is_none());
+        q.check_native_call(now + Duration::from_secs(10));
+        assert_eq!(
+            q.report.failure_stage,
+            Some("video-native-setup-timeout-restart-required")
+        );
+    }
+
     #[test]
     fn overflow_discards_dependencies_and_waits_for_a_new_keyframe() {
         let mut q = Queue::default();

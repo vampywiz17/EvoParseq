@@ -436,11 +436,15 @@ impl Pipeline {
             .low_latency()
             .then(WorkerWake::create)
             .flatten();
-        let shared = Arc::new((
-            Mutex::new(Queue::with_display_policy(policy)),
-            Condvar::new(),
-            wake,
-        ));
+        let mut queue = Queue::with_display_policy(policy);
+        if window
+            .session
+            .phaze
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            queue.use_phaze_queue_policy();
+        }
+        let shared = Arc::new((Mutex::new(queue), Condvar::new(), wake));
         shared
             .0
             .lock()

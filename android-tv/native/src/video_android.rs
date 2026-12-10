@@ -113,14 +113,17 @@ pub struct Pipeline {
     started: Instant,
 }
 impl Pipeline {
-    pub fn start(window: NativeWindow, choices: Choices) -> Result<Arc<Self>> {
+    pub fn start(window: NativeWindow, choices: Choices, phaze: bool) -> Result<Arc<Self>> {
         ensure!(ACTIVE.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire).is_ok(),
             "The previous video decoder is still closing. Retry shortly; restart the app if it persists.");
         let lease = Lease;
+        let mut queue =
+            Queue::with_display_policy(crate::video_output::DisplayCatchUpPolicy::Adaptive);
+        if phaze {
+            queue.use_phaze_queue_policy();
+        }
         let state = Arc::new(State {
-            queue: Mutex::new(Queue::with_display_policy(
-                crate::video_output::DisplayCatchUpPolicy::Adaptive,
-            )),
+            queue: Mutex::new(queue),
             thread: OnceLock::new(),
             counters: Arc::default(),
         });
