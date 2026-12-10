@@ -608,6 +608,7 @@ impl Playback {
             };
             let started = Instant::now();
             let result = decode(&frame.bytes, frame.codec, frame.rotation);
+            let finished = Instant::now();
             {
                 let mut state = self.packets.lock().unwrap_or_else(|e| e.into_inner());
                 state
@@ -615,7 +616,7 @@ impl Playback {
                     .report
                     .local_timing
                     .decoder_service
-                    .record(started.elapsed());
+                    .record(finished.saturating_duration_since(started));
                 if result.is_ok() {
                     state.queue.report.frames_decoded = state
                         .queue
@@ -623,7 +624,7 @@ impl Playback {
                         .frames_decoded
                         .saturating_add(u64::from(frame.picture));
                     if frame.idr && generation == state.queue.reset_generation && !state.suspended {
-                        state.queue.recovered();
+                        state.queue.recovered(finished);
                     }
                 }
                 state.queue.recycle(std::mem::take(&mut frame.bytes));

@@ -6,6 +6,10 @@ use std::time::{Duration, Instant};
 // Allow bounded headroom while Media Foundation initializes its first device.
 pub const MAX_FRAMES: usize = 32;
 pub const MAX_BYTES: usize = 8 * 1024 * 1024;
+// Replenish after a quiet interval with verified decoder output, never just
+// because wall-clock time passed while a decoder was stalled or idle.
+const RECOVERY_HEALTH_INTERVAL: Duration = Duration::from_secs(30);
+const RECOVERY_HEALTH_FRAMES: u64 = 30;
 
 /// Direct encoded-video delivery boundary for Linux native frontends and
 /// host-side transport tests. The transport must not depend on a UI toolkit.
@@ -325,6 +329,7 @@ pub struct Queue {
     pub stream_generation: u64,
     recovery_started: Option<Instant>,
     recovery_attempts: u8,
+    recovery_healthy_since: Option<(Instant, u64)>,
     optional_setup: bool,
     request_pending: bool,
     last_request: Option<Instant>,
@@ -349,6 +354,7 @@ impl Default for Queue {
             stream_generation: 0,
             recovery_started: None,
             recovery_attempts: 0,
+            recovery_healthy_since: None,
             optional_setup: false,
             request_pending: false,
             last_request: None,
@@ -616,6 +622,15 @@ impl Queue {
             return false;
         }
         let warmup = self.optional_setup && reason == "compressed_queue_full";
+        let budget_replenished = !warmup
+            && self.recovery_healthy_since.is_some_and(|(since, decoded)| {
+                now.saturating_duration_since(since) >= RECOVERY_HEALTH_INTERVAL
+                    && self.report.frames_decoded.saturating_sub(decoded) >= RECOVERY_HEALTH_FRAMES
+            });
+        if budget_replenished {
+            self.recovery_attempts = 0;
+        }
+        self.recovery_healthy_since = None;
         if !warmup && self.recovery_attempts >= 3 {
             self.fail("video-recovery-exhausted", None);
             return false;
@@ -634,6 +649,7 @@ impl Queue {
             serde_json::json!({
                 "reason":self.report.recovery_reason,"queue_depth":self.report.queue_depth,
                 "queue_bytes":self.report.queue_bytes,"attempt":self.recovery_attempts,
+                "budget_replenished":budget_replenished,
             }),
         );
         self.reset_generation += 1;
@@ -656,6 +672,7 @@ impl Queue {
     /// compressed frames, especially an already received random-access picture,
     /// and keep the existing keyframe deadline/rate limit if one is needed.
     pub fn begin_format_change(&mut self, now: Instant, needs_keyframe: bool) {
+        self.recovery_healthy_since = None;
         self.report.decoder_initialized = false;
         if needs_keyframe {
             self.report.waiting_for_idr = true;
@@ -696,7 +713,10 @@ impl Queue {
         Some(codec)
     }
 
-    pub fn recovered(&mut self) {
+    pub fn recovered(&mut self, now: Instant) {
+        if self.report.recovering && !self.optional_setup {
+            self.recovery_healthy_since = Some((now, self.report.frames_decoded));
+        }
         self.report.recovery_reason = None;
         self.report.waiting_for_idr = false;
         self.recovery_started = None;
@@ -899,7 +919,7 @@ mod tests {
             let frame = q.pop().unwrap();
             assert_eq!(frame.codec, next);
             assert_eq!(frame.bytes.as_ptr(), pointer);
-            q.recovered();
+            q.recovered(Instant::now());
         }
         q.stopped = true;
         assert!(!q.encoder_rebuilt(Instant::now()));
@@ -1159,7 +1179,7 @@ mod tests {
         assert!(q.recover(now + Duration::from_secs(1)));
         q.request_failed(old);
         assert_eq!(q.report.failure_stage, None);
-        q.recovered();
+        q.recovered(now);
         q.request_failed(q.reset_generation);
         assert_eq!(q.report.failure_stage, None);
         assert!(q.recover(now + Duration::from_secs(2)));
@@ -1184,7 +1204,7 @@ mod tests {
         queue.begin_format_change(now, true);
         assert!(queue.take_keyframe_request(now).is_some());
         assert!(queue.pop().unwrap().idr);
-        queue.recovered();
+        queue.recovered(now);
         assert!(queue.submit(&[3], false, false, 2));
         queue.begin_format_change(now, true);
         // A second boundary still respects the existing keyframe rate limit.
@@ -1212,7 +1232,7 @@ mod tests {
         assert!(q
             .take_keyframe_request(now + Duration::from_secs(1))
             .is_some());
-        q.recovered();
+        q.recovered(now);
         assert!(q.recover(now + Duration::from_secs(2)));
         assert!(!q.recover(now + Duration::from_secs(3)));
         assert_eq!(q.report.failure_stage, Some("video-recovery-exhausted"));
@@ -1231,6 +1251,115 @@ mod tests {
         assert!(!q.recover(now));
         assert_eq!(q.take_keyframe_request(now), None);
     }
+    #[test]
+    fn isolated_stalls_replenish_the_budget_instead_of_accumulating_for_the_session() {
+        let now = Instant::now();
+        let mut q = Queue::default();
+        // Replay the observed spacing: 192 s, 26 s, then 185 s between stalls.
+        for (seconds, expected_attempt, decoded) in [
+            (0, 1, 0),
+            (192, 1, 11_000),
+            (218, 2, 12_500),
+            (403, 1, 23_000),
+        ] {
+            q.report.frames_decoded = decoded;
+            assert!(q.recover(now + Duration::from_secs(seconds)));
+            assert_eq!(q.recovery_attempts, expected_attempt);
+            q.recovered(now + Duration::from_secs(seconds + 1));
+            assert!(!q.report.recovering);
+            assert!(q.report.failure_stage.is_none());
+        }
+    }
+
+    #[test]
+    fn recovery_health_requires_both_time_and_further_decoded_outputs() {
+        let now = Instant::now();
+        for (elapsed, outputs, expected) in [(29, 1000, 2), (30, 29, 2), (30, 30, 1)] {
+            let mut q = Queue::default();
+            q.report.frames_decoded = 100;
+            assert!(q.recover(now));
+            q.recovered(now + Duration::from_secs(1));
+            q.report.frames_decoded += outputs;
+            // Normal output notifications must not restart the health interval.
+            q.recovered(now + Duration::from_secs(2));
+            assert!(q.recover(now + Duration::from_secs(1 + elapsed)));
+            assert_eq!(q.recovery_attempts, expected);
+        }
+    }
+
+    #[test]
+    fn elapsed_time_and_output_cannot_replenish_an_unrecovered_decoder() {
+        let now = Instant::now();
+        let mut q = Queue::default();
+        for seconds in [0, 60, 120] {
+            q.report.frames_decoded += 100;
+            assert!(q.recover(now + Duration::from_secs(seconds)));
+        }
+        q.report.frames_decoded += 100;
+        assert!(!q.recover(now + Duration::from_secs(180)));
+        assert_eq!(q.report.failure_stage, Some("video-recovery-exhausted"));
+    }
+
+    #[test]
+    fn brief_successes_do_not_enable_an_unbounded_recovery_loop() {
+        let now = Instant::now();
+        let mut q = Queue::default();
+        for seconds in 0..3 {
+            assert!(q.recover(now + Duration::from_secs(seconds)));
+            q.report.frames_decoded += 60;
+            q.recovered(now + Duration::from_secs(seconds));
+        }
+        assert!(!q.recover(now + Duration::from_secs(3)));
+        assert_eq!(q.report.failure_stage, Some("video-recovery-exhausted"));
+    }
+
+    #[test]
+    fn format_and_optional_setup_boundaries_interrupt_recovery_health() {
+        let now = Instant::now();
+        for needs_keyframe in [false, true] {
+            let mut q = Queue::default();
+            assert!(q.recover(now));
+            q.recovered(now);
+            q.report.frames_decoded = 100;
+            q.begin_format_change(now + Duration::from_secs(10), needs_keyframe);
+            assert!(q.recover(now + Duration::from_secs(31)));
+            assert_eq!(q.recovery_attempts, 2);
+        }
+        let mut q = Queue::default();
+        assert!(q.recover(now));
+        q.recovered(now);
+        q.report.frames_decoded = 100;
+        q.optional_setup(true);
+        assert!(q.recover_for(now + Duration::from_secs(31), "compressed_queue_full"));
+        assert_eq!(q.recovery_attempts, 1);
+        q.recovered(now + Duration::from_secs(32));
+        q.optional_setup(false);
+        assert!(q.recover(now + Duration::from_secs(90)));
+        assert_eq!(q.recovery_attempts, 2);
+    }
+
+    #[test]
+    fn replenished_budget_keeps_keyframe_rate_limit_and_timeout() {
+        let now = Instant::now();
+        let mut q = Queue::default();
+        assert!(q.submit(&[1], true, false, 0));
+        assert!(q.recover(now));
+        q.recovered(now);
+        q.report.frames_decoded = 100;
+        // A recent format-boundary request shares the existing rate limiter.
+        q.last_request = Some(now + Duration::from_secs(30));
+        assert!(q.recover(now + Duration::from_secs(30)));
+        assert_eq!(q.recovery_attempts, 1);
+        assert!(q
+            .take_keyframe_request(now + Duration::from_secs(30))
+            .is_none());
+        assert!(q
+            .take_keyframe_request(now + Duration::from_secs(31))
+            .is_some());
+        q.check_recovery(now + Duration::from_secs(35));
+        assert_eq!(q.report.failure_stage, Some("video-recovery-timeout"));
+    }
+
     #[test]
     fn compressed_buffers_are_reused_only_after_the_frame_is_consumed() {
         let mut q = Queue::default();

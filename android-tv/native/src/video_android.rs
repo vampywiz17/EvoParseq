@@ -572,6 +572,10 @@ fn run(state: &State, window: &NativeWindow, choices: Choices) -> Result<()> {
             if queue.stopped || queue.report.failure_stage.is_some() {
                 return Ok(());
             }
+            // Successfully rendered MediaCodec outputs are a conservative
+            // decoder-progress count for the shared recovery budget. Reuse the
+            // existing worker lock and cumulative counter; no Surface readback.
+            queue.report.frames_decoded = state.counters.outputs.load(Ordering::Relaxed);
             if crate::decode_state::retire_pending(&mut queue, &mut generation, &mut pending) {
                 prepared = false;
                 waiting_idr = true;
@@ -669,7 +673,7 @@ fn run(state: &State, window: &NativeWindow, choices: Choices) -> Result<()> {
                 .queue
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .recovered();
+                .recovered(Instant::now());
         }
         if let Some(d) = decoder.as_mut() {
             if !d.feed(frame)? {

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Replenish the native video recovery budget after at least 30 seconds without another recovery and 30 further decoded outputs. Isolated queue stalls no longer exhaust a session-long counter; rapid repeated failures and existing recovery deadlines remain bounded.
+
 ## v0.9.9-dev.5 — Phaze 0.15 reliability, FEC and lowlat transaction IDs (2026-12-09)
 
 This development preview builds on **EvoParseq v0.9.9-dev.4**. It includes Windows x64, the distribution-signed Android TV APK and the experimental Linux x86_64 Flatpak. All three clients report **0.9.9-dev.5**.

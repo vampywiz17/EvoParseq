@@ -1153,7 +1153,7 @@ fn run(
                 && !awaiting_random_access
                 && q.report.frames_decoded > decoded_before
             {
-                q.recovered();
+                q.recovered(feed_finished);
             }
             retry_pending = q.reset_generation == generation
                 && !q.stopped
