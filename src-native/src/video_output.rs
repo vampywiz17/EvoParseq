@@ -6,8 +6,10 @@ use std::time::{Duration, Instant};
 // Allow bounded headroom while Media Foundation initializes its first device.
 pub const MAX_FRAMES: usize = 32;
 pub const MAX_BYTES: usize = 8 * 1024 * 1024;
-// Replenish after a quiet interval with verified decoder output, never just
+// Replenish after a quiet interval with native decoder progress, never just
 // because wall-clock time passed while a decoder was stalled or idle.
+// Windows counts decoded output; Linux counts successful picture submissions;
+// Android supplies successfully rendered MediaCodec output releases.
 const RECOVERY_HEALTH_INTERVAL: Duration = Duration::from_secs(30);
 const RECOVERY_HEALTH_FRAMES: u64 = 30;
 
