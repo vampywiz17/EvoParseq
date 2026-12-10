@@ -12,7 +12,7 @@ use ash::{ext, khr, vk};
 use hashbrown::hash_map::Entry;
 use parking_lot::Mutex;
 
-use super::{conv, RawTlasInstance};
+use super::{RawTlasInstance, conv};
 use crate::TlasInstance;
 
 impl super::DeviceShared {
@@ -648,6 +648,7 @@ impl super::Device {
 
         super::Texture {
             raw: vk_image,
+            sampled_plane: None,
             drop_guard,
             external_memory: None,
             block: None,
@@ -655,6 +656,40 @@ impl super::Device {
             copy_size: desc.copy_extent(),
             identity,
         }
+    }
+
+    /// Borrow a read-only plane of a mutable native multi-planar video image.
+    /// This Linux adapter exposes Vulkan plane-compatible formats missing from
+    /// wgpu 27; it does not allocate or copy an image.
+    ///
+    /// # Safety
+    /// The caller must retain the image via `drop_callback`, pass the selected
+    /// plane's compatible R8/R16 format and full plane extent in `desc`, and use
+    /// RESOURCE/TEXTURE_BINDING only. The native owner initializes/transitions
+    /// the complete non-disjoint image and keeps it SHADER_READ_ONLY_OPTIMAL
+    /// during sampling, synchronized against decoding. No copies, clears,
+    /// storage access, attachments or wgpu-managed layout changes are allowed.
+    pub unsafe fn texture_from_raw_video_plane(
+        &self,
+        image: vk::Image,
+        desc: &crate::TextureDescriptor,
+        plane: vk::ImageAspectFlags,
+        drop_callback: crate::DropCallback,
+    ) -> super::Texture {
+        assert!(matches!(
+            desc.format,
+            wgt::TextureFormat::R8Unorm | wgt::TextureFormat::R16Unorm
+        ));
+        assert_eq!(desc.usage, wgt::TextureUses::RESOURCE);
+        assert!(matches!(
+            plane,
+            vk::ImageAspectFlags::PLANE_0
+                | vk::ImageAspectFlags::PLANE_1
+                | vk::ImageAspectFlags::PLANE_2
+        ));
+        let mut texture = unsafe { self.texture_from_raw(image, desc, Some(drop_callback)) };
+        texture.sampled_plane = Some(plane);
+        texture
     }
 
     #[cfg(windows)]
@@ -823,6 +858,7 @@ impl super::Device {
 
         Ok(super::Texture {
             raw: image.raw,
+            sampled_plane: None,
             drop_guard: None,
             external_memory: Some(memory),
             block: None,
@@ -1310,6 +1346,7 @@ impl crate::Device for super::Device {
 
         Ok(super::Texture {
             raw: image.raw,
+            sampled_plane: None,
             drop_guard: None,
             external_memory: None,
             block: Some(block),
@@ -1343,7 +1380,10 @@ impl crate::Device for super::Device {
         texture: &super::Texture,
         desc: &crate::TextureViewDescriptor,
     ) -> Result<super::TextureView, crate::DeviceError> {
-        let subresource_range = conv::map_subresource_range(&desc.range, texture.format);
+        let mut subresource_range = conv::map_subresource_range(&desc.range, texture.format);
+        if let Some(plane) = texture.sampled_plane {
+            subresource_range.aspect_mask = plane;
+        }
         let raw_format = self.shared.private_caps.map_texture_format(desc.format);
         let mut vk_info = vk::ImageViewCreateInfo::default()
             .flags(vk::ImageViewCreateFlags::empty())

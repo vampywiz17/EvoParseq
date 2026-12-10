@@ -66,15 +66,6 @@ impl PresentationMode {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum VsrRuntimeConsent {
-    #[default]
-    Ask,
-    Allowed,
-    Declined,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GpuPreference {
@@ -121,23 +112,25 @@ impl GpuPreference {
 #[serde(rename_all = "camelCase", default)]
 pub struct Settings {
     pub native_core: crate::native_core::profile::Profile,
-    #[cfg(any(feature = "bud", target_os = "linux"))]
-    #[serde(alias = "experimentalBud")]
-    pub bud: bool,
-    #[cfg(any(feature = "bud", target_os = "linux"))]
+    #[cfg(any(feature = "lowlat", target_os = "linux"))]
+    // Keep the persisted key readable by previous releases.
+    #[serde(rename = "bud", alias = "experimentalBud")]
+    pub lowlat: bool,
+    #[cfg(any(feature = "lowlat", target_os = "linux"))]
     #[cfg_attr(target_os = "linux", serde(rename = "experimentalHidMouse"))]
     #[cfg_attr(not(target_os = "linux"), serde(alias = "experimentalHidMouse"))]
     pub hid_mouse: bool,
-    #[cfg(any(feature = "bud", target_os = "linux"))]
+    #[cfg(any(feature = "lowlat", target_os = "linux"))]
     #[cfg_attr(target_os = "linux", serde(rename = "experimentalHidKeyboard"))]
     #[cfg_attr(not(target_os = "linux"), serde(alias = "experimentalHidKeyboard"))]
     pub hid_keyboard: bool,
+    pub phaze_input_mode: InputMode,
+    pub phaze_display_layout: evoparseq_host_interop::display_layout::DisplayLayout,
     pub prefer_hevc: bool,
     pub presentation_mode: PresentationMode,
-    /// Optional RTX Video quality: 0 off, 1..=4 low through ultra.
+    /// NVIDIA driver VSR preference: 0 off; previous nonzero quality levels mean on.
     pub nvidia_vsr: u8,
     pub intel_ai_vsr: bool,
-    pub vsr_runtime_consent: VsrRuntimeConsent,
     pub experimental_ten_bit: bool,
     pub experimental_chroma_444: bool,
     pub event_logging: bool,
@@ -173,6 +166,9 @@ pub struct Settings {
     pub extra: BTreeMap<String, serde_json::Value>,
 }
 impl Settings {
+    pub fn phaze_route(&self) -> evoparseq_host_interop::route::Mode {
+        evoparseq_host_interop::route::Mode::from_flags(self.stun_only, self.force_relay)
+    }
     pub fn ai_upscale_quality(&self, vendor: Option<u32>) -> u8 {
         if cfg!(feature = "vendor-video")
             && vendor == Some(0x8086)
@@ -186,8 +182,8 @@ impl Settings {
         }
     }
     pub fn nvidia_vsr_quality(&self, vendor: Option<u32>) -> u8 {
-        if cfg!(nvidia_vsr_sdk) && vendor == Some(0x10de) {
-            self.nvidia_vsr.min(4)
+        if cfg!(windows) && vendor == Some(0x10de) {
+            u8::from(self.nvidia_vsr != 0)
         } else {
             0
         }
@@ -198,17 +194,18 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             native_core: Default::default(),
-            #[cfg(any(feature = "bud", target_os = "linux"))]
-            bud: false,
-            #[cfg(any(feature = "bud", target_os = "linux"))]
+            #[cfg(any(feature = "lowlat", target_os = "linux"))]
+            lowlat: false,
+            #[cfg(any(feature = "lowlat", target_os = "linux"))]
             hid_mouse: false,
-            #[cfg(any(feature = "bud", target_os = "linux"))]
+            #[cfg(any(feature = "lowlat", target_os = "linux"))]
             hid_keyboard: false,
+            phaze_input_mode: InputMode::Standard,
+            phaze_display_layout: Default::default(),
             prefer_hevc: false,
             presentation_mode: PresentationMode::Automatic,
             nvidia_vsr: 0,
             intel_ai_vsr: false,
-            vsr_runtime_consent: VsrRuntimeConsent::Ask,
             experimental_ten_bit: false,
             experimental_chroma_444: false,
             event_logging: false,
@@ -239,14 +236,14 @@ impl Default for Settings {
     }
 }
 impl Settings {
-    #[cfg(feature = "bud")]
+    #[cfg(feature = "lowlat")]
     pub fn hid_mouse_enabled(&self) -> bool {
-        self.bud && self.hid_mouse
+        self.lowlat && self.hid_mouse
     }
 
-    #[cfg(feature = "bud")]
+    #[cfg(feature = "lowlat")]
     pub fn hid_keyboard_enabled(&self) -> bool {
-        self.bud && self.hid_keyboard
+        self.lowlat && self.hid_keyboard
     }
 
     fn fresh() -> Self {
@@ -387,6 +384,7 @@ struct Cached {
 }
 
 impl Manager {
+    #[cfg(target_os = "linux")]
     pub fn directory(&self) -> PathBuf {
         self.path
             .parent()
@@ -506,13 +504,6 @@ impl Manager {
             settings.native_core.video.validate()
         })
     }
-    /// Local setup consent must be saveable before TURN credentials exist.
-    pub fn update_vsr_consent(&self, consent: VsrRuntimeConsent) -> Result<()> {
-        self.update_local(|settings| {
-            settings.vsr_runtime_consent = consent;
-            Ok(())
-        })
-    }
     pub(crate) fn update_local(
         &self,
         update: impl FnOnce(&mut Settings) -> Result<()>,
@@ -538,12 +529,12 @@ impl Manager {
         }
         self.resolve_settings(&settings).await
     }
-    /// Explicit BUD adapter: freeze preferences and credentials together.
+    /// Explicit LOWLAT adapter: freeze preferences and credentials together.
     #[cfg(any(
-        all(windows, feature = "bud"),
+        all(windows, feature = "lowlat"),
         all(target_os = "linux", feature = "desktop-telemetry")
     ))]
-    pub async fn resolve_bud(&self) -> Result<(Settings, Vec<RTCIceServer>)> {
+    pub async fn resolve_lowlat(&self) -> Result<(Settings, Vec<RTCIceServer>)> {
         let (settings, error) = self.view();
         if error.is_some() {
             bail!("Fix connection settings before connecting");
@@ -557,10 +548,10 @@ impl Manager {
     }
 
     #[cfg(any(
-        all(windows, feature = "bud"),
+        all(windows, feature = "lowlat"),
         all(target_os = "linux", feature = "desktop-telemetry")
     ))]
-    pub async fn resolve_bud_relay(&self, settings: &Settings) -> Result<Vec<RTCIceServer>> {
+    pub async fn resolve_lowlat_relay(&self, settings: &Settings) -> Result<Vec<RTCIceServer>> {
         if settings.stun_only {
             bail!("TURN is disabled by STUN-only settings");
         }
@@ -588,7 +579,7 @@ impl Manager {
             ..Default::default()
         })
     }
-    async fn resolve_settings(&self, settings: &Settings) -> Result<Vec<RTCIceServer>> {
+    pub(crate) async fn resolve_settings(&self, settings: &Settings) -> Result<Vec<RTCIceServer>> {
         use sha2::{Digest, Sha256};
         settings.validate()?;
         if settings.stun_only || settings.provider == "custom" {
@@ -701,15 +692,26 @@ fn atomic_write(path: &std::path::Path, raw: &[u8]) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    // Production portal credentials are never touched by shared policy tests.
+    fn storage_fixture<T>(run: impl FnOnce() -> T) -> T {
+        #[cfg(target_os = "linux")]
+        {
+            crate::secure_storage::fixture(run)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            run()
+        }
+    }
     use std::time::Duration;
-    #[cfg(feature = "bud")]
+    #[cfg(feature = "lowlat")]
     #[test]
     fn promoted_settings_accept_old_keys_and_save_current_names() {
         let settings: Settings = serde_json::from_str(
             r#"{"provider":"custom","experimentalBud":true,"experimentalAudioBuffer":true,"experimentalRawAudio":true,"audioMinBufferMs":20,"audioMaxBufferMs":60,"experimentalSurroundAudio":true}"#,
         )
         .unwrap();
-        assert!(settings.bud && settings.custom_audio_buffer && settings.allow_raw_audio);
+        assert!(settings.lowlat && settings.custom_audio_buffer && settings.allow_raw_audio);
         assert!(settings.experimental_surround_audio);
         assert_eq!(
             (settings.audio_min_buffer_ms, settings.audio_max_buffer_ms),
@@ -728,9 +730,9 @@ mod tests {
             assert!(saved.get(key).is_none());
         }
         let restored: Settings = serde_json::from_value(saved).unwrap();
-        assert!(restored.bud && restored.custom_audio_buffer && restored.allow_raw_audio);
+        assert!(restored.lowlat && restored.custom_audio_buffer && restored.allow_raw_audio);
     }
-    #[cfg(all(feature = "bud", any(feature = "vendor-video", target_os = "linux")))]
+    #[cfg(all(feature = "lowlat", any(feature = "vendor-video", target_os = "linux")))]
     #[test]
     fn promoted_video_and_hid_preferences_preserve_legacy_profiles() {
         let settings: Settings = serde_json::from_str(
@@ -762,7 +764,26 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "bud")]
+    #[test]
+    fn phaze_hid_modes_share_selection_and_preserve_parsec_preferences() {
+        let mut settings = Settings::default();
+        let parsec_mode = InputMode::current(&settings);
+        for (mode, expected) in [
+            (InputMode::Standard, (false, false)),
+            (InputMode::HidMouse, (true, false)),
+            (InputMode::HidKeyboard, (false, true)),
+            (InputMode::HidBoth, (true, true)),
+        ] {
+            assert_eq!(mode.devices(), expected);
+            mode.apply_for_service(&mut settings, true);
+            assert_eq!(InputMode::for_service(&settings, true), mode);
+            assert_eq!(InputMode::for_service(&settings, false), parsec_mode);
+            let restored: Settings =
+                serde_json::from_str(&serde_json::to_string(&settings).unwrap()).unwrap();
+            assert_eq!(restored.phaze_input_mode, mode);
+        }
+    }
+    #[cfg(feature = "lowlat")]
     #[test]
     fn hid_input_preference_roundtrips_without_enabling_webrtc_input() {
         let mut s: Settings = serde_json::from_str("{}").unwrap();
@@ -772,7 +793,7 @@ mod tests {
         let restored: Settings = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
         assert!(restored.hid_mouse);
         assert!(!restored.hid_mouse_enabled());
-        s.bud = true;
+        s.lowlat = true;
         assert!(s.hid_mouse_enabled());
     }
 
@@ -832,40 +853,48 @@ mod tests {
     }
     use super::*;
 
-    #[tokio::test]
-    async fn relay_policy_is_persisted_and_cannot_fall_back_to_direct() {
-        use webrtc::peer_connection::policy::ice_transport_policy::RTCIceTransportPolicy;
-        let dir = Directory::new();
-        let manager = Manager::open(dir.file());
-        let mut s = Settings::fresh();
-        assert!(!s.force_relay);
-        s.force_relay = true;
-        assert!(s.validate().is_err()); // no TURN server
-        s.turn_urls = vec![
-            "turns:relay.example.invalid:443".into(),
-            "turn:relay.example.invalid:3478?transport=udp".into(),
-            "turn:relay.example.invalid:3478?transport=tcp".into(),
-        ];
-        s.custom_username = "fixture".into();
-        manager
-            .save(s, "fixture-password", "", false, false)
-            .unwrap();
-        let manager = Manager::open(dir.file());
-        assert!(manager.view().0.force_relay);
-        let config = manager.resolve_configuration().await.unwrap();
-        assert_eq!(config.ice_transport_policy, RTCIceTransportPolicy::Relay);
-        assert_eq!(config.ice_servers[0].urls, [PARSEC_STUN]);
-        assert_eq!(config.ice_servers[1].urls, manager.view().0.turn_urls);
-        let mut s = manager.view().0;
-        s.stun_only = true;
-        assert!(s.validate().is_err());
-        s.stun_only = false;
-        s.force_relay = false;
-        manager.save(s, "", "", false, false).unwrap();
-        let config = manager.resolve_configuration().await.unwrap();
-        assert_eq!(config.ice_transport_policy, RTCIceTransportPolicy::All);
-        assert_eq!(config.ice_servers[1].urls, manager.view().0.turn_urls);
-        assert!(!serde_json::from_str::<Settings>("{}").unwrap().force_relay);
+    #[test]
+    fn relay_policy_is_persisted_and_cannot_fall_back_to_direct() {
+        storage_fixture(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    use webrtc::peer_connection::policy::ice_transport_policy::RTCIceTransportPolicy;
+                    let dir = Directory::new();
+                    let manager = Manager::open(dir.file());
+                    let mut s = Settings::fresh();
+                    assert!(!s.force_relay);
+                    s.force_relay = true;
+                    assert!(s.validate().is_err()); // no TURN server
+                    s.turn_urls = vec![
+                        "turns:relay.example.invalid:443".into(),
+                        "turn:relay.example.invalid:3478?transport=udp".into(),
+                        "turn:relay.example.invalid:3478?transport=tcp".into(),
+                    ];
+                    s.custom_username = "fixture".into();
+                    manager
+                        .save(s, "fixture-password", "", false, false)
+                        .unwrap();
+                    let manager = Manager::open(dir.file());
+                    assert!(manager.view().0.force_relay);
+                    let config = manager.resolve_configuration().await.unwrap();
+                    assert_eq!(config.ice_transport_policy, RTCIceTransportPolicy::Relay);
+                    assert_eq!(config.ice_servers[0].urls, [PARSEC_STUN]);
+                    assert_eq!(config.ice_servers[1].urls, manager.view().0.turn_urls);
+                    let mut s = manager.view().0;
+                    s.stun_only = true;
+                    assert!(s.validate().is_err());
+                    s.stun_only = false;
+                    s.force_relay = false;
+                    manager.save(s, "", "", false, false).unwrap();
+                    let config = manager.resolve_configuration().await.unwrap();
+                    assert_eq!(config.ice_transport_policy, RTCIceTransportPolicy::All);
+                    assert_eq!(config.ice_servers[1].urls, manager.view().0.turn_urls);
+                    assert!(!serde_json::from_str::<Settings>("{}").unwrap().force_relay);
+                });
+        });
     }
     struct Directory(PathBuf);
     impl Directory {
@@ -937,35 +966,37 @@ mod tests {
     }
 
     #[test]
-    fn saved_secrets_use_legacy_current_user_dpapi_and_survive_blank_edits() {
-        let dir = Directory::new();
-        let manager = Manager::open(dir.file());
-        let s = Settings {
-            turn_urls: vec!["turns:localhost:5349?transport=tcp".into()],
-            custom_username: "fixture".into(),
-            ..Settings::fresh()
-        };
-        manager
-            .save(s, "synthetic-password", "", false, false)
-            .unwrap();
-        let s = manager.view().0;
-        let blob = s.encrypted_custom_password.clone();
-        // The old client's reader is Base64 -> DPAPI CurrentUser, no entropy.
-        let decrypted =
-            crate::secure_storage::protect(&STANDARD.decode(&blob).unwrap(), false).unwrap();
-        assert_eq!(decrypted, b"synthetic-password");
-        manager.save(s, "", "", false, false).unwrap();
-        assert_eq!(
-            Manager::open(dir.file()).view().0.encrypted_custom_password,
-            blob
-        );
-        assert!(!String::from_utf8(std::fs::read(dir.file()).unwrap())
-            .unwrap()
-            .contains("synthetic-password"));
-        let mut s = manager.view().0;
-        s.stun_only = true;
-        manager.save(s, "", "", true, false).unwrap();
-        assert!(manager.view().0.encrypted_custom_password.is_empty());
+    fn saved_secrets_use_platform_protection_and_survive_blank_edits() {
+        storage_fixture(|| {
+            let dir = Directory::new();
+            let manager = Manager::open(dir.file());
+            let s = Settings {
+                turn_urls: vec!["turns:localhost:5349?transport=tcp".into()],
+                custom_username: "fixture".into(),
+                ..Settings::fresh()
+            };
+            manager
+                .save(s, "synthetic-password", "", false, false)
+                .unwrap();
+            let s = manager.view().0;
+            let blob = s.encrypted_custom_password.clone();
+            // Windows retains legacy Base64 -> DPAPI CurrentUser; Linux uses its isolated fixture.
+            let decrypted =
+                crate::secure_storage::protect(&STANDARD.decode(&blob).unwrap(), false).unwrap();
+            assert_eq!(decrypted, b"synthetic-password");
+            manager.save(s, "", "", false, false).unwrap();
+            assert_eq!(
+                Manager::open(dir.file()).view().0.encrypted_custom_password,
+                blob
+            );
+            assert!(!String::from_utf8(std::fs::read(dir.file()).unwrap())
+                .unwrap()
+                .contains("synthetic-password"));
+            let mut s = manager.view().0;
+            s.stun_only = true;
+            manager.save(s, "", "", true, false).unwrap();
+            assert!(manager.view().0.encrypted_custom_password.is_empty());
+        });
     }
 
     #[test]
@@ -1080,34 +1111,6 @@ mod tests {
     }
 }
 
-#[cfg(test)]
-mod runtime_consent_tests {
-    use super::*;
-    #[test]
-    fn consent_can_be_saved_before_network_configuration_without_losing_profile() {
-        let dir =
-            std::env::temp_dir().join(format!("evoparseq-vsr-consent-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("settings.json");
-        let mut settings = Settings::default();
-        settings.native_core.encrypted_session = "opaque-existing-protected-session".into();
-        std::fs::write(&path, serde_json::to_vec(&settings).unwrap()).unwrap();
-        let manager = Manager::open(path.clone());
-        assert!(manager.view().0.validate().is_err());
-        manager
-            .update_vsr_consent(VsrRuntimeConsent::Allowed)
-            .unwrap();
-        let restored = Manager::open(path).view().0;
-        assert_eq!(restored.vsr_runtime_consent, VsrRuntimeConsent::Allowed);
-        assert_eq!(
-            restored.native_core.encrypted_session,
-            settings.native_core.encrypted_session
-        );
-        std::fs::remove_file(dir.join("settings.json")).unwrap();
-        std::fs::remove_dir(dir).unwrap();
-    }
-}
-
 /// Compound choices retain the existing settings schema and transport rules.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VideoFormat {
@@ -1148,11 +1151,7 @@ pub enum RouteMode {
 }
 impl RouteMode {
     pub const ALL: [Self; 3] = [Self::Automatic, Self::DirectOnly, Self::ForceRelay];
-    pub const LABELS: [&'static str; 3] = [
-        "Automatic (direct or TURN)",
-        "Direct only (STUN / LAN / VPN)",
-        "Force TURN relay",
-    ];
+    pub const LABELS: [&'static str; 3] = evoparseq_host_interop::route::Mode::LABELS;
     pub fn current(s: &Settings) -> Self {
         if s.stun_only {
             Self::DirectOnly
@@ -1192,14 +1191,16 @@ impl BinaryChoice {
             #[cfg(not(target_os = "linux"))]
             Self::Rendering => ["Normal GPU rendering", "Zero copy (HEVC)"],
             Self::AudioBuffer => ["Default (core limits)", "Custom limits"],
-            Self::AudioCodec => ["Opus", "Allow raw PCM (BUD)"],
-            Self::Speakers => ["Stereo", "Match output layout (experimental, BUD)"],
+            Self::AudioCodec => ["Opus", "Allow raw PCM (LOWLAT)"],
+            Self::Speakers => ["Stereo", "Match output layout (experimental, LOWLAT)"],
         }
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum InputMode {
+    #[default]
     Standard,
     HidMouse,
     HidKeyboard,
@@ -1212,22 +1213,36 @@ impl InputMode {
         Self::HidKeyboard,
         Self::HidBoth,
     ];
-    #[cfg(target_os = "linux")]
-    pub const LABELS: [&'static str; 4] = [
-        "Standard input",
-        "USB HID mouse (experimental)",
-        "USB HID keyboard (experimental)",
-        "USB HID mouse + keyboard (experimental)",
-    ];
-    #[cfg(not(target_os = "linux"))]
     pub const LABELS: [&'static str; 4] = [
         "Standard input",
         "USB HID mouse",
         "USB HID keyboard",
         "USB HID mouse + keyboard",
     ];
+    /// The Phaze USB transport uses the same device selection on every platform.
+    pub fn devices(self) -> (bool, bool) {
+        (
+            matches!(self, Self::HidMouse | Self::HidBoth),
+            matches!(self, Self::HidKeyboard | Self::HidBoth),
+        )
+    }
+    /// Parsec LOWLAT and Phaze have separate persisted input preferences.
+    pub fn for_service(s: &Settings, phaze: bool) -> Self {
+        if phaze {
+            s.phaze_input_mode
+        } else {
+            Self::current(s)
+        }
+    }
+    pub fn apply_for_service(self, s: &mut Settings, phaze: bool) {
+        if phaze {
+            s.phaze_input_mode = self;
+        } else {
+            self.apply(s);
+        }
+    }
     pub fn current(s: &Settings) -> Self {
-        #[cfg(feature = "bud")]
+        #[cfg(feature = "lowlat")]
         {
             match (s.hid_mouse, s.hid_keyboard) {
                 (false, false) => Self::Standard,
@@ -1236,19 +1251,19 @@ impl InputMode {
                 (true, true) => Self::HidBoth,
             }
         }
-        #[cfg(not(feature = "bud"))]
+        #[cfg(not(feature = "lowlat"))]
         {
             let _ = s;
             Self::Standard
         }
     }
     pub fn apply(self, s: &mut Settings) {
-        #[cfg(feature = "bud")]
+        #[cfg(feature = "lowlat")]
         {
             s.hid_mouse = matches!(self, Self::HidMouse | Self::HidBoth);
             s.hid_keyboard = matches!(self, Self::HidKeyboard | Self::HidBoth);
         }
-        #[cfg(not(feature = "bud"))]
+        #[cfg(not(feature = "lowlat"))]
         {
             let _ = (self, s);
         }

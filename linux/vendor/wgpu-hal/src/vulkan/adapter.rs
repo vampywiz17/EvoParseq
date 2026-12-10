@@ -2873,3 +2873,6 @@ fn is_intel_igpu_outdated_for_robustness2(
     }
     is_outdated
 }
+#[cfg(test)]
+#[path = "../../../../../ci-tests/vulkan_features.rs"]
+mod evoparseq_contract;

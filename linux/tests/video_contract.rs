@@ -1,16 +1,26 @@
 extern crate alloc;
+#[path = "../../src-native/src/video_format.rs"]
+mod video_format;
+#[path = "../src/video_layout.rs"]
+mod video_layout;
+#[path = "../src/video_planes.rs"]
+mod video_planes;
 
 #[path = "../../src-native/src/audio_layout.rs"]
 mod audio_layout;
 #[path = "../../src-native/src/audio_stream.rs"]
 mod audio_stream;
-#[path = "../../src-native/src/bud_ingress.rs"]
-mod bud_ingress;
 #[path = "../src/display_routes.rs"]
 mod display_routes;
 #[path = "../../src-native/src/display_stream.rs"]
 mod display_stream;
+#[path = "../../src-native/src/lowlat_ingress.rs"]
+mod lowlat_ingress;
+#[path = "../../src-native/src/stream_loading.rs"]
+mod stream_loading;
 
+#[path = "../../src-native/src/cursor_pixels.rs"]
+mod cursor_pixels;
 #[path = "../../src-native/src/desktop_input.rs"]
 mod desktop_input;
 #[path = "../../src-native/src/gamepad.rs"]
@@ -388,6 +398,8 @@ fn scaling_lists_convert_raster_to_bitstream_scan_order() {
     assert_eq!(output.ScalingList8x8[0][2], 8);
     assert_eq!(output.ScalingList8x8[1], [16; 64]);
 }
+#[path = "../../src-native/src/codec_initialization.rs"]
+mod codec_initialization;
 #[path = "../../src-native/src/control.rs"]
 mod control;
 #[path = "../../src-native/src/event_log.rs"]
@@ -444,7 +456,7 @@ fn shared_byte_limit_still_bounds_memory_and_consumption_releases_it() {
 }
 
 #[test]
-fn bud_encoder_rebuild_retires_old_references_and_resumes_with_parameters() {
+fn lowlat_encoder_rebuild_retires_old_references_and_resumes_with_parameters() {
     let playback = playback::Playback::new(eframe::egui::Context::default());
     let fixture = include_bytes!("data/h264-40-frames.bin");
     let size = u32::from_le_bytes(fixture[..4].try_into().unwrap()) as usize;
@@ -914,9 +926,77 @@ fn linux_main10_metadata_preserves_depth_and_profile_without_allowing_444() {
     let mut invalid = job.sps.clone();
     invalid.chroma_format_idc = 3;
     assert!(hevc_parameters::validate(&invalid).is_err());
+    invalid.profile_idc = 4;
+    hevc_parameters::validate(&invalid).unwrap();
+    invalid.separate_colour_plane = true;
+    assert!(hevc_parameters::validate(&invalid).is_err());
     invalid = job.sps.clone();
     invalid.bit_depth_chroma_minus8 = 0;
     assert!(hevc_parameters::validate(&invalid).is_err());
+}
+
+#[test]
+fn linux_hevc_444_native_sps_keeps_full_chroma_profile_depth_and_crop() {
+    let bytes = include_bytes!("../../src-native/crates/video/fixtures/hevc-444-10.sps");
+    let nal = lowlat_decode::nal::Units::new(bytes).next().unwrap();
+    let sps = lowlat_decode::hevc::sps::parse(&nal.bytes[2..]).unwrap();
+    assert_eq!(sps.profile_idc, 4);
+    assert_eq!(sps.chroma_format_idc, 3);
+    assert_eq!(sps.bit_depth_luma_minus8, 2);
+    hevc_parameters::validate(&sps).unwrap();
+    let mut headers = hevc_parameters::Headers::default();
+    headers.observe(bytes).unwrap();
+    let h = headers.sps[sps.id as usize].as_ref().unwrap();
+    let ptl = hevc_parameters::profile(&h.ptl).unwrap();
+    let buffers = hevc_parameters::buffers(&h.ordering);
+    let scaling = hevc_parameters::scaling(&sps.scaling);
+    let rps = sps.st_rps[..sps.num_short_term_ref_pic_sets as usize]
+        .iter()
+        .map(hevc_parameters::rps)
+        .collect::<anyhow::Result<Vec<_>>>()
+        .unwrap();
+    let long = ash::vk::native::StdVideoH265LongTermRefPicsSps {
+        used_by_curr_pic_lt_sps_flag: 0,
+        lt_ref_pic_poc_lsb_sps: sps.lt_ref_pic_poc_lsb_sps,
+    };
+    let native = hevc_parameters::sequence(&sps, h, &ptl, &buffers, &scaling, &rps, &long).unwrap();
+    assert_eq!(native.chroma_format_idc, 3);
+    assert_eq!(native.bit_depth_luma_minus8, 2);
+    assert_eq!(ptl.general_profile_idc, 4);
+    for end in 5..bytes.len() / 2 {
+        assert!(
+            hevc_parameters::Headers::default()
+                .observe(&bytes[..end])
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn linux_chroma_selection_reaches_additional_outputs_for_both_protocols() {
+    use std::sync::{Arc, atomic::Ordering};
+    for full in [false, true] {
+        let displays = Arc::new(display_routes::Displays::default());
+        displays.hevc.store(true, Ordering::Release);
+        displays.ten_bit.store(true, Ordering::Release);
+        displays.full_chroma.store(full, Ordering::Release);
+        assert_eq!(displays.flags(), 8 | 1 | 16 | if full { 2 } else { 0 });
+        let ctx = eframe::egui::Context::default();
+        displays.open(1, &ctx).unwrap();
+        let parsec = displays.get(1).unwrap();
+        assert!(parsec.playback.hevc());
+        assert!(parsec.playback.ten_bit());
+        assert_eq!(parsec.playback.full_chroma(), full);
+        displays.ten_bit.store(false, Ordering::Release);
+        displays.open_phaze(2, 77, &ctx, true).unwrap();
+        let phaze = displays.get(2).unwrap();
+        assert_eq!(phaze.phaze_output, Some(77));
+        assert!(phaze.playback.hevc());
+        assert!(!phaze.playback.ten_bit());
+        assert_eq!(phaze.playback.full_chroma(), full);
+        displays.close(1);
+        displays.close(2);
+    }
 }
 
 #[test]

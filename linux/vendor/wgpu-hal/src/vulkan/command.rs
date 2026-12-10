@@ -241,6 +241,13 @@ impl crate::CommandEncoder for super::CommandEncoder {
         vk_barriers.clear();
 
         for bar in barriers {
+            if bar.texture.sampled_plane.is_some() {
+                // Non-disjoint video images require COLOR barriers, not three
+                // independent plane transitions. Their native owner performs
+                // those barriers and signals the existing external semaphore.
+                assert_eq!(bar.usage.to, wgt::TextureUses::RESOURCE);
+                continue;
+            }
             let range = conv::map_subresource_range_combined_aspect(
                 &bar.range,
                 bar.texture.format,

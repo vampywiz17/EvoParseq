@@ -64,17 +64,26 @@ impl Desktop {
                 },
                 std::sync::atomic::Ordering::Release,
             );
-            let hevc = saved.prefer_hevc && context.hevc;
+            let phaze = self.service == account::Service::Phaze;
+            let mode = if phaze {
+                connection::Mode::Phaze
+            } else {
+                self.transport
+            };
+            let selected = context.formats.select(
+                saved.prefer_hevc,
+                !phaze && saved.experimental_ten_bit,
+                saved.experimental_chroma_444,
+            );
+            let hevc = selected.hevc;
             self.decoder = Some(crate::video_vulkan::Decoder::new(
                 context,
                 self.output_format,
             ));
             let playback = crate::playback::Playback::new(ctx.clone());
             playback.set_hevc(hevc);
-            playback.set_ten_bit(
-                hevc && saved.experimental_ten_bit
-                    && self.video_context.as_ref().is_some_and(|c| c.hevc10),
-            );
+            playback.set_ten_bit(selected.format.ten_bit);
+            playback.set_full_chroma(selected.format.full_chroma);
             self.desktop_input.session(&playback);
             playback.immersive.store(
                 self.settings.native_video().immersive,
@@ -86,7 +95,7 @@ impl Desktop {
                 .set_hidden(self.settings.native_session_button_hidden());
             self.fitted_stream = None;
             self.playback = Some(playback.clone());
-            let telemetry = crate::telemetry::Session::new(self.transport);
+            let telemetry = crate::telemetry::Session::new(mode);
             telemetry
                 .displays
                 .hevc
@@ -95,6 +104,10 @@ impl Desktop {
                 .displays
                 .ten_bit
                 .store(playback.ten_bit(), std::sync::atomic::Ordering::Release);
+            telemetry
+                .displays
+                .full_chroma
+                .store(playback.full_chroma(), std::sync::atomic::Ordering::Release);
             *telemetry
                 .displays
                 .primary
@@ -105,7 +118,7 @@ impl Desktop {
                 Some(self.settings.clone());
             self.telemetry = Some(telemetry.clone());
             self.metrics = Default::default();
-            self.send(Command::Stream(peer, self.transport, playback, telemetry));
+            self.send(Command::Stream(peer, mode, playback, telemetry));
         }
     }
 
@@ -152,7 +165,11 @@ impl Desktop {
                 label(
                     ui,
                     r(d::SUBTITLE),
-                    app_style::SUBTITLE,
+                    if self.signed_in {
+                        self.service.signed_in_label()
+                    } else {
+                        app_style::SUBTITLE
+                    },
                     d::BODY as f32,
                     color(app_style::TEXT),
                 );
@@ -227,6 +244,37 @@ impl Desktop {
                             }
                         }
                     } else {
+                        label(
+                            ui,
+                            r(d::SERVICE_LABEL),
+                            "Service",
+                            d::BODY as f32,
+                            color(app_style::TEXT),
+                        );
+                        ui.scope_builder(
+                            egui::UiBuilder::new().max_rect(r(d::SERVICE_CHOICE)),
+                            |ui| {
+                                egui::ComboBox::from_id_salt("service")
+                                    .width(446.)
+                                    .selected_text(if self.service == account::Service::Phaze {
+                                        "Phaze"
+                                    } else {
+                                        "Parsec"
+                                    })
+                                    .show_ui(ui, |ui| {
+                                        ui.selectable_value(
+                                            &mut self.service,
+                                            account::Service::Parsec,
+                                            "Parsec",
+                                        );
+                                        ui.selectable_value(
+                                            &mut self.service,
+                                            account::Service::Phaze,
+                                            "Phaze",
+                                        );
+                                    });
+                            },
+                        );
                         let mut submit = false;
                         for (i, text) in app_style::LOGIN_FIELDS.iter().enumerate() {
                             label(
@@ -261,7 +309,7 @@ impl Desktop {
                                 password: std::mem::take(&mut self.password),
                                 tfa: std::mem::take(&mut self.tfa),
                             };
-                            self.send(Command::SignIn(login, self.remember_login));
+                            self.send(Command::SignIn(login, self.service, self.remember_login));
                         }
                     }
                 });
@@ -319,6 +367,7 @@ mod tests {
                 std::env::temp_dir().join("evoparseq-ui-fixture-absent.json"),
             ),
             remember_login: false,
+            service: account::Service::Parsec,
             email: String::new(),
             password: Default::default(),
             tfa: Default::default(),
@@ -346,15 +395,18 @@ mod tests {
             telemetry: None,
             metrics: Default::default(),
         };
-        for (signed_in, settings) in [
-            (false, false),
-            (true, false),
-            (true, true),
-            (true, true),
-            (true, true),
-            (true, true),
+        use crate::account::Service;
+        for (signed_in, service, settings, subtitle) in [
+            (false, Service::Parsec, false, app_style::SUBTITLE),
+            (true, Service::Parsec, false, "Signed in to Parsec"),
+            (true, Service::Phaze, false, "Signed in to Phaze"),
+            (true, Service::Parsec, true, ""),
+            (true, Service::Parsec, true, ""),
+            (true, Service::Parsec, true, ""),
+            (true, Service::Parsec, true, ""),
         ] {
             app.signed_in = signed_in;
+            app.service = service;
             app.show_video = settings;
             if settings {
                 app.ui_state.tab = (app.ui_state.tab + 1) % 4;
@@ -403,7 +455,7 @@ mod tests {
                         || text.contains("UI adapter:"))
             );
             if !settings {
-                assert!(rendered.iter().any(|(text, _)| text == app_style::SUBTITLE));
+                assert!(rendered.iter().any(|(text, _)| text == subtitle));
             }
         }
         let playback = crate::playback::Playback::new(ctx.clone());

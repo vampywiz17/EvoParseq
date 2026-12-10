@@ -57,6 +57,9 @@ impl Drop for Network {
     }
 }
 impl Network {
+    pub fn phaze_route(&self) -> evoparseq_host_interop::route::Mode {
+        evoparseq_host_interop::route::Mode::from_flags(self.provider == "direct", self.force_relay)
+    }
     pub fn parse(bytes: &[u8]) -> Result<Self> {
         ensure!(bytes.len() <= 32768, "Network settings exceed limit");
         let value: Self = serde_json::from_slice(bytes)
@@ -163,6 +166,16 @@ pub fn current() -> std::sync::Arc<Network> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn phaze_policy_reuses_provisioned_route_without_changing_webrtc() {
+        use evoparseq_host_interop::route::Mode;
+        let mut n = Network::default();
+        assert_eq!(n.phaze_route(), Mode::DirectOnly);
+        n.provider = "custom".into();
+        assert_eq!(n.phaze_route(), Mode::Automatic);
+        n.force_relay = true;
+        assert_eq!(n.phaze_route(), Mode::ForceRelay);
+    }
     #[tokio::test]
     async fn forced_custom_turn_keeps_relay_only_policy_and_survives_storage() {
         use crate::rtc_configuration::NetworkSettings;

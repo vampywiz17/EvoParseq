@@ -119,10 +119,17 @@ unsafe fn adapters(entry: &Entry, instance: &ash::Instance) -> Result<Vec<String
                     ten,
                     vk::native::StdVideoH265ProfileIdc_STD_VIDEO_H265_PROFILE_IDC_MAIN_10,
                 ),
+                ("HEVC 4:4:4 8-bit", eight, 4),
+                ("HEVC 4:4:4 10-bit", ten, 4),
             ] {
                 let mut codec = vk::VideoDecodeH265ProfileInfoKHR::default().std_profile_idc(id);
                 let mut usage = crate::video_profile::usage();
                 let profile = profile(h265, depth)
+                    .chroma_subsampling(if id == 4 {
+                        vk::VideoChromaSubsamplingFlagsKHR::TYPE_444
+                    } else {
+                        vk::VideoChromaSubsamplingFlagsKHR::TYPE_420
+                    })
                     .push_next(&mut codec)
                     .push_next(&mut usage);
                 let mut codec_caps = vk::VideoDecodeH265CapabilitiesKHR::default();

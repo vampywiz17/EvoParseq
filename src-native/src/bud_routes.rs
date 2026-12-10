@@ -1,12 +1,12 @@
-//! Shared BUD TURN URL ordering and endpoint resolution, independent of UI/OS.
+//! Shared LOWLAT TURN URL ordering and endpoint resolution, independent of UI/OS.
 use anyhow::{ensure, Result};
-use evoparseq_bud::bud::Route;
+use evoparseq_lowlat::lowlat::Route;
 use std::{collections::VecDeque, time::Duration};
 
 pub(crate) fn relay_carrier(
     url: &webrtc::ice::url::Url,
-) -> Option<evoparseq_bud::bud::RelayTransport> {
-    use evoparseq_bud::bud::RelayTransport;
+) -> Option<evoparseq_lowlat::lowlat::RelayTransport> {
+    use evoparseq_lowlat::lowlat::RelayTransport;
     use webrtc::ice::url::{ProtoType, SchemeType};
     match (url.scheme, url.proto) {
         (SchemeType::Turn, ProtoType::Udp) => Some(RelayTransport::Udp),
@@ -27,8 +27,8 @@ pub(crate) async fn turn_relays(
             let url = webrtc::ice::url::Url::parse_url(raw)?;
             if let Some(carrier) = relay_carrier(&url) {
                 let priority = match carrier {
-                    evoparseq_bud::bud::RelayTransport::Udp => 0,
-                    evoparseq_bud::bud::RelayTransport::Tls { .. } => 1,
+                    evoparseq_lowlat::lowlat::RelayTransport::Udp => 0,
+                    evoparseq_lowlat::lowlat::RelayTransport::Tls { .. } => 1,
                     _ if url.port == 80 => 2,
                     _ => 3,
                 };
@@ -63,14 +63,14 @@ pub(crate) async fn turn_relays(
     .collect();
     ensure!(
         !routes.is_empty(),
-        "BUD requires a reachable UDP, TLS or TCP TURN URL"
+        "LOWLAT requires a reachable UDP, TLS or TCP TURN URL"
     );
     Ok(routes)
 }
 
 // Force TURN starts on the selected relay carrier; otherwise try direct UDP first.
 #[cfg(any(
-    all(windows, feature = "bud"),
+    all(windows, feature = "lowlat"),
     all(target_os = "linux", feature = "desktop-telemetry")
 ))]
 pub(crate) async fn route(
@@ -80,12 +80,12 @@ pub(crate) async fn route(
     Option<VecDeque<Route>>,
     crate::connection_settings::Settings,
 )> {
-    let (settings, servers) = manager.resolve_bud().await?;
+    let (settings, servers) = manager.resolve_lowlat().await?;
     if settings.force_relay {
         let mut routes = turn_relays(servers).await?;
         let first = routes
             .pop_front()
-            .ok_or_else(|| anyhow::anyhow!("BUD requires a supported TURN URL"))?;
+            .ok_or_else(|| anyhow::anyhow!("LOWLAT requires a supported TURN URL"))?;
         return Ok((first, Some(routes), settings));
     }
 
@@ -108,7 +108,7 @@ pub(crate) async fn route(
 }
 
 #[cfg(any(
-    all(windows, feature = "bud"),
+    all(windows, feature = "lowlat"),
     all(target_os = "linux", feature = "desktop-telemetry")
 ))]
 pub(crate) async fn relay_route(
@@ -118,16 +118,13 @@ pub(crate) async fn relay_route(
     if settings.stun_only || (settings.provider == "custom" && settings.turn_urls.is_empty()) {
         return Ok(VecDeque::new());
     }
-    turn_relays(manager.resolve_bud_relay(settings).await?).await
+    turn_relays(manager.resolve_lowlat_relay(settings).await?).await
 }
 
-#[cfg(any(
-    all(windows, feature = "bud"),
-    all(target_os = "linux", feature = "desktop-telemetry")
-))]
 pub(crate) fn native_attempt_id() -> Result<String> {
     let mut random = [0u8; 24];
-    getrandom::fill(&mut random).map_err(|_| anyhow::anyhow!("BUD attempt entropy unavailable"))?;
+    getrandom::fill(&mut random)
+        .map_err(|_| anyhow::anyhow!("LOWLAT attempt entropy unavailable"))?;
     Ok(random
         .as_chunks::<4>()
         .0
@@ -140,4 +137,57 @@ pub(crate) fn native_attempt_id() -> Result<String> {
         })
         .collect::<Vec<_>>()
         .join("-"))
+}
+
+/// Shared decision only. The selected transport owns route teardown and startup.
+pub(crate) fn retry_due(
+    established: bool,
+    failed: bool,
+    timed_out: bool,
+    direct_answer_age: Option<Duration>,
+) -> bool {
+    !established
+        && (failed
+            || timed_out
+            || direct_answer_age.is_some_and(|age| age >= Duration::from_secs(4)))
+}
+
+#[cfg(test)]
+mod policy_tests {
+    use super::*;
+
+    #[test]
+    fn relay_retry_only_precedes_establishment() {
+        for established in [false, true] {
+            for failed in [false, true] {
+                for timed_out in [false, true] {
+                    for age in [
+                        None,
+                        Some(Duration::from_secs(3)),
+                        Some(Duration::from_secs(4)),
+                    ] {
+                        assert_eq!(
+                            retry_due(established, failed, timed_out, age),
+                            !established
+                                && (failed || timed_out || age == Some(Duration::from_secs(4)))
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn account_attempt_ids_keep_the_native_format_and_are_fresh() {
+        let first = native_attempt_id().unwrap();
+        let second = native_attempt_id().unwrap();
+        assert_ne!(first, second);
+        for id in [first, second] {
+            let groups: Vec<_> = id.split('-').collect();
+            assert_eq!(groups.len(), 6);
+            assert!(groups
+                .iter()
+                .all(|group| group.len() == 8 && group.bytes().all(|b| b.is_ascii_hexdigit())));
+        }
+    }
 }

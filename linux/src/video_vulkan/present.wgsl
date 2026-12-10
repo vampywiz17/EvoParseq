@@ -11,6 +11,7 @@ struct Settings { crop: vec4<f32>, range: vec4<f32> }
 @group(0) @binding(1) var uv_plane: texture_2d<f32>;
 @group(0) @binding(2) var filtering: sampler;
 @group(0) @binding(3) var<uniform> settings: Settings;
+@group(0) @binding(4) var v_plane: texture_2d<f32>;
 @fragment fn fragment(input: Output) -> @location(0) vec4<f32> {
     var uv_position = input.uv;
     let rotation = u32(settings.range.z);
@@ -20,7 +21,11 @@ struct Settings { crop: vec4<f32>, range: vec4<f32> }
     let coordinates = uv_position * settings.crop.xy + settings.crop.zw;
     var y = textureSample(y_plane, filtering, coordinates).r;
     var uv = textureSample(uv_plane, filtering, coordinates).rg;
-    let p010 = settings.range.w > 0.5;
+    let flags = u32(settings.range.w);
+    if (flags & 2u) != 0u {
+        uv = vec2<f32>(uv.r, textureSample(v_plane, filtering, coordinates).r);
+    }
+    let p010 = (flags & 1u) != 0u;
     let maximum = select(255.0, 1023.0, p010);
     let sample_scale = select(1.0, 65535.0 / 65472.0, p010);
     y *= sample_scale;
