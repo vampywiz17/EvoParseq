@@ -93,3 +93,50 @@ all drivers. The inspected native decode paths can recreate decoder state on
 stream initialization flags and continue processing after a failed decode; this
 does not by itself establish equivalence with EvoParseq's HRESULT handling.
 No vendor binary or implementation is incorporated into the repository.
+
+## Phaze 0.15.2 decoder-error paths
+
+The 2026-12-10 read-only review used the same two 0.15.2 client hashes above.
+It followed decoder result propagation as well as the queue-pressure branch;
+strings alone were not treated as proof of the caller's recovery behavior.
+
+| Observed native path | Established behavior | EvoParseq applicability |
+| --- | --- | --- |
+| Windows client decode dispatch, RVA `0x4babd0`; failure continuation `0x4bad5e..0x4baf49` | A false decoder result retires the compressed queue entry and continues input processing, without sending stream stop/start from this path. Decoder state is recreated when the stream-initialization flag is present. | Preserve an initialized MF decoder for the specifically identifiable corrupt-stream-data error. |
+| Windows MF software decoder, `0x4f5650..0x4f5a22` | ProcessInput failure (`0x4f56ee..0x4f5710`) or ProcessOutput failure (`0x4f59a4..0x4f59bf`) returns false after releasing temporary COM references. Stream-change negotiation is handled separately. | Reuse the result-handling principle, not the software decoder's CPU-buffer/readback path. |
+| Windows Intel VPL (`0x4f3160..0x4f33d6`), NVIDIA parse (`0x4effd0..0x4f00bf`), AMD AMF (`0x4f3bb0..0x4f3d7f`) | Observed SDK failure arms report failure to the common caller. The boolean does not preserve a portable distinction between corrupt data, device loss, allocation and API failures. | Do not map opaque vendor errors to harmless damaged samples. Retain the existing backend fallback/error policy. |
+| Linux common decode dispatch, VA `0x8eb3c0`; failure continuation `0x8eb522..0x8eb54d` | A false decode result retires the queue entry and continues processing; no network stop/start is issued in this branch. | Corroborates retaining stream/decoder state for an isolated rejected media sample. |
+| Linux FFmpeg/VA-API, `0x94f799..0x94f80a` | While the hardware flag is active, the observed send-packet error arm increments a counter; the third such error marks software fallback at the next I-frame. This is not a three-error session disconnect rule. | Not adopted: EvoParseq Linux uses Vulkan Video, not FFmpeg/VA-API, and this work adds no CPU-decoded live-frame path. |
+
+### Bounded implementation and supported APIs
+
+Only Windows Phaze MF ProcessInput/ProcessOutput returning
+`MF_E_INVALID_STREAM_DATA` (`0xC00D36CB`) is newly treated as a rejected sample.
+Microsoft's [SDK error definition](https://github.com/microsoft/win32metadata/blob/main/generation/WinSDK/RecompiledIdlHeaders/um/Mferror.h)
+identifies this as corrupt stream data. The documented
+[ProcessInput contract](https://learn.microsoft.com/en-us/windows/win32/api/mftransform/nf-mftransform-imftransform-processinput)
+describes recovering from nonfatal input-data errors by receiving further input.
+This supports a narrow classification; it does not make arbitrary failed HRESULTs
+safe to ignore. These are native Windows APIs, not W3C WebRTC guarantees.
+
+The shared Phaze video policy retains the queued reference chain, decoder state,
+generations and any pending recovery deadline. Rejected input increments the
+known dropped-input count. An output error may concern older buffered input,
+so it does not assert that the current input was dropped. A sampled
+`video_invalid_sample_discarded` event counts the identified error operations.
+Only timing-correlation metadata is forgotten after rejection, avoiding a later
+output being assigned a misleading decode-residence measurement. No rejected
+call is reported as a successful decoded frame or successful recovery.
+
+Existing NEED_MORE_INPUT, stream-change negotiation and NOTACCEPTING drain/retry
+handling remain. Device loss/reset/hang, memory/allocation errors, initialization,
+presentation, parser/texture-validation and unknown failures retain their
+existing handling, as do non-Phaze transports. Native-operation watchdogs and
+recovery deadlines remain bounded. There is no new retry timer/thread, host
+request, decoded-frame copy or CPU readback.
+
+Linux Vulkan and Android MediaCodec errors are not reclassified from unrelated
+FFmpeg, VPL, CUDA, AMF or MF codes. Complete stock-client error equivalence and
+live behavior on every driver are not established. The tests inject SDK results
+at the real MF result boundary without creating a live decoder; hardware/session
+validation remains required. No vendor implementation/binary is included.

@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- In Windows Phaze Media Foundation video, retain the decoder and continue after an explicitly reported corrupt-stream-data sample (`MF_E_INVALID_STREAM_DATA`), following the observed stock-client result path. Keep device/unknown-error handling and recovery deadlines; log rejected samples without claiming decoded output.
 - Match observed Phaze 0.15.2 queue-pressure handling: drop an incoming compressed picture when the bounded video queue is full, preserving queued work without restarting the host stream or consuming decoder-recovery attempts. Apply explicitly to Phaze on Windows, Linux and Android TV; retain other transports’ overflow policy.
 - Replenish the native video recovery budget after at least 30 seconds without another recovery and 30 further frames of native decoder progress. Isolated queue stalls no longer exhaust a session-long counter; rapid repeated failures and existing recovery deadlines remain bounded.
 - Update locked `ecdsa` 0.17.0 (yanked) to 0.17.1 across Windows, Linux, Android and standalone interoperability/TURN test workspaces. Keep dependency security policy unchanged.

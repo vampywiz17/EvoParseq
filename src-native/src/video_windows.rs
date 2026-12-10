@@ -1,7 +1,7 @@
 //! Documented Media Foundation H.264/HEVC -> D3D11 NV12/P010 -> DXGI presentation.
 //! COM and all GPU objects are created, used and released on one worker thread.
 use crate::connection_settings::PresentationMode;
-use crate::video_output::{Frame, NativeOperation, Queue, Snapshot};
+use crate::video_output::{Frame, NativeOperation, Queue, SampleOperation, Snapshot};
 use std::{
     mem::ManuallyDrop,
     sync::{Arc, Condvar, Mutex},
@@ -45,6 +45,43 @@ fn unavailable(stage: &'static str) -> Failure {
         stage,
         hresult: None,
     }
+}
+
+// Only a specific media-data error is a discardable sample. Device/allocator,
+// setup, presentation and unknown failures retain their existing handling.
+fn mf_sample_result(
+    shared: &Shared,
+    in_flight: &mut crate::video_output::InFlight,
+    operation: SampleOperation,
+    result: windows::core::Result<()>,
+) -> Result<bool> {
+    let result = match result {
+        Err(error) if error.code() == MF_E_INVALID_STREAM_DATA => {
+            let discarded = shared
+                .0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .discard_invalid_sample(operation);
+            if let Some(errors) = discarded {
+                // The failed output may correspond to older buffered input.
+                // Forget timing metadata instead of assigning it to a later output.
+                *in_flight = Default::default();
+                if errors.is_power_of_two() {
+                    crate::event_log::record(
+                        "WARN",
+                        "video_invalid_sample_discarded",
+                        serde_json::json!({"stage":operation.stage(),
+                            "hresult":format!("0x{:08X}", error.code().0 as u32),
+                            "invalid_sample_errors":errors,"decoder_retained":true}),
+                    );
+                }
+                return Ok(false);
+            }
+            Err(error)
+        }
+        other => other,
+    };
+    api(operation.stage(), result).map(|()| true)
 }
 
 // Public MFT discovery, not a hard-coded codec-extension DLL/CLSID.
@@ -442,7 +479,7 @@ impl Pipeline {
             .phaze
             .load(std::sync::atomic::Ordering::Acquire)
         {
-            queue.use_phaze_queue_policy();
+            queue.use_phaze_video_policy();
         }
         let shared = Arc::new((Mutex::new(queue), Condvar::new(), wake));
         shared
@@ -2126,7 +2163,9 @@ impl Session {
             self.output(shared, window)?;
             result = self.mf()?.ProcessInput(0, &sample, 0);
         }
-        api("video-process-input", result)?;
+        if !mf_sample_result(shared, &mut self.in_flight, SampleOperation::Input, result)? {
+            return Ok(());
+        }
         update(shared, |s| {
             s.frames_submitted = s.frames_submitted.saturating_add(1)
         });
@@ -2153,7 +2192,16 @@ impl Session {
                     self.output_type()?;
                     continue;
                 }
-                other => api("video-process-output", other)?,
+                other => {
+                    if !mf_sample_result(
+                        shared,
+                        &mut self.in_flight,
+                        SampleOperation::Output,
+                        other,
+                    )? {
+                        return Ok(());
+                    }
+                }
             }
             let sample = sample.ok_or_else(|| unavailable("video-output-null-sample"))?;
             let ready = Instant::now();
@@ -3454,6 +3502,131 @@ pub(crate) fn display_extents(width: u32, height: u32, rotation: u8) -> (u32, u3
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn mf_error_fixture(phaze: bool) -> Shared {
+        let mut queue = Queue::default();
+        if phaze {
+            queue.use_phaze_video_policy();
+        }
+        assert!(queue.submit(&[1], true, false, 0));
+        assert!(queue.submit(&[2], false, false, 1));
+        queue.report.decoder_initialized = true;
+        Arc::new((Mutex::new(queue), Condvar::new(), None))
+    }
+
+    #[test]
+    fn mf_invalid_data_discards_a_sample_without_restarting_phaze_video() {
+        for operation in [SampleOperation::Input, SampleOperation::Output] {
+            let shared = mf_error_fixture(true);
+            let mut timing = crate::video_output::InFlight::default();
+            timing.begin(10);
+            for _ in 0..5 {
+                assert!(!mf_sample_result(
+                    &shared,
+                    &mut timing,
+                    operation,
+                    Err(windows::core::Error::from_hresult(MF_E_INVALID_STREAM_DATA))
+                )
+                .unwrap());
+            }
+            assert!(timing.ready(None, Some(10), Instant::now()).is_none());
+            {
+                let mut queue = shared.0.lock().unwrap();
+                assert_eq!(queue.reset_generation, 0);
+                assert_eq!(queue.report.queue_depth, 2);
+                assert_eq!(
+                    queue.report.frames_dropped,
+                    if operation == SampleOperation::Input {
+                        5
+                    } else {
+                        0
+                    }
+                );
+                assert_eq!(queue.report.frames_decoded, 0);
+                assert!(queue.report.decoder_initialized);
+                assert!(!queue.report.recovering);
+                assert!(queue.take_keyframe_request(Instant::now()).is_none());
+                assert_eq!(queue.pop().unwrap().bytes, [1]);
+                assert_eq!(queue.pop().unwrap().bytes, [2]);
+            }
+            // A later successful result uses the same boundary and preserves
+            // its own timing association; rejection never invents an output.
+            timing.begin(20);
+            assert!(mf_sample_result(&shared, &mut timing, operation, Ok(())).unwrap());
+            assert!(timing.ready(None, Some(20), Instant::now()).is_some());
+        }
+    }
+
+    #[test]
+    fn mf_device_unknown_and_non_phaze_errors_keep_the_existing_failure_path() {
+        for phaze in [false, true] {
+            for operation in [SampleOperation::Input, SampleOperation::Output] {
+                for code in [
+                    DXGI_ERROR_DEVICE_REMOVED,
+                    DXGI_ERROR_DEVICE_RESET,
+                    DXGI_ERROR_DEVICE_HUNG,
+                    MF_E_NOTACCEPTING,
+                    MF_E_TRANSFORM_TYPE_NOT_SET,
+                    windows::Win32::Foundation::E_OUTOFMEMORY,
+                    windows::Win32::Foundation::E_FAIL,
+                    MF_E_INVALID_STREAM_DATA,
+                ] {
+                    if phaze && code == MF_E_INVALID_STREAM_DATA {
+                        continue;
+                    }
+                    let shared = mf_error_fixture(phaze);
+                    let mut timing = crate::video_output::InFlight::default();
+                    timing.begin(10);
+                    let error = mf_sample_result(
+                        &shared,
+                        &mut timing,
+                        operation,
+                        Err(windows::core::Error::from_hresult(code)),
+                    )
+                    .unwrap_err();
+                    assert_eq!(error.stage, operation.stage());
+                    assert_eq!(error.hresult, Some(format!("0x{:08X}", code.0 as u32)));
+                    assert!(timing.ready(None, Some(10), Instant::now()).is_some());
+                    assert_eq!(shared.0.lock().unwrap().report.frames_dropped, 0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mf_invalid_data_honors_stop_failure_and_existing_recovery_timeout() {
+        for stopped in [false, true] {
+            let shared = mf_error_fixture(true);
+            {
+                let mut queue = shared.0.lock().unwrap();
+                if stopped {
+                    queue.stopped = true;
+                } else {
+                    queue.fail("fixture-failure", None);
+                }
+            }
+            assert!(mf_sample_result(
+                &shared,
+                &mut Default::default(),
+                SampleOperation::Input,
+                Err(windows::core::Error::from_hresult(MF_E_INVALID_STREAM_DATA))
+            )
+            .is_err());
+        }
+        let now = Instant::now();
+        let shared = mf_error_fixture(true);
+        assert!(shared.0.lock().unwrap().recover(now));
+        assert!(!mf_sample_result(
+            &shared,
+            &mut Default::default(),
+            SampleOperation::Output,
+            Err(windows::core::Error::from_hresult(MF_E_INVALID_STREAM_DATA))
+        )
+        .unwrap());
+        let mut queue = shared.0.lock().unwrap();
+        queue.check_recovery(now + Duration::from_secs(5));
+        assert_eq!(queue.report.failure_stage, Some("video-recovery-timeout"));
+    }
 
     #[test]
     fn nvidia_vsr_requests_only_upscaled_nv12_or_p010() {

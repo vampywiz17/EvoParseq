@@ -317,6 +317,22 @@ pub struct Frame {
     pub timestamp_100ns: i64,
 }
 
+/// A rejected input is known not to have been accepted; a rejected output
+/// may belong to earlier buffered input. Keep these observations distinct.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SampleOperation {
+    Input,
+    Output,
+}
+impl SampleOperation {
+    pub fn stage(self) -> &'static str {
+        match self {
+            Self::Input => "video-process-input",
+            Self::Output => "video-process-output",
+        }
+    }
+}
+
 pub struct Queue {
     pub mf_420_fallback: bool,
     native_call: Option<(NativeOperation, Instant)>,
@@ -331,8 +347,9 @@ pub struct Queue {
     pub stream_generation: u64,
     recovery_started: Option<Instant>,
     recovery_attempts: u8,
-    phaze_drop_on_overflow: bool,
+    phaze_video: bool,
     phaze_overflow_drops: u64,
+    invalid_sample_errors: u64,
     recovery_healthy_since: Option<(Instant, u64)>,
     optional_setup: bool,
     request_pending: bool,
@@ -358,8 +375,9 @@ impl Default for Queue {
             stream_generation: 0,
             recovery_started: None,
             recovery_attempts: 0,
-            phaze_drop_on_overflow: false,
+            phaze_video: false,
             phaze_overflow_drops: 0,
+            invalid_sample_errors: 0,
             recovery_healthy_since: None,
             optional_setup: false,
             request_pending: false,
@@ -370,14 +388,28 @@ impl Default for Queue {
 
 impl Queue {
     /// Explicit Phaze session setup only; other transports retain their policy.
-    pub fn use_phaze_queue_policy(&mut self) {
-        self.phaze_drop_on_overflow = true;
+    pub fn use_phaze_video_policy(&mut self) {
+        self.phaze_video = true;
+    }
+
+    /// The backend must first establish a specific invalid-media-data error.
+    /// Retain the decoder/queued reference chain and any pending recovery deadline;
+    /// receiving an error does not establish that decoding has recovered.
+    pub fn discard_invalid_sample(&mut self, operation: SampleOperation) -> Option<u64> {
+        if !self.phaze_video || self.stopped || self.report.failure_stage.is_some() {
+            return None;
+        }
+        self.invalid_sample_errors = self.invalid_sample_errors.saturating_add(1);
+        if operation == SampleOperation::Input {
+            self.report.frames_dropped = self.report.frames_dropped.saturating_add(1);
+        }
+        Some(self.invalid_sample_errors)
     }
 
     /// Called after input validation, before allocating/copying an incoming
     /// picture when an adapter already knows its size.
     pub fn discard_phaze_overflow(&mut self, incoming_bytes: usize) -> bool {
-        if !self.phaze_drop_on_overflow
+        if !self.phaze_video
             || (self.frames.len() < MAX_FRAMES
                 && self.report.queue_bytes.saturating_add(incoming_bytes) <= MAX_BYTES)
         {
@@ -1454,10 +1486,72 @@ mod tests {
         assert_eq!(snapshot.hardware_decode_status(), "No");
     }
     #[test]
+    fn invalid_samples_retain_phaze_decoder_state_and_queued_reference_chain() {
+        let now = Instant::now();
+        let mut q = Queue::default();
+        assert_eq!(q.discard_invalid_sample(SampleOperation::Input), None);
+        assert_eq!(q.report.frames_dropped, 0);
+        q.use_phaze_video_policy();
+        assert!(q.submit(&[1], true, false, 1));
+        assert!(q.submit(&[2], false, false, 2));
+        q.report.decoder_initialized = true;
+        for count in 1..=8 {
+            assert_eq!(
+                q.discard_invalid_sample(SampleOperation::Input),
+                Some(count)
+            );
+        }
+        assert_eq!(q.discard_invalid_sample(SampleOperation::Output), Some(9));
+        assert_eq!(q.report.frames_dropped, 8);
+        assert_eq!(q.report.frames_decoded, 0);
+        assert_eq!(q.report.queue_depth, 2);
+        assert!(q.report.decoder_initialized);
+        assert!(!q.report.recovering);
+        assert_eq!(q.recovery_attempts, 0);
+        assert_eq!(q.reset_generation, 0);
+        assert!(q.take_keyframe_request(now).is_none());
+        assert_eq!(q.pop().unwrap().bytes, [1]);
+        assert_eq!(q.pop().unwrap().bytes, [2]);
+        assert!(q.submit(&[3], false, false, 3));
+    }
+
+    #[test]
+    fn invalid_samples_do_not_confirm_recovery_or_extend_its_deadline() {
+        let now = Instant::now();
+        let mut q = Queue::default();
+        q.use_phaze_video_policy();
+        assert!(q.submit(&[1], true, false, 0));
+        assert!(q.recover(now));
+        assert_eq!(q.discard_invalid_sample(SampleOperation::Output), Some(1));
+        assert!(q.report.recovering);
+        assert_eq!(q.recovery_attempts, 1);
+        assert!(q.take_keyframe_request(now).is_some());
+        q.check_recovery(now + Duration::from_secs(5));
+        assert_eq!(q.report.failure_stage, Some("video-recovery-timeout"));
+        assert_eq!(q.discard_invalid_sample(SampleOperation::Input), None);
+    }
+
+    #[test]
+    fn invalid_sample_accounting_is_saturating_and_honors_cancellation() {
+        let mut q = Queue::default();
+        q.use_phaze_video_policy();
+        q.invalid_sample_errors = u64::MAX;
+        q.report.frames_dropped = u64::MAX;
+        assert_eq!(
+            q.discard_invalid_sample(SampleOperation::Input),
+            Some(u64::MAX)
+        );
+        assert_eq!(q.report.frames_dropped, u64::MAX);
+        q.stopped = true;
+        assert_eq!(q.discard_invalid_sample(SampleOperation::Output), None);
+        assert_eq!(q.invalid_sample_errors, u64::MAX);
+    }
+
+    #[test]
     fn phaze_overflow_keeps_queued_frames_and_drops_only_new_arrivals() {
         let now = Instant::now();
         let mut q = Queue::default();
-        q.use_phaze_queue_policy();
+        q.use_phaze_video_policy();
         for index in 0..MAX_FRAMES {
             assert!(q.submit(&[index as u8], index == 0, false, index as i64));
         }
@@ -1489,7 +1583,7 @@ mod tests {
     fn repeated_phaze_queue_pressure_never_exhausts_a_decoder_error_budget() {
         let now = Instant::now();
         let mut q = Queue::default();
-        q.use_phaze_queue_policy();
+        q.use_phaze_video_policy();
         for attempt in 0..3 {
             assert!(q.recover(now + Duration::from_secs(attempt)));
             q.recovered(now + Duration::from_secs(attempt));
@@ -1521,7 +1615,7 @@ mod tests {
     #[test]
     fn phaze_byte_budget_drops_incoming_buffers_and_preserves_input_validation() {
         let mut q = Queue::default();
-        q.use_phaze_queue_policy();
+        q.use_phaze_video_policy();
         let packet_bytes = crate::control::MAX_CHANNEL_MESSAGE.min(MAX_BYTES);
         for index in 0..MAX_BYTES / packet_bytes {
             assert!(q.submit_codec(
@@ -1556,7 +1650,7 @@ mod tests {
     fn phaze_setup_pressure_does_not_restart_the_stream_or_disable_native_watchdogs() {
         let now = Instant::now();
         let mut q = Queue::default();
-        q.use_phaze_queue_policy();
+        q.use_phaze_video_policy();
         q.optional_setup(true);
         q.begin_native_call(NativeOperation::Setup, now);
         for _ in 0..MAX_FRAMES {
