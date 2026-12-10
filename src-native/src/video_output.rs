@@ -6,6 +6,12 @@ use std::time::{Duration, Instant};
 // Allow bounded headroom while Media Foundation initializes its first device.
 pub const MAX_FRAMES: usize = 32;
 pub const MAX_BYTES: usize = 8 * 1024 * 1024;
+// Replenish after a quiet interval with native decoder progress, never just
+// because wall-clock time passed while a decoder was stalled or idle.
+// Windows counts decoded output; Linux counts successful picture submissions;
+// Android supplies successfully rendered MediaCodec output releases.
+const RECOVERY_HEALTH_INTERVAL: Duration = Duration::from_secs(30);
+const RECOVERY_HEALTH_FRAMES: u64 = 30;
 
 /// Direct encoded-video delivery boundary for Linux native frontends and
 /// host-side transport tests. The transport must not depend on a UI toolkit.
@@ -325,6 +331,9 @@ pub struct Queue {
     pub stream_generation: u64,
     recovery_started: Option<Instant>,
     recovery_attempts: u8,
+    phaze_drop_on_overflow: bool,
+    phaze_overflow_drops: u64,
+    recovery_healthy_since: Option<(Instant, u64)>,
     optional_setup: bool,
     request_pending: bool,
     last_request: Option<Instant>,
@@ -349,6 +358,9 @@ impl Default for Queue {
             stream_generation: 0,
             recovery_started: None,
             recovery_attempts: 0,
+            phaze_drop_on_overflow: false,
+            phaze_overflow_drops: 0,
+            recovery_healthy_since: None,
             optional_setup: false,
             request_pending: false,
             last_request: None,
@@ -357,6 +369,34 @@ impl Default for Queue {
 }
 
 impl Queue {
+    /// Explicit Phaze session setup only; other transports retain their policy.
+    pub fn use_phaze_queue_policy(&mut self) {
+        self.phaze_drop_on_overflow = true;
+    }
+
+    /// Called after input validation, before allocating/copying an incoming
+    /// picture when an adapter already knows its size.
+    pub fn discard_phaze_overflow(&mut self, incoming_bytes: usize) -> bool {
+        if !self.phaze_drop_on_overflow
+            || (self.frames.len() < MAX_FRAMES
+                && self.report.queue_bytes.saturating_add(incoming_bytes) <= MAX_BYTES)
+        {
+            return false;
+        }
+        self.phaze_overflow_drops = self.phaze_overflow_drops.saturating_add(1);
+        self.report.frames_dropped = self.report.frames_dropped.saturating_add(1);
+        if self.phaze_overflow_drops.is_power_of_two() {
+            crate::event_log::record(
+                "WARN",
+                "video_queue_overflow_drop",
+                serde_json::json!({"reason":"phaze_compressed_queue_full",
+                    "overflow_drops":self.phaze_overflow_drops,
+                    "queue_depth":self.report.queue_depth,"queue_bytes":self.report.queue_bytes}),
+            );
+        }
+        true
+    }
+
     pub fn begin_native_call(&mut self, operation: NativeOperation, now: Instant) {
         self.check_native_call(now);
         if !self.native_stalled {
@@ -486,10 +526,17 @@ impl Queue {
             self.recycle(bytes);
             return false;
         }
+        // Stock Phaze 0.15.2 retains queued work and drops the incoming
+        // picture. Queue pressure alone must not restart the host stream,
+        // recreate the decoder or exhaust a decoder-error budget.
+        if self.discard_phaze_overflow(bytes.len()) {
+            self.recycle(bytes);
+            return false;
+        }
         if self.frames.len() >= MAX_FRAMES
             || self.report.queue_bytes.saturating_add(bytes.len()) > MAX_BYTES
         {
-            // Following deltas are unusable after a missing reference picture.
+            // Preserve the existing recovery policy of other transports.
             self.recover_for(Instant::now(), "compressed_queue_full");
             self.report.frames_dropped = self.report.frames_dropped.saturating_add(1);
             return false;
@@ -616,6 +663,15 @@ impl Queue {
             return false;
         }
         let warmup = self.optional_setup && reason == "compressed_queue_full";
+        let budget_replenished = !warmup
+            && self.recovery_healthy_since.is_some_and(|(since, decoded)| {
+                now.saturating_duration_since(since) >= RECOVERY_HEALTH_INTERVAL
+                    && self.report.frames_decoded.saturating_sub(decoded) >= RECOVERY_HEALTH_FRAMES
+            });
+        if budget_replenished {
+            self.recovery_attempts = 0;
+        }
+        self.recovery_healthy_since = None;
         if !warmup && self.recovery_attempts >= 3 {
             self.fail("video-recovery-exhausted", None);
             return false;
@@ -634,6 +690,7 @@ impl Queue {
             serde_json::json!({
                 "reason":self.report.recovery_reason,"queue_depth":self.report.queue_depth,
                 "queue_bytes":self.report.queue_bytes,"attempt":self.recovery_attempts,
+                "budget_replenished":budget_replenished,
             }),
         );
         self.reset_generation += 1;
@@ -656,6 +713,7 @@ impl Queue {
     /// compressed frames, especially an already received random-access picture,
     /// and keep the existing keyframe deadline/rate limit if one is needed.
     pub fn begin_format_change(&mut self, now: Instant, needs_keyframe: bool) {
+        self.recovery_healthy_since = None;
         self.report.decoder_initialized = false;
         if needs_keyframe {
             self.report.waiting_for_idr = true;
@@ -696,7 +754,10 @@ impl Queue {
         Some(codec)
     }
 
-    pub fn recovered(&mut self) {
+    pub fn recovered(&mut self, now: Instant) {
+        if self.report.recovering && !self.optional_setup {
+            self.recovery_healthy_since = Some((now, self.report.frames_decoded));
+        }
         self.report.recovery_reason = None;
         self.report.waiting_for_idr = false;
         self.recovery_started = None;
@@ -899,7 +960,7 @@ mod tests {
             let frame = q.pop().unwrap();
             assert_eq!(frame.codec, next);
             assert_eq!(frame.bytes.as_ptr(), pointer);
-            q.recovered();
+            q.recovered(Instant::now());
         }
         q.stopped = true;
         assert!(!q.encoder_rebuilt(Instant::now()));
@@ -1159,7 +1220,7 @@ mod tests {
         assert!(q.recover(now + Duration::from_secs(1)));
         q.request_failed(old);
         assert_eq!(q.report.failure_stage, None);
-        q.recovered();
+        q.recovered(now);
         q.request_failed(q.reset_generation);
         assert_eq!(q.report.failure_stage, None);
         assert!(q.recover(now + Duration::from_secs(2)));
@@ -1184,7 +1245,7 @@ mod tests {
         queue.begin_format_change(now, true);
         assert!(queue.take_keyframe_request(now).is_some());
         assert!(queue.pop().unwrap().idr);
-        queue.recovered();
+        queue.recovered(now);
         assert!(queue.submit(&[3], false, false, 2));
         queue.begin_format_change(now, true);
         // A second boundary still respects the existing keyframe rate limit.
@@ -1212,7 +1273,7 @@ mod tests {
         assert!(q
             .take_keyframe_request(now + Duration::from_secs(1))
             .is_some());
-        q.recovered();
+        q.recovered(now);
         assert!(q.recover(now + Duration::from_secs(2)));
         assert!(!q.recover(now + Duration::from_secs(3)));
         assert_eq!(q.report.failure_stage, Some("video-recovery-exhausted"));
@@ -1231,6 +1292,115 @@ mod tests {
         assert!(!q.recover(now));
         assert_eq!(q.take_keyframe_request(now), None);
     }
+    #[test]
+    fn isolated_stalls_replenish_the_budget_instead_of_accumulating_for_the_session() {
+        let now = Instant::now();
+        let mut q = Queue::default();
+        // Replay the observed spacing: 192 s, 26 s, then 185 s between stalls.
+        for (seconds, expected_attempt, decoded) in [
+            (0, 1, 0),
+            (192, 1, 11_000),
+            (218, 2, 12_500),
+            (403, 1, 23_000),
+        ] {
+            q.report.frames_decoded = decoded;
+            assert!(q.recover(now + Duration::from_secs(seconds)));
+            assert_eq!(q.recovery_attempts, expected_attempt);
+            q.recovered(now + Duration::from_secs(seconds + 1));
+            assert!(!q.report.recovering);
+            assert!(q.report.failure_stage.is_none());
+        }
+    }
+
+    #[test]
+    fn recovery_health_requires_both_time_and_further_decoded_outputs() {
+        let now = Instant::now();
+        for (elapsed, outputs, expected) in [(29, 1000, 2), (30, 29, 2), (30, 30, 1)] {
+            let mut q = Queue::default();
+            q.report.frames_decoded = 100;
+            assert!(q.recover(now));
+            q.recovered(now + Duration::from_secs(1));
+            q.report.frames_decoded += outputs;
+            // Normal output notifications must not restart the health interval.
+            q.recovered(now + Duration::from_secs(2));
+            assert!(q.recover(now + Duration::from_secs(1 + elapsed)));
+            assert_eq!(q.recovery_attempts, expected);
+        }
+    }
+
+    #[test]
+    fn elapsed_time_and_output_cannot_replenish_an_unrecovered_decoder() {
+        let now = Instant::now();
+        let mut q = Queue::default();
+        for seconds in [0, 60, 120] {
+            q.report.frames_decoded += 100;
+            assert!(q.recover(now + Duration::from_secs(seconds)));
+        }
+        q.report.frames_decoded += 100;
+        assert!(!q.recover(now + Duration::from_secs(180)));
+        assert_eq!(q.report.failure_stage, Some("video-recovery-exhausted"));
+    }
+
+    #[test]
+    fn brief_successes_do_not_enable_an_unbounded_recovery_loop() {
+        let now = Instant::now();
+        let mut q = Queue::default();
+        for seconds in 0..3 {
+            assert!(q.recover(now + Duration::from_secs(seconds)));
+            q.report.frames_decoded += 60;
+            q.recovered(now + Duration::from_secs(seconds));
+        }
+        assert!(!q.recover(now + Duration::from_secs(3)));
+        assert_eq!(q.report.failure_stage, Some("video-recovery-exhausted"));
+    }
+
+    #[test]
+    fn format_and_optional_setup_boundaries_interrupt_recovery_health() {
+        let now = Instant::now();
+        for needs_keyframe in [false, true] {
+            let mut q = Queue::default();
+            assert!(q.recover(now));
+            q.recovered(now);
+            q.report.frames_decoded = 100;
+            q.begin_format_change(now + Duration::from_secs(10), needs_keyframe);
+            assert!(q.recover(now + Duration::from_secs(31)));
+            assert_eq!(q.recovery_attempts, 2);
+        }
+        let mut q = Queue::default();
+        assert!(q.recover(now));
+        q.recovered(now);
+        q.report.frames_decoded = 100;
+        q.optional_setup(true);
+        assert!(q.recover_for(now + Duration::from_secs(31), "compressed_queue_full"));
+        assert_eq!(q.recovery_attempts, 1);
+        q.recovered(now + Duration::from_secs(32));
+        q.optional_setup(false);
+        assert!(q.recover(now + Duration::from_secs(90)));
+        assert_eq!(q.recovery_attempts, 2);
+    }
+
+    #[test]
+    fn replenished_budget_keeps_keyframe_rate_limit_and_timeout() {
+        let now = Instant::now();
+        let mut q = Queue::default();
+        assert!(q.submit(&[1], true, false, 0));
+        assert!(q.recover(now));
+        q.recovered(now);
+        q.report.frames_decoded = 100;
+        // A recent format-boundary request shares the existing rate limiter.
+        q.last_request = Some(now + Duration::from_secs(30));
+        assert!(q.recover(now + Duration::from_secs(30)));
+        assert_eq!(q.recovery_attempts, 1);
+        assert!(q
+            .take_keyframe_request(now + Duration::from_secs(30))
+            .is_none());
+        assert!(q
+            .take_keyframe_request(now + Duration::from_secs(31))
+            .is_some());
+        q.check_recovery(now + Duration::from_secs(35));
+        assert_eq!(q.report.failure_stage, Some("video-recovery-timeout"));
+    }
+
     #[test]
     fn compressed_buffers_are_reused_only_after_the_frame_is_consumed() {
         let mut q = Queue::default();
@@ -1283,6 +1453,126 @@ mod tests {
         snapshot.hardware_decode = Some(false);
         assert_eq!(snapshot.hardware_decode_status(), "No");
     }
+    #[test]
+    fn phaze_overflow_keeps_queued_frames_and_drops_only_new_arrivals() {
+        let now = Instant::now();
+        let mut q = Queue::default();
+        q.use_phaze_queue_policy();
+        for index in 0..MAX_FRAMES {
+            assert!(q.submit(&[index as u8], index == 0, false, index as i64));
+        }
+        // Both pictures and parameter/IDR packets follow the same full-queue policy.
+        for (idr, parameters) in [(false, false), (true, false), (false, true)] {
+            assert!(!q.submit(&[255], idr, parameters, 100));
+            assert_eq!(q.report.queue_depth, MAX_FRAMES);
+            assert_eq!(q.report.queue_bytes, MAX_FRAMES);
+            assert_eq!(q.reset_generation, 0);
+            assert_eq!(q.recovery_attempts, 0);
+            assert!(!q.report.recovering);
+            assert!(!q.report.waiting_for_idr);
+            assert!(q.take_keyframe_request(now).is_none());
+            assert!(q.report.failure_stage.is_none());
+        }
+        assert_eq!(q.phaze_overflow_drops, 3);
+        assert_eq!(q.report.frames_dropped, 3);
+        for index in 0..MAX_FRAMES {
+            let frame = q.pop().unwrap();
+            assert_eq!(frame.bytes, [index as u8]);
+            assert_eq!(frame.timestamp_100ns, index as i64);
+        }
+        // The worker can resume on the next ordinary picture without a stream restart.
+        assert!(q.submit(&[42], false, false, 101));
+        assert_eq!(q.pop().unwrap().bytes, [42]);
+    }
+
+    #[test]
+    fn repeated_phaze_queue_pressure_never_exhausts_a_decoder_error_budget() {
+        let now = Instant::now();
+        let mut q = Queue::default();
+        q.use_phaze_queue_policy();
+        for attempt in 0..3 {
+            assert!(q.recover(now + Duration::from_secs(attempt)));
+            q.recovered(now + Duration::from_secs(attempt));
+        }
+        for burst in 0..8 {
+            for index in 0..MAX_FRAMES {
+                assert!(q.submit(&[1], index == 0, false, index as i64));
+            }
+            for _ in 0..5 {
+                assert!(!q.submit(&[2], false, false, 100));
+            }
+            assert_eq!(q.recovery_attempts, 3);
+            assert_eq!(q.reset_generation, 3);
+            assert!(q.report.failure_stage.is_none());
+            assert!(q
+                .take_keyframe_request(now + Duration::from_secs(60 * burst))
+                .is_none());
+            while let Some(frame) = q.pop() {
+                q.recycle(frame.bytes);
+            }
+        }
+        assert_eq!(q.phaze_overflow_drops, 40);
+        assert_eq!(q.report.frames_dropped, 40);
+        // A genuine fourth decoder failure still follows the existing bounded policy.
+        assert!(!q.recover(now + Duration::from_secs(600)));
+        assert_eq!(q.report.failure_stage, Some("video-recovery-exhausted"));
+    }
+
+    #[test]
+    fn phaze_byte_budget_drops_incoming_buffers_and_preserves_input_validation() {
+        let mut q = Queue::default();
+        q.use_phaze_queue_policy();
+        let packet_bytes = crate::control::MAX_CHANNEL_MESSAGE.min(MAX_BYTES);
+        for index in 0..MAX_BYTES / packet_bytes {
+            assert!(q.submit_codec(
+                vec![1; packet_bytes],
+                index == 0,
+                false,
+                index as i64,
+                crate::video_stream::Codec::H264
+            ));
+        }
+        assert!(!q.submit(&[2], false, false, 99));
+        assert_eq!(q.report.queue_depth, MAX_BYTES / packet_bytes);
+        assert_eq!(q.report.queue_bytes, MAX_BYTES);
+        let mut retained_bytes = 0;
+        while let Some(frame) = q.pop() {
+            retained_bytes += frame.bytes.len();
+        }
+        assert_eq!(retained_bytes, MAX_BYTES);
+        assert!(q.report.failure_stage.is_none());
+        assert!(!q.submit_codec_limit(
+            vec![3; 9],
+            true,
+            false,
+            2,
+            crate::video_stream::Codec::H264,
+            8
+        ));
+        assert_eq!(q.report.failure_stage, Some("video-input-too-large"));
+    }
+
+    #[test]
+    fn phaze_setup_pressure_does_not_restart_the_stream_or_disable_native_watchdogs() {
+        let now = Instant::now();
+        let mut q = Queue::default();
+        q.use_phaze_queue_policy();
+        q.optional_setup(true);
+        q.begin_native_call(NativeOperation::Setup, now);
+        for _ in 0..MAX_FRAMES {
+            assert!(q.submit(&[1], true, false, 0));
+        }
+        assert!(!q.submit(&[2], true, false, 1));
+        assert_eq!(q.report.queue_depth, MAX_FRAMES);
+        assert_eq!(q.report.recovery_reason, None);
+        assert!(q.take_keyframe_request(now).is_none());
+        q.check_native_call(now + Duration::from_secs(10));
+        assert_eq!(
+            q.report.failure_stage,
+            Some("video-native-setup-timeout-restart-required")
+        );
+    }
+
     #[test]
     fn overflow_discards_dependencies_and_waits_for_a_new_keyframe() {
         let mut q = Queue::default();

@@ -113,14 +113,17 @@ pub struct Pipeline {
     started: Instant,
 }
 impl Pipeline {
-    pub fn start(window: NativeWindow, choices: Choices) -> Result<Arc<Self>> {
+    pub fn start(window: NativeWindow, choices: Choices, phaze: bool) -> Result<Arc<Self>> {
         ensure!(ACTIVE.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire).is_ok(),
             "The previous video decoder is still closing. Retry shortly; restart the app if it persists.");
         let lease = Lease;
+        let mut queue =
+            Queue::with_display_policy(crate::video_output::DisplayCatchUpPolicy::Adaptive);
+        if phaze {
+            queue.use_phaze_queue_policy();
+        }
         let state = Arc::new(State {
-            queue: Mutex::new(Queue::with_display_policy(
-                crate::video_output::DisplayCatchUpPolicy::Adaptive,
-            )),
+            queue: Mutex::new(queue),
             thread: OnceLock::new(),
             counters: Arc::default(),
         });
@@ -572,6 +575,10 @@ fn run(state: &State, window: &NativeWindow, choices: Choices) -> Result<()> {
             if queue.stopped || queue.report.failure_stage.is_some() {
                 return Ok(());
             }
+            // Successfully rendered MediaCodec outputs are a conservative
+            // decoder-progress count for the shared recovery budget. Reuse the
+            // existing worker lock and cumulative counter; no Surface readback.
+            queue.report.frames_decoded = state.counters.outputs.load(Ordering::Relaxed);
             if crate::decode_state::retire_pending(&mut queue, &mut generation, &mut pending) {
                 prepared = false;
                 waiting_idr = true;
@@ -669,7 +676,7 @@ fn run(state: &State, window: &NativeWindow, choices: Choices) -> Result<()> {
                 .queue
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .recovered();
+                .recovered(Instant::now());
         }
         if let Some(d) = decoder.as_mut() {
             if !d.feed(frame)? {

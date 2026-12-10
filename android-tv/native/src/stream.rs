@@ -222,7 +222,7 @@ fn run(request: Request, stop: &AtomicBool, status: &Mutex<Value>) -> Result<()>
         ten_bit: prefs.video == 2,
         chroma_444: false,
     };
-    let video = Pipeline::start(window, choices)?;
+    let video = Pipeline::start(window, choices, false)?;
     let mut audio =
         audio_android::Output::prepare(prefs.audio, &audio_inventory, prefs.transport == 1);
     let attempt = Transport::start(

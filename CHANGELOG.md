@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Match observed Phaze 0.15.2 queue-pressure handling: drop an incoming compressed picture when the bounded video queue is full, preserving queued work without restarting the host stream or consuming decoder-recovery attempts. Apply explicitly to Phaze on Windows, Linux and Android TV; retain other transports’ overflow policy.
+- Replenish the native video recovery budget after at least 30 seconds without another recovery and 30 further frames of native decoder progress. Isolated queue stalls no longer exhaust a session-long counter; rapid repeated failures and existing recovery deadlines remain bounded.
+- Update locked `ecdsa` 0.17.0 (yanked) to 0.17.1 across Windows, Linux, Android and standalone interoperability/TURN test workspaces. Keep dependency security policy unchanged.
+
 ## v0.9.9-dev.5 â€” Phaze 0.15 reliability, FEC and lowlat transaction IDs (2026-12-09)
 
 This development preview builds on **EvoParseq v0.9.9-dev.4**. It includes Windows x64, the distribution-signed Android TV APK and the experimental Linux x86_64 Flatpak. All three clients report **0.9.9-dev.5**.
