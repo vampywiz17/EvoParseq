@@ -120,7 +120,7 @@ impl Pipeline {
         let mut queue =
             Queue::with_display_policy(crate::video_output::DisplayCatchUpPolicy::Adaptive);
         if phaze {
-            queue.use_phaze_queue_policy();
+            queue.use_phaze_video_policy();
         }
         let state = Arc::new(State {
             queue: Mutex::new(queue),

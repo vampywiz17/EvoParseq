@@ -105,12 +105,12 @@ impl Playback {
         }
     }
 
-    pub fn use_phaze_queue_policy(&self) {
+    pub fn use_phaze_video_policy(&self) {
         self.packets
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .queue
-            .use_phaze_queue_policy();
+            .use_phaze_video_policy();
     }
 
     pub fn new(ui: eframe::egui::Context) -> Arc<Self> {
@@ -788,7 +788,7 @@ mod loading_tests {
 fn phaze_queue_pressure_preserves_primary_and_secondary_backlogs() -> Result<()> {
     let ctx = eframe::egui::Context::default();
     let root = Playback::new(ctx.clone());
-    root.use_phaze_queue_policy();
+    root.use_phaze_video_policy();
     let displays = Arc::new(crate::display_routes::Displays::default());
     root.attach_displays(&displays, 0);
     *displays.primary.lock().unwrap() = Arc::downgrade(&root);
