@@ -3,6 +3,7 @@
 ## Unreleased
 
 - Replenish the native video recovery budget after at least 30 seconds without another recovery and 30 further decoded outputs. Isolated queue stalls no longer exhaust a session-long counter; rapid repeated failures and existing recovery deadlines remain bounded.
+- Update locked `ecdsa` 0.17.0 (yanked) to 0.17.1 across Windows, Linux, Android and standalone interoperability/TURN test workspaces. Keep dependency security policy unchanged.
 
 ## v0.9.9-dev.5 — Phaze 0.15 reliability, FEC and lowlat transaction IDs (2026-12-09)
 
