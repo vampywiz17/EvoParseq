@@ -583,15 +583,35 @@ impl Dialog {
             Page::Session => (440, 1040),
             _ => (740, 560),
         };
+        let mut monitor: MONITORINFO = std::mem::zeroed();
+        monitor.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        let mut placement = [CW_USEDEFAULT, CW_USEDEFAULT, width, height];
+        if GetMonitorInfoW(
+            MonitorFromWindow(parent, MONITOR_DEFAULTTOPRIMARY),
+            &mut monitor,
+        ) != 0
+        {
+            let work = monitor.rcWork;
+            placement[2] = width.min(work.right - work.left);
+            placement[3] = height.min(work.bottom - work.top);
+            let mut owner = work;
+            if !parent.is_null() {
+                GetWindowRect(parent, &mut owner);
+            }
+            placement[0] = (owner.left + (owner.right - owner.left - placement[2]) / 2)
+                .clamp(work.left, work.right - placement[2]);
+            placement[1] = (owner.top + (owner.bottom - owner.top - placement[3]) / 2)
+                .clamp(work.top, work.bottom - placement[3]);
+        }
         let hwnd = CreateWindowExW(
             WS_EX_DLGMODALFRAME,
             class.as_ptr(),
             wide(title).as_ptr(),
             WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VSCROLL,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
-            width,
-            height,
+            placement[0],
+            placement[1],
+            placement[2],
+            placement[3],
             parent,
             null_mut(),
             GetModuleHandleW(null()),
@@ -714,16 +734,15 @@ impl Dialog {
                 SetFocus(key);
             }
             Page::Settings(tab) => {
-                let heading = controls::create(
-                    hwnd,
-                    self.palette.heading,
+                let heading = self.create(
                     "STATIC",
                     copy::SETTINGS_TITLE,
                     0,
                     0,
                     crate::app_style::settings::TITLE_RECT,
+                    true,
                 );
-                self.children.push(heading);
+                SendMessageW(heading, WM_SETFONT, self.palette.heading as usize, 0);
                 for (i, name) in crate::app_style::SETTINGS_TABS.iter().enumerate() {
                     self.create(
                         "BUTTON",
