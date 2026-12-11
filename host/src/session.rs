@@ -250,6 +250,9 @@ async fn send_worker(
     let mut pending: Option<Sending> = None;
     let mut wake = Instant::now();
     let mut need_idr = false;
+    let mut first_encoded = true;
+    let mut first_sent = true;
+    let mut first_expired = true;
     let mut feedback = [0u8; 1100];
     let payload_limit = usize::from(datagram) - crate::protocol::HEADER;
     loop {
@@ -267,6 +270,10 @@ async fn send_worker(
             next=worker.frames.recv(),if pending.is_none()=>{
                 let bytes=next.ok_or_else(||anyhow!("capture worker stopped"))??;
                 let keyframe=crate::h264::idr(&bytes)?;
+                if first_encoded {
+                    log::info!(target:crate::diagnostics::TARGET,"first_encoded_frame bytes={} keyframe={keyframe}",bytes.len());
+                    first_encoded=false;
+                }
                 if need_idr && !keyframe {continue;}
                 if keyframe {need_idr=false;}
                 let parts=bytes.len().div_ceil(payload_limit);ensure!(bytes.len()<=MAX_FRAME && parts<=crate::protocol::MAX_PARTS,"encoded frame exceeds negotiated fragment budget");
@@ -282,6 +289,10 @@ async fn send_worker(
                 let sending=pending.as_mut().unwrap();
                 let now=start.elapsed().as_micros().min(u64::MAX as u128) as u64;
                 if now.saturating_sub(sending.header.timestamp_us)>u64::from(sending.header.budget_10ms)*10_000 {
+                    if first_expired {
+                        log::warn!(target:crate::diagnostics::TARGET,"first_send_deadline_expired bytes={} sent_bytes={} budget_ms={}",sending.bytes.len(),sending.offset,u64::from(sending.header.budget_10ms)*10);
+                        first_expired=false;
+                    }
                     pending=None;need_idr=true;worker.force.store(true,Ordering::Relaxed);continue;
                 }
                 let end=(sending.offset+payload_limit).min(sending.bytes.len());
@@ -292,7 +303,13 @@ async fn send_worker(
                 connection.write(&packet,Some(Duration::from_secs(2))).await?;
                 controller.sent(sequence,packet.len()+64,start.elapsed().as_micros().min(u64::MAX as u128) as u64)?;
                 sequence=sequence.wrapping_add(1);sending.offset=end;sending.header.part+=1;
-                if end==sending.bytes.len(){pending=None;}
+                if end==sending.bytes.len(){
+                    if first_sent {
+                        log::info!(target:crate::diagnostics::TARGET,"first_frame_sent bytes={} keyframe={}",sending.bytes.len(),sending.header.keyframe);
+                        first_sent=false;
+                    }
+                    pending=None;
+                }
                 wake=Instant::now();
             }
             _=tokio::time::sleep_until(tokio::time::Instant::from_std(start+Duration::from_micros(tick.unwrap_or(0)))),if tick.is_some()=>{}
@@ -335,6 +352,8 @@ async fn receive_frames(
     let mut cadence = AckCadence::default();
     let mut want_idr = false;
     let mut last_request = 0u64;
+    let mut first_packet = true;
+    let mut first_frame = true;
     loop {
         let next = cadence
             .due()
@@ -352,6 +371,10 @@ async fn receive_frames(
         let (header, payload) = Header::decode(&packet[..length])?;
         let now=start.elapsed().as_micros().min(u64::MAX as u128) as u64;
         ensure!(header.channel==Channel::Video,"unexpected video channel");
+        if first_packet {
+            log::info!(target:crate::diagnostics::TARGET,"first_video_datagram parts={} keyframe={} budget_ms={}",header.parts,header.keyframe,u64::from(header.budget_10ms)*10);
+            first_packet=false;
+        }
         let fresh=ack.observe(header.sequence);
         if fresh {
             if ack.newest==Some(header.sequence){newest_at=now;}
@@ -364,6 +387,10 @@ async fn receive_frames(
         )? {
             if !want_idr || header.keyframe {
             let accepted=sink.frame(&frame).await?;
+            if first_frame {
+                log::info!(target:crate::diagnostics::TARGET,"first_assembled_frame bytes={} keyframe={} sink_accepted={accepted}",frame.len(),header.keyframe);
+                first_frame=false;
+            }
             if accepted && header.keyframe {want_idr=false;}
             if !accepted || sink.request_idr(){want_idr=true;cadence.force(now);}
             }

@@ -603,11 +603,13 @@ impl Pipeline {
         q.report.clone()
     }
     pub fn native_failure(&self) -> Option<&'static str> {
+        self.failure()
+            .filter(|stage| stage.starts_with("video-native-"))
+    }
+    pub(crate) fn failure(&self) -> Option<&'static str> {
         let mut q = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
         check_native(&mut q, Instant::now());
-        q.report
-            .failure_stage
-            .filter(|stage| stage.starts_with("video-native-"))
+        q.report.failure_stage
     }
     pub fn stop(&self) {
         self.window.finish_video(self.surface_generation);
@@ -3454,6 +3456,41 @@ pub(crate) fn display_extents(width: u32, height: u32, rotation: u8) -> (u32, u3
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn experimental_pipeline_reports_decoder_failures_without_changing_native_filter() {
+        let window = crate::window::Window::create_native().unwrap();
+        let surface_generation = window.begin_video();
+        // Isolated queue, no decoder/GPU worker, credentials or network.
+        let shared = Arc::new((
+            Mutex::new(Queue::with_display_policy(
+                crate::video_output::DisplayCatchUpPolicy::Fixed,
+            )),
+            Condvar::new(),
+            None,
+        ));
+        let pipeline = Pipeline {
+            shared,
+            started: Instant::now(),
+            window: window.clone(),
+            surface_generation,
+        };
+        assert_eq!(pipeline.failure(), None);
+        for stage in [
+            "video-create-decoder",
+            "video-create-renderer",
+            "video-native-synthetic-failure",
+        ] {
+            pipeline.shared.0.lock().unwrap().report.failure_stage = Some(stage);
+            assert_eq!(pipeline.failure(), Some(stage));
+            assert_eq!(
+                pipeline.native_failure(),
+                stage.starts_with("video-native-").then_some(stage)
+            );
+        }
+        drop(pipeline);
+        window.close();
+    }
 
     #[test]
     fn nvidia_vsr_requests_only_upscaled_nv12_or_p010() {

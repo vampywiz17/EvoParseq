@@ -224,6 +224,14 @@ after DTLS succeeds. Relay control replies distinguish socket writes from relay
 publication acknowledgements, subscription closure, rate limits and unsupported
 AUTH challenges. Rejected encrypted envelopes have an unclassified cause.
 
+First encoded/sent/received/assembled frame milestones report only counts and
+flags, never payloads. The experimental client additionally samples its actual
+video queue/decoder/presentation counters at most five times, at one-second
+intervals on its existing UI lifecycle tick, plus a final session summary.
+Sampling is opt-in and does not add a per-frame log, timer or worker thread.
+Any terminal decoder/presentation failure is propagated by this experimental
+adapter; the normal client's existing native-failure filter remains unchanged.
+
 Host diagnostics additionally report the selected DXGI adapter's vendor/device
 IDs, the number of enumerated hardware H.264 MFTs, each MFT configuration stage
 and a rejected candidate's HRESULT when available. Hardware availability does
