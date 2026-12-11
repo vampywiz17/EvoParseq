@@ -20,10 +20,15 @@ were checked for this integration. The published `hex-conservative`,
 `secp256k1` and `secp256k1-sys` CC0 LICENSE files share SHA-256
 `7179683e8000e6bdc9bbc60d85edf0a4ac8e76f951857f54fcb775d5886f1309`.
 
-The bundled C secp256k1 implementation in `secp256k1-sys` carries this notice
-(`depend/secp256k1/COPYING`):
+The following components carry the MIT permission text reproduced below:
 
-Copyright (c) 2013 Pieter Wuille
+- `nostr 0.45.10`: Copyright (c) 2022-2023 Yuki Kishimoto;
+  Copyright (c) 2023-present Nostr Dev Kit Developers.
+- `faster-hex 2.1.0`: Copyright (c) 2018 Nervos Foundation.
+- Bundled C secp256k1 in `secp256k1-sys`, `depend/secp256k1/COPYING`:
+  Copyright (c) 2013 Pieter Wuille.
+
+MIT permission and disclaimer (retain the applicable copyright notices above):
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal

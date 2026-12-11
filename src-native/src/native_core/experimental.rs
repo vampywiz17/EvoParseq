@@ -124,6 +124,7 @@ mod tests {
             .unwrap();
         let mut frames = Vec::new();
         let mut accept = true;
+        let idr = [0, 0, 1, 0x65, 0x88, 0x84];
         {
             let mut video = Video {
                 submit: |bytes: &[u8], info: crate::video_stream::PacketInfo| {
@@ -135,7 +136,6 @@ mod tests {
                 request: || true,
                 inspector: Inspector::default(),
             };
-            let idr = [0, 0, 1, 0x65, 0x88, 0x84];
             assert!(runtime.block_on(video.frame(&idr)).unwrap());
             assert!(!runtime
                 .block_on(video.frame(&[0, 0, 1, 0x41, 0x88]))

@@ -1,0 +1,16 @@
+[package]
+name = "faster-hex"
+version = "0.10.99"
+edition = "2021"
+rust-version = "1.95"
+license = "MIT"
+publish = false
+description = "EvoParseq's narrow Nostr 0.45 hex compatibility adapter"
+
+[features]
+default = ["std"]
+alloc = ["faster-hex-current/alloc"]
+std = ["alloc", "faster-hex-current/std"]
+
+[dependencies]
+faster-hex-current = { package = "faster-hex", version = "=2.1.0", default-features = false }
