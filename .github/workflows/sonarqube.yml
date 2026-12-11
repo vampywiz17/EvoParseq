@@ -70,7 +70,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Instrumented foreground cursor fixture failed' }
           cargo llvm-cov --locked --manifest-path src-native/Cargo.toml --features experimental-host --target x86_64-pc-windows-msvc --dep-coverage evoparseq-host-interop --no-report -- additional_display_native_lifecycle --ignored --test-threads=1
           if ($LASTEXITCODE -ne 0) { throw 'Instrumented additional display fixture failed' }
-          cargo llvm-cov report --manifest-path src-native/Cargo.toml --features experimental-host --target x86_64-pc-windows-msvc --lcov --output-path coverage/rust-raw.info
+          cargo llvm-cov report --manifest-path src-native/Cargo.toml --target x86_64-pc-windows-msvc --lcov --output-path coverage/rust-raw.info
           if ($LASTEXITCODE -ne 0) { throw 'Merged Rust coverage export failed' }
           cargo llvm-cov --locked --manifest-path src-native/crates/host-interop/Cargo.toml --target x86_64-pc-windows-msvc --lcov --output-path coverage/host-interop-raw.info -- --test-threads=1
           if ($LASTEXITCODE -ne 0) { throw 'Host interoperability coverage failed' }
