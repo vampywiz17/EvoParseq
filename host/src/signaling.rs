@@ -12,7 +12,7 @@ use nostr::{
 use serde::{Deserialize, Serialize};
 use std::{
     collections::VecDeque,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::net::TcpStream;
 use tokio_tungstenite::{
@@ -20,6 +20,10 @@ use tokio_tungstenite::{
     tungstenite::{protocol::WebSocketConfig, Message},
     Connector, MaybeTlsStream, WebSocketStream,
 };
+
+#[path = "auto_relays.rs"]
+mod automatic;
+pub(crate) use automatic::Inbox;
 
 pub const SIGNAL_KIND: u16 = 21_731; // Application-specific inner rumor; not a registered NIP.
 pub const MAX_SIGNAL: usize = 48 * 1024;
@@ -181,6 +185,9 @@ pub struct Mailbox {
     >,
     seen: VecDeque<(String, u64)>,
     relay_indices: Vec<usize>,
+    live: Vec<bool>,
+    public_only: bool,
+    pings: Vec<Option<(Vec<u8>, Instant)>>,
 }
 impl Mailbox {
     pub async fn connect(keys: Keys, peer: PublicKey, relays: &[String]) -> Result<Self> {
@@ -198,10 +205,7 @@ impl Mailbox {
             (2..=4).contains(&relays.len()),
             "configure two to four independent Nostr relays"
         );
-        let mut sinks = Vec::new();
-        let mut streams = SelectAll::new();
-        let mut relay_indices = Vec::new();
-        let request=serde_json::json!(["REQ","evoparseq",{"kinds":[1059],"#p":[keys.public_key().to_hex()],"limit":16}]).to_string();
+        let mut mailbox = Self::empty(keys, peer, false);
         for (relay_index, relay) in relays.iter().enumerate() {
             log::info!(target:crate::diagnostics::TARGET,"relay={relay_index} websocket_connect=started");
             let url = url::Url::parse(relay)?;
@@ -212,45 +216,59 @@ impl Mailbox {
             let config = WebSocketConfig::default()
                 .max_message_size(Some(MAX_SIGNAL))
                 .max_frame_size(Some(MAX_SIGNAL));
-            if let Ok(Ok((mut socket, _))) = tokio::time::timeout(
+            if let Ok(Ok((socket, _))) = tokio::time::timeout(
                 Duration::from_secs(5),
                 connect_async_tls_with_config(relay, Some(config), false, connector.clone()),
             )
             .await
             {
-                if !matches!(
-                    tokio::time::timeout(
-                        Duration::from_secs(3),
-                        socket.send(Message::Text(request.clone().into()))
-                    )
-                    .await,
-                    Ok(Ok(()))
-                ) {
-                    log::warn!(target:crate::diagnostics::TARGET,"relay={relay_index} subscription_write=failed");
-                    continue;
-                }
-                let index = sinks.len();
-                let (sink, stream) = socket.split();
-                sinks.push(sink);
-                relay_indices.push(relay_index);
-                streams.push(stream.map(move |item| (index, item)).boxed());
-                log::info!(target:crate::diagnostics::TARGET,"relay={relay_index} websocket_connect=completed subscription_write=completed");
+                mailbox.attach(relay_index, socket).await;
             } else {
                 log::warn!(target:crate::diagnostics::TARGET,"relay={relay_index} websocket_connect=failed");
             }
         }
         ensure!(
-            !sinks.is_empty(),
+            !mailbox.sinks.is_empty(),
             "no configured Nostr relay could be reached"
         );
-        Ok(Self {
+        Ok(mailbox)
+    }
+    fn empty(keys: Keys, peer: PublicKey, public_only: bool) -> Self {
+        Self {
             keys,
             peer,
-            sinks,
-            streams,
+            sinks: Vec::new(),
+            streams: SelectAll::new(),
             seen: VecDeque::new(),
-            relay_indices,
-        })
+            relay_indices: Vec::new(),
+            live: Vec::new(),
+            public_only,
+            pings: Vec::new(),
+        }
+    }
+    async fn attach(&mut self, relay_index: usize, mut socket: Socket) -> bool {
+        let request=serde_json::json!(["REQ","evoparseq",{"kinds":[1059],"#p":[self.keys.public_key().to_hex()],"limit":16}]).to_string();
+        if !matches!(
+            tokio::time::timeout(
+                Duration::from_secs(3),
+                socket.send(Message::Text(request.into()))
+            )
+            .await,
+            Ok(Ok(()))
+        ) {
+            log::warn!(target:crate::diagnostics::TARGET,"relay={relay_index} subscription_write=failed");
+            return false;
+        }
+        let index = self.sinks.len();
+        let (sink, stream) = socket.split();
+        self.sinks.push(sink);
+        self.relay_indices.push(relay_index);
+        self.live.push(true);
+        self.pings.push(None);
+        self.streams
+            .push(stream.map(move |item| (index, item)).boxed());
+        log::info!(target:crate::diagnostics::TARGET,"relay={relay_index} websocket_connect=completed subscription_write=completed");
+        true
     }
     pub async fn send(&mut self, signal: &Signal) -> Result<()> {
         let event = seal(&self.keys, self.peer, signal)?;
@@ -282,12 +300,26 @@ impl Mailbox {
                     bail!("all Nostr relays closed");
                 };
                 let Ok(message) = message else {
+                    self.live[index] = false;
                     continue;
                 };
                 let text = match message {
                     Message::Text(text) => text,
                     Message::Ping(bytes) => {
                         let _ = self.sinks[index].send(Message::Pong(bytes)).await;
+                        continue;
+                    }
+                    Message::Close(_) => {
+                        self.live[index] = false;
+                        continue;
+                    }
+                    Message::Pong(bytes) => {
+                        if self.pings[index]
+                            .as_ref()
+                            .is_some_and(|(nonce, _)| nonce.as_slice() == bytes.as_ref())
+                        {
+                            self.pings[index] = None;
+                        }
                         continue;
                     }
                     _ => continue,
@@ -299,6 +331,12 @@ impl Mailbox {
                     continue;
                 };
                 crate::diagnostics::relay_control(self.relay_indices[index], parts);
+                if self.public_only
+                    && parts.first().is_some_and(|p| p == "CLOSED")
+                    && parts.get(1).is_some_and(|p| p == "evoparseq")
+                {
+                    self.live[index] = false;
+                }
                 if parts.len() != 3 || parts[0] != "EVENT" || parts[1] != "evoparseq" {
                     continue;
                 }

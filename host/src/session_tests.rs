@@ -12,7 +12,7 @@ async fn cancelled_receiver_never_opens_identity_or_network() {
     let settings = Settings {
         identity: "missing-isolated-identity.dpapi".into(),
         peer: "00".repeat(32),
-        relays: vec!["wss://one.invalid".into(), "wss://two.invalid".into()],
+        relays: Some(vec!["wss://one.invalid".into(), "wss://two.invalid".into()]),
         video: Video::default(),
         route: "automatic".into(),
     };

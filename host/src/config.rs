@@ -10,7 +10,8 @@ use std::{
 pub struct Settings {
     pub identity: PathBuf,
     pub peer: String,
-    pub relays: Vec<String>,
+    #[serde(default)]
+    pub relays: Option<Vec<String>>,
     #[serde(default)]
     pub video: Video,
     pub route: String,
@@ -24,24 +25,45 @@ impl Settings {
         ensure!(bytes.len() <= 16 * 1024, "settings file too large");
         let settings: Self = serde_json::from_slice(&bytes)?;
         settings.validate()?;
+        if settings.relays.is_none() {
+            let cache = settings.cache_path();
+            let resolved = std::fs::canonicalize(&cache).unwrap_or(cache);
+            ensure!(
+                resolved != std::fs::canonicalize(path)?,
+                "relay cache must not overwrite settings"
+            );
+            if let Ok(identity) = std::fs::canonicalize(&settings.identity) {
+                ensure!(
+                    resolved != identity,
+                    "relay cache must not overwrite identity"
+                );
+            }
+        }
         Ok(settings)
     }
     pub fn validate(&self) -> Result<()> {
         self.video.validate()?;
         self.mode()?;
         nostr::prelude::PublicKey::from_hex(&self.peer)?;
-        ensure!(
-            (2..=4).contains(&self.relays.len()),
-            "configure two to four Nostr relays"
-        );
-        for relay in &self.relays {
-            let url = url::Url::parse(relay)?;
+        if let Some(relays) = &self.relays {
             ensure!(
-                url.scheme() == "wss" && url.username().is_empty() && url.password().is_none(),
-                "Nostr relay must be a credential-free WSS URL"
+                (2..=4).contains(&relays.len()),
+                "configure two to four Nostr relays"
             );
+            for relay in relays {
+                let url = url::Url::parse(relay)?;
+                ensure!(
+                    url.scheme() == "wss" && url.username().is_empty() && url.password().is_none(),
+                    "Nostr relay must be a credential-free WSS URL"
+                );
+            }
         }
         Ok(())
+    }
+    pub(crate) fn cache_path(&self) -> PathBuf {
+        let mut path = self.identity.as_os_str().to_os_string();
+        path.push(".evoparseq-relays.json");
+        PathBuf::from(path)
     }
     pub fn mode(&self) -> Result<crate::route::Mode> {
         use crate::route::Mode;
@@ -188,5 +210,30 @@ mod tests {
             r#"{"width":1920,"height":1080,"fps":60,"bitrate":20000000,"software":true}"#
         )
         .is_err());
+    }
+
+    #[test]
+    fn omitted_relays_select_automatic_discovery_and_cache_cannot_replace_config() {
+        let directory = std::env::temp_dir().join(format!(
+            "evoparseq-auto-settings-{}",
+            crate::signaling::session_id().unwrap()
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        let identity = directory.join("identity.dpapi");
+        let data = serde_json::json!({"identity":identity,"peer":nostr::prelude::Keys::generate().public_key().to_hex(),"route":"direct"});
+        let settings: Settings = serde_json::from_value(data.clone()).unwrap();
+        assert!(settings.relays.is_none());
+        settings.validate().unwrap();
+        let config = directory.join("settings.json");
+        std::fs::write(&config, serde_json::to_vec(&data).unwrap()).unwrap();
+        assert!(Settings::read(&config).is_ok());
+        let cache = settings.cache_path();
+        std::fs::write(&cache, serde_json::to_vec(&data).unwrap()).unwrap();
+        assert!(Settings::read(&cache).is_err());
+        let alias = directory.join(".").join(cache.file_name().unwrap());
+        assert!(Settings::read(&alias).is_err());
+        std::fs::remove_file(cache).unwrap();
+        std::fs::remove_file(config).unwrap();
+        std::fs::remove_dir(directory).unwrap();
     }
 }

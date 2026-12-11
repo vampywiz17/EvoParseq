@@ -168,15 +168,60 @@ Settings (no secrets):
 {
   "identity": "identity.dpapi",
   "peer": "REPLACE_WITH_PAIRED_PEER_HEX_PUBLIC_KEY",
-  "relays": ["wss://relay-one.example", "wss://relay-two.example"],
   "video": {"width": 1920, "height": 1080, "fps": 60, "bitrate": 20000000},
   "route": "automatic"
 }
 ```
 
-Configure two to four independent, reviewed relays permitting NIP-59 gift wraps;
-at least one must be reachable. Public relay availability, retention and free
-usage are not guaranteed. No production relay list is silently selected. Host
+Omitting `relays` enables automatic public-relay discovery on both peers. Keep
+separate identities and pair their hex public keys as before. The automatic
+inbox targets ten relays: reachable shared bootstrap relays take priority, and
+the remaining slots use the lowest locally measured median of three WebSocket
+Ping/Pong round trips among at most 64 candidates. Ten is a target, not a
+guarantee of availability or a claim of the globally lowest latency.
+
+Signed NIP-66 reports from `wss://relay.nostr.watch/`, `wss://relaypag.es/` and
+`wss://monitorlizard.nostr1.com/` provide candidate addresses; their monitor-side
+latencies are not used as local measurements. Each candidate must accept an
+anonymous, random self-addressed synthetic NIP-59 gift wrap and return both an
+acknowledgment and the same event through its subscription. Optional AUTH
+challenges do not disqualify an otherwise public relay. Private/special IP
+addresses, credentials and URL query strings are rejected; DNS is resolved
+once and the public TCP destination is pinned while TLS validates the original
+hostname. No HTTP scraping or paid nostr.watch query service is used.
+
+The public, signed NIP-65 `kind:10002` inbox list is published to redundant
+bootstrap relays: `wss://relay.primal.net/`, `wss://nostr-01.yakihonne.com/` and
+`wss://relay.coinos.io/`. These are organizationally operated candidates, **not
+verified year-long uptime commitments**; Primal and Coinos also share a
+Cloudflare front end. The latest valid list must match the pinned peer key;
+an empty newer list revokes an older cached list. Encrypted signaling is sent
+to the recipient's read relays, so both inboxes need not contain the same ten
+relays. Nostr relays do not automatically synchronize. First contact still
+needs a mutually reachable discovery path; no finite public bootstrap set can
+guarantee this on every network.
+
+Maintenance checks live WebSocket Ping/Pong and closed subscriptions every
+15 seconds, probes at most four candidates per round, retries failures after
+a bounded cooldown, and refreshes catalogue/measurements every 15 minutes.
+It opens replacement subscriptions before publishing their list and dropping
+the old inbox. A signaling outage does not stop established DTLS video.
+Discovery uses async control-plane I/O, no capture-thread logging or extra
+media buffers/threads. A bounded public cache beside the identity file
+(`identity.dpapi.evoparseq-relays.json`) retains candidate URLs and the signed
+peer list; it contains no secret keys or ICE/TURN credentials.
+
+The inbox list is public. ICE/TURN credentials and session messages remain
+NIP-44/NIP-59 encrypted; video remains on DTLS, outside Nostr. Relay operators
+can still observe network IPs, recipient tags and traffic timing. References:
+[NIP-65](https://github.com/nostr-protocol/nips/blob/master/65.md),
+[NIP-66](https://github.com/nostr-protocol/nips/blob/master/66.md),
+[nostr.watch feeds](https://nostr.watch/llms.txt).
+
+For compatibility, explicitly specifying `"relays": ["wss://relay-one.example",
+"wss://relay-two.example"]` retains the previous manual two-to-four-relay
+behavior. Use automatic mode on both ends for automatic key-only discovery.
+Public relay availability, retention and free usage are not guaranteed. Host
 settings cap the resolution/FPS/bitrate a paired receiver may request. `direct`
 and `relay` are explicit test modes; `turn-udp`, `turn-tcp` and `turn-tls` pin one
 carrier without retrying another. The host can wait indefinitely while idle;

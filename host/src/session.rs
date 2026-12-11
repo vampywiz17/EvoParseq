@@ -10,7 +10,7 @@ use crate::{
     protocol::{Assembly, Channel, Header, MAX_FRAME},
     recovery::{Ack, AckCadence, Pacer},
     route::{Attempt, Failure, Plan},
-    signaling::{session_id, Body, Mailbox, Signal},
+    signaling::{session_id, Body, Inbox, Signal},
     transport::{Endpoint, Turn, Unreachable},
 };
 use anyhow::{anyhow, bail, ensure, Result};
@@ -23,14 +23,19 @@ use std::{
 };
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 
-async fn mailbox(settings: &Settings) -> Result<Mailbox> {
+async fn mailbox(settings: &Settings) -> Result<Inbox> {
     let keys = step("identity_load", async {
         crate::identity::load(&settings.identity)
     })
     .await?;
     step(
         "nostr_connect",
-        Mailbox::connect(keys, PublicKey::from_hex(&settings.peer)?, &settings.relays),
+        Inbox::open(
+            keys,
+            PublicKey::from_hex(&settings.peer)?,
+            settings.relays.as_deref(),
+            &settings.cache_path(),
+        ),
     )
     .await
 }
@@ -130,7 +135,7 @@ pub async fn receive_into(
             plan.selected(attempt)?;
             println!("Authenticated EvoParseq H.264; route={}",endpoint.selected_route().unwrap_or("Unknown"));
             log::info!(target:crate::diagnostics::TARGET,"authenticated_route={}",endpoint.selected_route().unwrap_or("Unknown"));
-            step("video_receive",receive_frames(active.as_ref().unwrap(),sink,datagram)).await
+            tokio::select! { result=step("video_receive",receive_frames(active.as_ref().unwrap(),sink,datagram))=>result,result=mailbox.maintain()=>result }
         }=>result};
         if let Some(connection) = active {
             let _ = connection.close().await;
@@ -203,7 +208,7 @@ pub async fn serve(settings: &Settings) -> Result<()> {
             let connection=endpoint.establish(&description,false).await?;
             let datagram=crate::negotiation::Hello::implemented().negotiate(&crate::negotiation::Hello::decode(&description.hello)?,crate::negotiation::H264)?.max_datagram;
             println!("Authenticated EvoParseq H.264; route={}; carrier={attempt:?}",endpoint.selected_route().unwrap_or("Unknown"));
-            let result=tokio::select! {result=send_video(&connection,video,datagram)=>result,result=tokio::signal::ctrl_c()=>result.map_err(Into::into)};
+            let result=tokio::select! {result=send_video(&connection,video,datagram)=>result,result=mailbox.maintain()=>result,result=tokio::signal::ctrl_c()=>result.map_err(Into::into)};
             let _=connection.close().await;result
         }.await;
         endpoint.close().await;

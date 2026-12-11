@@ -1,0 +1,394 @@
+//! Isolated, real TLS/WebSocket relays. No public writes, profiles or credentials.
+use super::*;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use std::sync::{Arc, Mutex};
+use tokio::{net::TcpListener, sync::broadcast, task::JoinHandle};
+
+#[derive(Default)]
+struct Store {
+    events: Vec<Event>,
+    reject: bool,
+    closed: bool,
+    offline: bool,
+}
+struct Fixture {
+    network: Network,
+    urls: Vec<String>,
+    stores: Vec<Arc<Mutex<Store>>>,
+    task: JoinHandle<()>,
+    directory: PathBuf,
+}
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        self.task.abort();
+        let _ = std::fs::remove_dir_all(&self.directory);
+    }
+}
+fn matches_filter(event: &Event, filter: &Value) -> bool {
+    if let Some(kinds) = filter["kinds"].as_array() {
+        if !kinds.contains(&json!(event.kind.as_u16())) {
+            return false;
+        }
+    }
+    if let Some(authors) = filter["authors"].as_array() {
+        if !authors.contains(&json!(event.pubkey.to_hex())) {
+            return false;
+        }
+    }
+    if let Some(recipients) = filter["#p"].as_array() {
+        if !event.tags.iter().any(|tag| {
+            let s = tag.as_slice();
+            s.len() >= 2 && s[0] == "p" && recipients.contains(&json!(s[1]))
+        }) {
+            return false;
+        }
+    }
+    true
+}
+impl Fixture {
+    async fn new(count: usize) -> Self {
+        let certificate = rcgen::generate_simple_self_signed(vec!["relay.example".into()]).unwrap();
+        let der = CertificateDer::from(certificate.cert.der().to_vec());
+        let private = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+            certificate.key_pair.serialize_der(),
+        ));
+        let server = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![der.clone()], private)
+            .unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(der).unwrap();
+        let client = rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server));
+        let stores: Vec<_> = (0..count)
+            .map(|_| Arc::new(Mutex::new(Store::default())))
+            .collect();
+        let buses: Vec<_> = (0..count)
+            .map(|_| broadcast::channel::<Event>(256).0)
+            .collect();
+        let state = stores.clone();
+        let task = tokio::spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                let acceptor = acceptor.clone();
+                let state = state.clone();
+                let buses = buses.clone();
+                tokio::spawn(async move {
+                    let Ok(tls) = acceptor.accept(tcp).await else {
+                        return;
+                    };
+                    let chosen = Arc::new(Mutex::new(0usize));
+                    let select = chosen.clone();
+                    let callback=move |req:&tokio_tungstenite::tungstenite::handshake::server::Request,response:tokio_tungstenite::tungstenite::handshake::server::Response|{
+                        *select.lock().unwrap()=req.uri().path().trim_matches('/').parse().unwrap();Ok(response)
+                    };
+                    let Ok(mut socket) = tokio_tungstenite::accept_hdr_async(tls, callback).await
+                    else {
+                        return;
+                    };
+                    let index = *chosen.lock().unwrap();
+                    let store = state[index].clone();
+                    let bus = &buses[index];
+                    let mut rx = bus.subscribe();
+                    let mut subscription: Option<(String, Value)> = None;
+                    if store.lock().unwrap().offline {
+                        return;
+                    }
+                    // NIP-42 optional challenge: anonymous operations still work.
+                    let _ = socket
+                        .send(Message::Text(
+                            json!(["AUTH", "synthetic-challenge"]).to_string().into(),
+                        ))
+                        .await;
+                    loop {
+                        tokio::select! {
+                            incoming=socket.next()=>{
+                                let Some(Ok(message))=incoming else{return};
+                            if store.lock().unwrap().offline{let _=socket.close(None).await;return}
+                                let Message::Text(text)=message else {if let Message::Ping(bytes)=message {let _=socket.send(Message::Pong(bytes)).await;}continue};
+                                let value:Value=serde_json::from_str(&text).unwrap();
+                                if value[0]=="EVENT" {
+                                    let event:Event=serde_json::from_value(value[1].clone()).unwrap();assert!(event.verify().is_ok());
+                                    let accepted=!store.lock().unwrap().reject;
+                                    if accepted {store.lock().unwrap().events.push(event.clone());}
+                                    if socket.send(Message::Text(json!(["OK",event.id.to_hex(),accepted,""]).to_string().into())).await.is_err(){return}
+                                    if accepted {let _=bus.send(event);}
+                                } else if value[0]=="REQ" {
+                                    let id=value[1].as_str().unwrap().to_string();let filter=value[2].clone();
+                                    if store.lock().unwrap().closed {let _=socket.send(Message::Text(json!(["CLOSED",id,"auth-required: fixture"]).to_string().into())).await;continue}
+                                    let events=store.lock().unwrap().events.clone();
+                                    if filter["limit"]!=0 {for event in events {if matches_filter(&event,&filter) && socket.send(Message::Text(json!(["EVENT",id,event]).to_string().into())).await.is_err(){return}}}
+                                    if socket.send(Message::Text(json!(["EOSE",id]).to_string().into())).await.is_err(){return}
+                                    subscription=Some((id,filter));
+                                }
+                            },
+                            outgoing=rx.recv()=>{
+                                let Ok(event)=outgoing else{return};
+                                if let Some((id,filter))=&subscription {if matches_filter(&event,filter) && socket.send(Message::Text(json!(["EVENT",id,event]).to_string().into())).await.is_err(){return}}
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        let urls: Vec<_> = (0..count)
+            .map(|i| format!("wss://relay.example/{i}"))
+            .collect();
+        let network = Network {
+            fixture: Some(FixtureNetwork {
+                addresses: urls.iter().map(|u| (u.clone(), address)).collect(),
+                connector: tokio_tungstenite::Connector::Rustls(Arc::new(client)),
+            }),
+        };
+        let directory =
+            std::env::temp_dir().join(format!("evoparseq-relays-{}", session_id().unwrap()));
+        std::fs::create_dir(&directory).unwrap();
+        Self {
+            network,
+            urls,
+            stores,
+            task,
+            directory,
+        }
+    }
+    fn cache(&self, name: &str) -> PathBuf {
+        self.directory.join(name)
+    }
+    async fn inbox(&self, keys: Keys, peer: PublicKey, name: &str) -> AutoMailbox {
+        AutoMailbox::start(
+            keys,
+            peer,
+            &self.cache(name),
+            self.network.clone(),
+            self.urls[..2].to_vec(),
+            vec![self.urls[2].clone()],
+        )
+        .await
+        .unwrap()
+    }
+    fn monitor(&self, index: usize, url: &str) {
+        let event = EventBuilder::new(Kind::Custom(30166), "")
+            .tags([Tag::custom("d", [url])])
+            .finalize(&Keys::generate())
+            .unwrap();
+        self.stores[index].lock().unwrap().events.push(event);
+    }
+}
+
+#[tokio::test]
+async fn anonymous_probes_require_ack_and_readback_but_ignore_optional_auth() {
+    let f = Fixture::new(3).await;
+    assert!(probe(&f.network, &f.urls[0]).await.is_ok());
+    f.stores[0].lock().unwrap().reject = true;
+    assert!(probe(&f.network, &f.urls[0]).await.is_err());
+    f.stores[0].lock().unwrap().reject = false;
+    f.stores[0].lock().unwrap().closed = true;
+    assert!(probe(&f.network, &f.urls[0]).await.is_err());
+    assert!(
+        peer_list(&f.network, &f.urls[0], Keys::generate().public_key())
+            .await
+            .is_err()
+    );
+    assert!(catalogue(&f.network, &f.urls[0]).await.is_err());
+    let event = policy::announce(
+        &Keys::generate(),
+        &[f.urls[0].clone()],
+        unix_seconds().unwrap(),
+    )
+    .unwrap();
+    f.stores[1].lock().unwrap().reject = true;
+    assert!(publish(&f.network, &f.urls[1], &event).await.is_err());
+    assert!(f.network.open("wss://127.0.0.1/").await.is_err());
+    assert!(f.network.open("wss://unknown.example/").await.is_err());
+    assert!(Network::default().open("wss://127.0.0.1/").await.is_err());
+    assert_eq!(
+        Network::addresses(&url::Url::parse("wss://8.8.8.8/").unwrap())
+            .await
+            .unwrap()[0]
+            .to_string(),
+        "8.8.8.8:443"
+    );
+    assert_eq!(
+        Network::addresses(&url::Url::parse("wss://[2606:4700:4700::1111]:8443/").unwrap())
+            .await
+            .unwrap()[0]
+            .to_string(),
+        "[2606:4700:4700::1111]:8443"
+    );
+    assert!(
+        Network::addresses(&url::Url::parse("wss://127.0.0.1/").unwrap())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn different_local_pools_exchange_paired_encrypted_signals_and_refill() {
+    let f = Fixture::new(14).await;
+    for url in &f.urls[3..] {
+        f.monitor(2, url);
+    }
+    let a = Keys::generate();
+    let b = Keys::generate();
+    let mut am = f.inbox(a.clone(), b.public_key(), "a").await;
+    let mut bm = f.inbox(b.clone(), a.public_key(), "b").await;
+    am.discover().await;
+    assert_eq!(am.cache.candidates.len(), 11);
+    am.measure(am.cache.candidates.clone()).await;
+    am.replace().await.unwrap();
+    assert_eq!(am.active_urls().len(), TARGET);
+    // B has only its two shared anchors; A has ten. No relay-to-relay gossip.
+    assert_eq!(bm.active_urls().len(), 2);
+    let signal = Signal::new(session_id().unwrap(), Body::Reject).unwrap();
+    am.send(&signal).await.unwrap();
+    assert_eq!(
+        bm.receive(Some(&signal.session)).await.unwrap().session,
+        signal.session
+    );
+    let response = Signal::new(signal.session.clone(), Body::Unavailable).unwrap();
+    bm.send(&response).await.unwrap();
+    assert_eq!(
+        am.receive(Some(&signal.session)).await.unwrap().session,
+        signal.session
+    );
+    let replay = am.mailbox.seen.len();
+    let removed = am.active_urls()[0].clone();
+    am.healthy.remove(&removed);
+    am.replace().await.unwrap();
+    assert_eq!(am.active_urls().len(), TARGET);
+    assert!(!am.active_urls().contains(&removed));
+    assert_eq!(am.mailbox.seen.len(), replay);
+    // Ordinary health work neither stops media nor repeats publication when
+    // membership is stable. Retain the replay guard across pool replacement.
+    am.next_catalogue = Instant::now() + Duration::from_secs(900);
+    am.tick().await.unwrap();
+    let final_signal = Signal::new(session_id().unwrap(), Body::Reject).unwrap();
+    bm.send(&final_signal).await.unwrap();
+    assert_eq!(
+        am.receive(Some(&final_signal.session))
+            .await
+            .unwrap()
+            .session,
+        final_signal.session
+    );
+    assert!(am.mailbox.pings.iter().all(Option::is_none));
+}
+
+#[tokio::test]
+async fn signed_empty_revocation_beats_cached_list_and_failed_migration_keeps_inbox() {
+    let f = Fixture::new(4).await;
+    let a = Keys::generate();
+    let b = Keys::generate();
+    let mut am = f.inbox(a.clone(), b.public_key(), "a").await;
+    assert!(am.recipient().await.is_err());
+    let old = policy::announce(&b, &[f.urls[3].clone()], unix_seconds().unwrap()).unwrap();
+    publish(&f.network, &f.urls[0], &old).await.unwrap();
+    assert_eq!(am.recipient().await.unwrap(), [f.urls[3].clone()]);
+    let empty = EventBuilder::new(Kind::RelayList, "")
+        .custom_created_at(Timestamp::from(old.created_at.as_secs() + 1))
+        .finalize(&b)
+        .unwrap();
+    publish(&f.network, &f.urls[1], &empty).await.unwrap();
+    assert!(am.recipient().await.is_err());
+    assert_eq!(am.cache.peer.as_ref().unwrap().id, empty.id);
+    let active = am.active_urls();
+    am.measure(vec![f.urls[3].clone()]).await;
+    for store in &f.stores[..2] {
+        store.lock().unwrap().reject = true;
+    }
+    assert!(am.replace().await.is_err());
+    assert_eq!(am.active_urls(), active);
+    // Total metadata outage remains an error to signaling, while maintain()
+    // stays pending instead of terminating an already established media path.
+    let mut inbox = Inbox::Automatic(Box::new(am));
+    tokio::select! { result=inbox.maintain()=>panic!("maintenance ended: {result:?}"),_=tokio::time::sleep(Duration::from_millis(50))=>{} }
+    let _ = Inbox::Manual(Box::new(Mailbox::empty(a, b.public_key(), false)));
+}
+
+#[tokio::test]
+async fn cache_roundtrip_limits_signature_validation_and_replaceable_order() {
+    let f = Fixture::new(3).await;
+    let peer = Keys::generate();
+    let path = f.cache("public.json");
+    let event = policy::announce(&peer, &[f.urls[0].clone()], unix_seconds().unwrap()).unwrap();
+    let cache = Cache {
+        version: 1,
+        candidates: vec![f.urls[0].clone(), "wss://10.0.0.1/".into()],
+        peer: Some(event.clone()),
+        published_at: 1,
+    };
+    cache.write(&path).await.unwrap();
+    let read = Cache::read(&path, peer.public_key()).await;
+    assert_eq!(read.candidates, [f.urls[0].clone()]);
+    assert_eq!(read.peer.unwrap().id, event.id);
+    assert!(Cache::read(&path, Keys::generate().public_key())
+        .await
+        .peer
+        .is_none());
+    cache.write(&path).await.unwrap(); // replacement is supported on Windows.
+    std::fs::write(&path, vec![0; CACHE_LIMIT + 1]).unwrap();
+    assert!(Cache::read(&path, peer.public_key()).await.peer.is_none());
+    std::fs::write(&path, b"{}").unwrap();
+    assert_eq!(Cache::read(&path, peer.public_key()).await.version, 0);
+    let mut invalid = cache;
+    invalid.version = 2;
+    invalid.write(&path).await.unwrap();
+    assert_eq!(Cache::read(&path, peer.public_key()).await.version, 0);
+    assert!(invalid.write(&f.cache("absent/fail")).await.is_err());
+    assert!(newer_event(&event, None));
+    assert!(!newer_event(&event, Some(&event)));
+    let newer =
+        policy::announce(&peer, &[f.urls[1].clone()], event.created_at.as_secs() + 1).unwrap();
+    assert!(newer_event(&newer, Some(&event)));
+    assert!(!newer_event(&event, Some(&newer)));
+    let tie = policy::announce(&peer, &[f.urls[1].clone()], event.created_at.as_secs()).unwrap();
+    assert_eq!(newer_event(&tie, Some(&event)), tie.id < event.id);
+}
+
+#[tokio::test]
+async fn health_failure_recovers_after_cooldown_without_infinite_extension() {
+    let f = Fixture::new(4).await;
+    let a = Keys::generate();
+    let b = Keys::generate();
+    let mut am = f.inbox(a.clone(), b.public_key(), "health").await;
+    am.next_catalogue = Instant::now() + Duration::from_secs(900);
+    am.mailbox.live.fill(false);
+    am.healthy.clear();
+    for store in &f.stores[..2] {
+        store.lock().unwrap().offline = true;
+    }
+    assert!(am.tick().await.is_err());
+    let first = am.cooldown[&f.urls[0]];
+    assert!(am.tick().await.is_err());
+    assert_eq!(am.cooldown[&f.urls[0]], first);
+    for store in &f.stores[..2] {
+        store.lock().unwrap().offline = false;
+    }
+    for until in am.cooldown.values_mut() {
+        *until = Instant::now() - Duration::from_secs(1);
+    }
+    am.tick().await.unwrap();
+    assert_eq!(am.active_urls().len(), 2);
+    // Missing Pong on one connection is failed health, not positive evidence
+    // about the unrelated live route. Replacement retains the paired inbox.
+    am.mailbox.pings[0] = Some((vec![1], Instant::now() - HEALTH_INTERVAL));
+    am.measure(vec![f.urls[3].clone()]).await;
+    am.tick().await.unwrap();
+    assert_eq!(am.active_urls().len(), 2);
+    let signal = Signal::new(session_id().unwrap(), Body::Reject).unwrap();
+    let recipient = policy::announce(&b, &[f.urls[3].clone()], unix_seconds().unwrap()).unwrap();
+    publish(&f.network, &f.urls[1], &recipient).await.unwrap();
+    f.stores[3].lock().unwrap().reject = true;
+    assert!(am.send(&signal).await.is_err());
+    let mut inbox = Inbox::Automatic(Box::new(am));
+    tokio::select! { result=inbox.receive(None)=>panic!("unexpected inbound signal: {}",result.is_ok()),_=tokio::time::sleep(Duration::from_millis(50))=>{} }
+    // Manual maintenance is permanently idle and introduces no relay timers.
+    let mut manual = Inbox::Manual(Box::new(Mailbox::empty(a, b.public_key(), false)));
+    tokio::select! { result=manual.maintain()=>panic!("manual maintenance ended: {result:?}"),_=tokio::time::sleep(Duration::from_millis(10))=>{} }
+    assert!(manual.receive(None).await.is_err());
+    assert!(manual.send(&signal).await.is_err());
+}
