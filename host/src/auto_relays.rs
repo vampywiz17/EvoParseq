@@ -380,7 +380,9 @@ pub(crate) struct AutoMailbox {
     network: Network,
     cache: Cache,
     cache_path: PathBuf,
-    healthy: BTreeMap<String, (u64, Instant)>,
+    // None means startup's single sample is eligible but still needs the
+    // background three-sample measurement; never subtract from clock origin.
+    healthy: BTreeMap<String, (u64, Option<Instant>)>,
     cooldown: BTreeMap<String, Instant>,
     next_tick: Instant,
     next_catalogue: Instant,
@@ -441,10 +443,7 @@ impl AutoMailbox {
         for (url, result) in results {
             match result {
                 Ok((rtt, socket)) => {
-                    this.healthy.insert(
-                        url.clone(),
-                        (rtt, Instant::now() - Duration::from_secs(900)),
-                    );
+                    this.healthy.insert(url.clone(), (rtt, None));
                     ready.insert(url, socket);
                 }
                 Err(_) => {
@@ -488,7 +487,8 @@ impl AutoMailbox {
         for (url, result) in results {
             match result {
                 Ok(rtt) => {
-                    self.healthy.insert(url.clone(), (rtt, Instant::now()));
+                    self.healthy
+                        .insert(url.clone(), (rtt, Some(Instant::now())));
                     self.cooldown.remove(&url);
                 }
                 Err(_) => {
@@ -684,7 +684,8 @@ impl AutoMailbox {
         candidates.retain(|url| {
             self.cooldown.get(url).is_none_or(|until| *until <= now)
                 && self.healthy.get(url).is_none_or(|(_, measured)| {
-                    now.duration_since(*measured) >= Duration::from_secs(900)
+                    measured
+                        .is_none_or(|stamp| now.duration_since(stamp) >= Duration::from_secs(900))
                 })
         });
         // Bounded work per maintenance round, including after a long pause.

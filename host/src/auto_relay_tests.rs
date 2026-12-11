@@ -184,8 +184,13 @@ async fn cached_standbys_do_not_delay_a_reachable_bootstrap_and_are_expanded_lat
     .expect("cached standby probe held up reachable shared inboxes")
     .unwrap();
     assert_eq!(am.active_urls().len(), 2);
+    assert!(
+        am.healthy.values().all(|(_, stamp)| stamp.is_none()),
+        "startup samples require background measurement without backdating Instant"
+    );
     assert!(am.cache.candidates.contains(&f.urls[3]));
     am.tick().await.unwrap();
+    assert!(am.healthy.values().all(|(_, stamp)| stamp.is_some()));
     assert!(am.active_urls().contains(&f.urls[3]));
 }
 struct Fixture {
@@ -680,7 +685,7 @@ async fn fresh_catalogue_replaces_old_standbys_and_bounds_health_history() {
     for i in 0..MAX_CANDIDATES {
         let url = format!("wss://old-{i}.example/");
         am.cache.candidates.push(url.clone());
-        am.healthy.insert(url.clone(), (1, now));
+        am.healthy.insert(url.clone(), (1, Some(now)));
         am.cooldown.insert(url, now + HEALTH_INTERVAL);
         f.monitor(2, &format!("wss://fresh-{i}.example/"));
     }
