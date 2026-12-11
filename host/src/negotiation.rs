@@ -7,6 +7,7 @@ use std::collections::BTreeSet;
 pub const H264: u16 = 1;
 pub const HEVC: u16 = 2;
 pub const FEATURE_SUBFRAME_HEVC: u16 = 1;
+pub const FEATURE_ADAPTIVE: u16 = 2;
 const MAX_ITEMS: usize = 32;
 const MAX_HELLO: usize = 1024;
 
@@ -35,9 +36,12 @@ impl Hello {
     pub fn implemented() -> Self {
         Self {
             major: 1,
-            minor: 0,
+            minor: 1,
             codecs: vec![H264],
-            features: vec![],
+            features: vec![Feature {
+                id: FEATURE_ADAPTIVE,
+                required: true,
+            }],
             max_datagram: crate::protocol::MAX_DATAGRAM as u16,
         }
     }
@@ -215,7 +219,7 @@ mod tests {
             future.negotiate(&old, H264).unwrap(),
             Agreed {
                 codec: H264,
-                features: vec![],
+                features: vec![FEATURE_ADAPTIVE],
                 max_datagram: 1100
             }
         );
@@ -226,12 +230,15 @@ mod tests {
         let flags = wire.len() - 6;
         wire[flags] = 1;
         assert!(Hello::decode(&wire).is_err());
-        future.features[0].required = true;
+        future.features.last_mut().unwrap().required = true;
         assert!(future.negotiate(&old, H264).is_err());
         assert!(old.negotiate(&future, H264).is_err());
         let mut peer = future.clone();
         peer.max_datagram = 576;
-        assert_eq!(future.negotiate(&peer, H264).unwrap().features, vec![700]);
+        assert_eq!(
+            future.negotiate(&peer, H264).unwrap().features,
+            vec![FEATURE_ADAPTIVE, 700]
+        );
         assert_eq!(future.negotiate(&peer, H264).unwrap().max_datagram, 576);
     }
     #[test]
@@ -240,7 +247,9 @@ mod tests {
         let wire = h.encode().unwrap();
         assert_eq!(Hello::decode(&wire).unwrap(), h);
         for length in 0..wire.len() {
-            if length != 8 {
+            // Both the codec-only and codec + datagram TLV prefixes are valid
+            // older peers. Negotiation still rejects their missing feature.
+            if length != 8 && length != 14 {
                 assert!(Hello::decode(&wire[..length]).is_err());
             }
         }

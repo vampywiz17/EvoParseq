@@ -4,9 +4,10 @@
 mod tests;
 use crate::{
     config::{Settings, Video},
+    congestion::{frame_budget_10ms, Controller, Feedback},
     media::Worker,
     protocol::{Assembly, Channel, Header, MAX_FRAME},
-    recovery::Pacer,
+    recovery::{Ack, Pacer},
     route::{Attempt, Failure, Plan},
     signaling::{session_id, Body, Mailbox, Signal},
     transport::{Endpoint, Turn, Unreachable},
@@ -57,11 +58,43 @@ pub async fn receive(settings: &Settings, output: &Path) -> Result<()> {
         .create_new(true)
         .open(output)
         .await?;
-    let mut mailbox = mailbox(settings).await?;
+    let result = receive_into(settings, &mut Recording(&mut file), async {
+        tokio::signal::ctrl_c().await.map_err(Into::into)
+    })
+    .await;
+    finish_recording(&mut file, result).await
+}
+
+/// A complete encoded access unit, borrowed until submission finishes. Native
+/// clients feed their existing decoder; no decoded pixels cross this boundary.
+pub trait VideoSink {
+    fn frame(&mut self, bytes: &[u8]) -> impl std::future::Future<Output = Result<bool>>;
+    fn request_idr(&mut self) -> bool {
+        false
+    }
+}
+struct Recording<'a, W>(&'a mut W);
+impl<W: AsyncWrite + Unpin> VideoSink for Recording<'_, W> {
+    async fn frame(&mut self, bytes: &[u8]) -> Result<bool> {
+        self.0.write_all(bytes).await?;
+        Ok(true)
+    }
+}
+
+/// Explicit experimental connection. It uses only EvoParseq pairing/policy and
+/// never changes an existing WebRTC or LOWLAT session or its saved settings.
+pub async fn receive_into(
+    settings: &Settings,
+    sink: &mut impl VideoSink,
+    stop: impl std::future::Future<Output = Result<()>>,
+) -> Result<()> {
+    tokio::pin!(stop);
+    let mut mailbox =
+        tokio::select! {biased;result=&mut stop=>return result,result=mailbox(settings)=>result?};
     let mut plan = Plan::new(settings.mode()?, true)?;
     while let Some(attempt) = plan.current() {
         let id = session_id()?;
-        mailbox
+        let offer = tokio::select! {result=&mut stop=>return result,result=async {mailbox
             .send(&Signal::new(
                 id.clone(),
                 Body::Connect {
@@ -70,7 +103,7 @@ pub async fn receive(settings: &Settings, output: &Path) -> Result<()> {
                 },
             )?)
             .await?;
-        let offer = mailbox.receive(Some(&id)).await?;
+        mailbox.receive(Some(&id)).await}=>result?};
         if matches!(offer.body, Body::Unavailable) {
             plan.failed(Failure::Unreachable);
             continue;
@@ -79,15 +112,18 @@ pub async fn receive(settings: &Settings, output: &Path) -> Result<()> {
             bail!("host rejected the connection attempt");
         };
         let endpoint = Endpoint::new(attempt, turn.as_ref(), false).await?;
-        let result=async {
+        let mut active = None;
+        let result = tokio::select! {result=&mut stop=>result,result=async {
             mailbox.send(&Signal::new(id.clone(),Body::Answer {description:endpoint.description().await?})?).await?;
-            let connection=endpoint.establish(&description,true).await?;
+            active=Some(endpoint.establish(&description,true).await?);
             let datagram=crate::negotiation::Hello::implemented().negotiate(&crate::negotiation::Hello::decode(&description.hello)?,crate::negotiation::H264)?.max_datagram;
             plan.selected(attempt)?;
             println!("Authenticated EvoParseq H.264; route={}",endpoint.selected_route().unwrap_or("Unknown"));
-            let result=tokio::select! { result=receive_video(&connection,&mut file,datagram)=>result, result=tokio::signal::ctrl_c()=>result.map_err(Into::into) };
-            let _=connection.close().await;result
-        }.await;
+            receive_frames(active.as_ref().unwrap(),sink,datagram).await
+        }=>result};
+        if let Some(connection) = active {
+            let _ = connection.close().await;
+        }
         endpoint.close().await;
         match result {
             Err(error) if error.is::<Unreachable>() => {
@@ -190,37 +226,90 @@ async fn send_worker(
     let mut sequence = 0u32;
     let mut frame = 0u32;
     let mut packet = Vec::with_capacity(1100);
-    // Initial operator bitrate + bounded encapsulation allowance. Adaptive
-    // bandwidth estimation is not claimed by this first bring-up implementation.
-    let mut pacer = Pacer::new(u64::from(video.bitrate).saturating_mul(12) / 10)?;
+    let mut controller = Controller::new(video.bitrate, 0)?;
+    worker
+        .bitrate
+        .store(controller.bitrate(), Ordering::Relaxed);
+    let mut pacer = Pacer::new(controller.wire_budget())?;
+    struct Sending {
+        bytes: Vec<u8>,
+        header: Header,
+        offset: usize,
+    }
+    let mut pending: Option<Sending> = None;
+    let mut wake = Instant::now();
+    let mut need_idr = false;
     let mut feedback = [0u8; 1100];
     let payload_limit = usize::from(datagram) - crate::protocol::HEADER;
     loop {
+        let now = start.elapsed().as_micros().min(u64::MAX as u128) as u64;
+        let old = controller.bitrate();
+        controller.tick(now);
+        if old != controller.bitrate() {
+            worker
+                .bitrate
+                .store(controller.bitrate(), Ordering::Relaxed);
+            pacer.set_bitrate(controller.wire_budget())?;
+        }
+        let tick = controller.next_tick_us();
         tokio::select! {
-            next=worker.frames.recv()=>{
+            next=worker.frames.recv(),if pending.is_none()=>{
                 let bytes=next.ok_or_else(||anyhow!("capture worker stopped"))??;
                 let keyframe=crate::h264::idr(&bytes)?;
+                if need_idr && !keyframe {continue;}
+                if keyframe {need_idr=false;}
                 let parts=bytes.len().div_ceil(payload_limit);ensure!(bytes.len()<=MAX_FRAME && parts<=crate::protocol::MAX_PARTS,"encoded frame exceeds negotiated fragment budget");
                 let timestamp_us=start.elapsed().as_micros().min(u64::MAX as u128) as u64;
-                for (part,payload) in bytes.chunks(payload_limit).enumerate() {
-                    Header {channel:Channel::Video,keyframe,sequence,frame,part:part as u16,parts:parts as u16,timestamp_us,generation:0}.encode(payload,&mut packet)?;
-                    let at=pacer.schedule(start.elapsed().as_micros().min(u64::MAX as u128) as u64,packet.len()+64)?;
-                    tokio::time::sleep_until(tokio::time::Instant::from_std(start+Duration::from_micros(at))).await;
-                    connection.write(&packet,Some(Duration::from_secs(2))).await?;sequence=sequence.wrapping_add(1);
-                }
+                let budget_10ms=frame_budget_10ms(bytes.len(),payload_limit,controller.wire_budget(),controller.rtt_us().unwrap_or(50_000))?;
+                pending=Some(Sending {bytes,header:Header {channel:Channel::Video,keyframe,sequence,frame,part:0,parts:parts as u16,timestamp_us,generation:0,budget_10ms},offset:0});
+                wake=Instant::now();
                 frame=frame.wrapping_add(1);
             }
+            _=tokio::time::sleep_until(tokio::time::Instant::from_std(wake)),if pending.is_some()=>{
+                let sending=pending.as_mut().unwrap();
+                let now=start.elapsed().as_micros().min(u64::MAX as u128) as u64;
+                if now.saturating_sub(sending.header.timestamp_us)>u64::from(sending.header.budget_10ms)*10_000 {
+                    pending=None;need_idr=true;worker.force.store(true,Ordering::Relaxed);continue;
+                }
+                let end=(sending.offset+payload_limit).min(sending.bytes.len());
+                sending.header.sequence=sequence;
+                sending.header.encode(&sending.bytes[sending.offset..end],&mut packet)?;
+                let at=pacer.schedule(now,packet.len()+64)?;
+                if at>now {wake=start+Duration::from_micros(at);continue;}
+                connection.write(&packet,Some(Duration::from_secs(2))).await?;
+                controller.sent(sequence,packet.len()+64,start.elapsed().as_micros().min(u64::MAX as u128) as u64)?;
+                sequence=sequence.wrapping_add(1);sending.offset=end;sending.header.part+=1;
+                if end==sending.bytes.len(){pending=None;}
+                wake=Instant::now();
+            }
+            _=tokio::time::sleep_until(tokio::time::Instant::from_std(start+Duration::from_micros(tick.unwrap_or(0)))),if tick.is_some()=>{}
             received=connection.read(&mut feedback,None)=>{
                 let length=received?;let (header,payload)=Header::decode(&feedback[..length])?;
-                ensure!(header.channel==Channel::Feedback && payload==[1],"unexpected session feedback");
-                worker.force.store(true,Ordering::Relaxed);
+                ensure!(header.channel==Channel::Feedback,"unexpected session feedback channel");
+                if payload==[1] {worker.force.store(true,Ordering::Relaxed);continue;}
+                let report=Feedback::decode(payload)?;let old=controller.bitrate();
+                controller.feedback(report,start.elapsed().as_micros().min(u64::MAX as u128) as u64)?;
+                if report.request_idr {worker.force.store(true,Ordering::Relaxed);}
+                if old!=controller.bitrate(){worker.bitrate.store(controller.bitrate(),Ordering::Relaxed);pacer.set_bitrate(controller.wire_budget())?;wake=Instant::now();}
             }
         }
     }
 }
+async fn finish_recording<W: AsyncWrite + Unpin>(file: &mut W, result: Result<()>) -> Result<()> {
+    file.flush().await?;
+    result
+}
+#[cfg(test)]
 async fn receive_video<W: AsyncWrite + Unpin>(
     connection: &DTLSConn,
     file: &mut W,
+    datagram: u16,
+) -> Result<()> {
+    receive_frames(connection, &mut Recording(file), datagram).await
+}
+async fn receive_frames(
+    connection: &DTLSConn,
+    sink: &mut impl VideoSink,
     datagram: u16,
 ) -> Result<()> {
     let start = Instant::now();
@@ -228,22 +317,50 @@ async fn receive_video<W: AsyncWrite + Unpin>(
     let mut packet = [0u8; 1100];
     let mut feedback = Vec::with_capacity(33);
     let mut sequence = 0u32;
-    let mut last_request = Instant::now() - Duration::from_secs(1);
+    let mut ack = Ack::default();
+    let mut newest_at = 0u64;
+    let mut ack_due = None;
+    let mut want_idr = false;
+    let mut last_request = 0u64;
     loop {
-        let length = connection.read(&mut packet, None).await?;
+        let next = ack_due
+            .into_iter()
+            .chain(assembly.next_deadline_us())
+            .chain(want_idr.then_some(last_request.saturating_add(100_000)))
+            .min();
+        tokio::select! {
+        received=connection.read(&mut packet,None)=>{
+        let length = received?;
         ensure!(
             length <= usize::from(datagram),
             "peer exceeded negotiated datagram limit"
         );
         let (header, payload) = Header::decode(&packet[..length])?;
+        let now=start.elapsed().as_micros().min(u64::MAX as u128) as u64;
+        ensure!(header.channel==Channel::Video,"unexpected video channel");
+        let fresh=ack.observe(header.sequence);
+        if fresh {
+            if ack.newest==Some(header.sequence){newest_at=now;}
+            if ack_due.is_none(){ack_due=Some(now+10_000);}
+        }
         if let Some(frame) = assembly.push(
             header,
             payload,
             start.elapsed().as_micros().min(u64::MAX as u128) as u64,
         )? {
-            file.write_all(&frame).await?;
+            if !want_idr || header.keyframe {
+            let accepted=sink.frame(&frame).await?;
+            if accepted && header.keyframe {want_idr=false;}
+            if !accepted || sink.request_idr(){want_idr=true;ack_due=Some(now);}
+            }
         }
-        if assembly.needs_keyframe() && last_request.elapsed() >= Duration::from_millis(100) {
+        if assembly.needs_keyframe() && !header.keyframe {want_idr=true;ack_due=Some(now);}
+        }
+        _=tokio::time::sleep_until(tokio::time::Instant::from_std(start+Duration::from_micros(next.unwrap_or(0)))),if next.is_some()=>{
+            let now=start.elapsed().as_micros().min(u64::MAX as u128) as u64;
+            if assembly.expire(now){want_idr=true;}
+            let request=want_idr && (last_request==0 || now.saturating_sub(last_request)>=100_000);
+            if ack_due.is_none() && !request {continue;}
             Header {
                 channel: Channel::Feedback,
                 keyframe: false,
@@ -253,13 +370,15 @@ async fn receive_video<W: AsyncWrite + Unpin>(
                 parts: 1,
                 timestamp_us: 0,
                 generation: 0,
+                budget_10ms: 0,
             }
-            .encode(&[1], &mut feedback)?;
+            .encode(&Feedback {ack,delay_us:now.saturating_sub(newest_at).min(100_000) as u32,request_idr:request}.encode()?, &mut feedback)?;
             connection
                 .write(&feedback, Some(Duration::from_secs(2)))
                 .await?;
             sequence = sequence.wrapping_add(1);
-            last_request = Instant::now();
+            ack_due=None;if request {last_request=now;}
+        }
         }
     }
 }

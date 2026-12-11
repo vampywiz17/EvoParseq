@@ -12,6 +12,7 @@ default = ["native-core", "vendor-video"]
 vendor-video = ["dep:evoparseq-video"]
 lowlat = ["dep:evoparseq-lowlat"]
 native-core = ["windows-sys/Win32_System_SystemServices", "lowlat", "evoparseq-lowlat/native-core", "dep:zeroize"]
+experimental-host = ["native-core", "dep:evoparseq-host"]
 
 [dependencies]
 evoparseq-socket-qos = { path = "crates/socket-qos" }
@@ -48,6 +49,7 @@ opt-level = "s"
 rtrb = "=0.4.1"
 
 [target.'cfg(windows)'.dependencies]
+evoparseq-host = { path = "../host", optional = true }
 rustls-native-certs = "0.8"
 evoparseq-host-interop = { path = "crates/host-interop" }
 # Required by windows::core::implement(IMMNotificationClient) macro expansion.

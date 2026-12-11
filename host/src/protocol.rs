@@ -31,9 +31,11 @@ pub struct Header {
     /// Sender monotonic microseconds, not wall time and not one-way latency.
     pub timestamp_us: u64,
     pub generation: u32,
+    pub budget_10ms: u8,
 }
 impl Header {
     fn validate(self, payload: usize) -> Result<()> {
+        ensure!(self.budget_10ms <= 100, "invalid frame deadline budget");
         ensure!(
             payload > 0 && payload <= MAX_PAYLOAD,
             "invalid payload size"
@@ -52,7 +54,12 @@ impl Header {
         self.validate(payload.len())?;
         out.clear();
         out.extend_from_slice(b"EVPQ");
-        out.extend_from_slice(&[VERSION, self.channel as u8, u8::from(self.keyframe), 0]);
+        out.extend_from_slice(&[
+            VERSION,
+            self.channel as u8,
+            u8::from(self.keyframe),
+            self.budget_10ms,
+        ]);
         out.extend_from_slice(&self.sequence.to_be_bytes());
         out.extend_from_slice(&self.frame.to_be_bytes());
         out.extend_from_slice(&self.part.to_be_bytes());
@@ -71,7 +78,7 @@ impl Header {
             &bytes[..4] == b"EVPQ" && bytes[4] == VERSION,
             "unsupported protocol"
         );
-        ensure!(bytes[6] <= 1 && bytes[7] == 0, "unsupported flags");
+        ensure!(bytes[6] <= 1, "unsupported flags");
         let channel = match bytes[5] {
             0 => Channel::Control,
             1 => Channel::Video,
@@ -88,6 +95,7 @@ impl Header {
             parts: u16::from_be_bytes(bytes[18..20].try_into().unwrap()),
             timestamp_us: u64::from_be_bytes(bytes[20..28].try_into().unwrap()),
             generation: read32(28),
+            budget_10ms: bytes[7],
         };
         header.validate(bytes.len() - HEADER)?;
         Ok((header, &bytes[HEADER..]))
@@ -106,6 +114,8 @@ pub struct Assembly {
     bytes: usize,
     started_us: u64,
     deadline_us: u64,
+    active_deadline_us: u64,
+    frame_budget: u8,
     needs_keyframe: bool,
 }
 impl Assembly {
@@ -124,14 +134,21 @@ impl Assembly {
             bytes: 0,
             started_us: 0,
             deadline_us,
+            active_deadline_us: deadline_us,
+            frame_budget: 0,
             needs_keyframe: true,
         })
     }
     pub fn needs_keyframe(&self) -> bool {
         self.needs_keyframe
     }
+    pub fn next_deadline_us(&self) -> Option<u64> {
+        (!self.fragments.is_empty())
+            .then_some(self.started_us.saturating_add(self.active_deadline_us))
+    }
     pub fn expire(&mut self, now_us: u64) -> bool {
-        if !self.fragments.is_empty() && now_us.saturating_sub(self.started_us) >= self.deadline_us
+        if !self.fragments.is_empty()
+            && now_us.saturating_sub(self.started_us) >= self.active_deadline_us
         {
             self.fragments.clear();
             self.bytes = 0;
@@ -178,11 +195,18 @@ impl Assembly {
             self.timestamp = h.timestamp_us;
             self.parts = h.parts;
             self.started_us = now_us;
+            self.frame_budget = h.budget_10ms;
+            self.active_deadline_us = if h.budget_10ms == 0 {
+                self.deadline_us
+            } else {
+                u64::from(h.budget_10ms) * 10_000
+            };
         }
         ensure!(
             self.parts == h.parts
                 && self.keyframe == h.keyframe
-                && self.timestamp == h.timestamp_us,
+                && self.timestamp == h.timestamp_us
+                && self.frame_budget == h.budget_10ms,
             "inconsistent access unit"
         );
         if self.needs_keyframe && !h.keyframe {
@@ -229,6 +253,7 @@ mod tests {
             parts: 2,
             timestamp_us: 42,
             generation: 1,
+            budget_10ms: 0,
         }
     }
     #[test]
@@ -264,6 +289,55 @@ mod tests {
             control.encode(b"x", &mut b).unwrap();
             assert_eq!(Header::decode(&b).unwrap().0, control);
         }
+    }
+    #[test]
+    fn negotiated_frame_budget_extends_assembly_without_accepting_inconsistent_fragments() {
+        let h = Header {
+            budget_10ms: 30,
+            ..header()
+        };
+        let mut assembly = Assembly::new(100_000).unwrap();
+        assert_eq!(assembly.next_deadline_us(), None);
+        assembly.push(h, b"a", 100).unwrap();
+        assert_eq!(assembly.next_deadline_us(), Some(300_100));
+        assert!(!assembly.expire(100_100));
+        assert!(assembly
+            .push(
+                Header {
+                    part: 1,
+                    budget_10ms: 31,
+                    ..h
+                },
+                b"b",
+                120_100
+            )
+            .is_err());
+        assert_eq!(
+            assembly
+                .push(Header { part: 1, ..h }, b"b", 200_100)
+                .unwrap()
+                .unwrap(),
+            b"ab"
+        );
+        assert_eq!(assembly.next_deadline_us(), None);
+        assembly
+            .push(
+                Header {
+                    frame: h.frame + 1,
+                    ..h
+                },
+                b"a",
+                300_000,
+            )
+            .unwrap();
+        assert!(assembly.expire(600_000));
+        assert!(assembly.needs_keyframe());
+        assert!(Header {
+            budget_10ms: 101,
+            ..h
+        }
+        .encode(b"a", &mut Vec::new())
+        .is_err());
     }
     #[test]
     fn reordering_duplicates_deadlines_and_reference_loss_are_bounded() {
@@ -310,6 +384,7 @@ mod tests {
         assert_eq!(a.push(idr, b"idr", 10_007).unwrap().unwrap(), b"idr");
         let reset = Header {
             generation: 2,
+            budget_10ms: 0,
             frame: 0,
             parts: 1,
             keyframe: false,

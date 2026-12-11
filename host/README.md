@@ -2,9 +2,10 @@
 
 Initial, video-only host bring-up on `codex/experimental-windows-host`. This is
 not a ready replacement for Parsec/Phaze and is not exposed as a working option
-in the existing EvoParseq GUI. The existing clients and their transport policy
-are unchanged. A separate diagnostic receiver records compressed H.264; it
-does not yet present video or forward input/audio.
+in the existing EvoParseq account picker. The normal client build and its
+transport policy are unchanged. An opt-in native client adapter presents H.264
+using the existing decoder/renderer; a separate diagnostic receiver records it.
+Neither experimental receiver forwards input or audio yet.
 
 ## Runtime and graphics
 
@@ -56,12 +57,21 @@ only advertised codec. HEVC and Subframe HEVC are separate capabilities and are
 **not implemented or advertised**. Adding a codec requires its actual backend,
 profile/format negotiation and receiver support; this is not runtime code loading.
 
-The ACK/reliable-window primitives are offline-tested groundwork, not yet wired
-into live media. Current recovery uses authenticated IDR requests. Video pacing
-uses the operator's configured bitrate with a bounded encapsulation allowance;
-adaptive congestion control, bandwidth estimation, deadline-aware selective
-video retransmission, FEC and end-to-end latency/quality comparisons are still
-required. No claim of outperforming lowlat/BUD/Phaze is made. Until that work and
+Authenticated ACK bitmaps now drive bounded adaptive video rate control:
+start at up to 5 Mbps, increase on clean acknowledged traffic, and back off on
+delay inflation, unacknowledged pressure or missing feedback. These signals do
+not establish packet loss or available path capacity. Bitrate commands execute
+on the capture thread through documented ICodecAPI; an unsupported dynamic
+bitrate change fails explicitly. Pacing permits at most 20 ms of accumulated
+credit (or one packet at low rates), accommodating coarse Windows timers.
+Frame assembly deadlines account for serialization and RTT; frames that cannot
+fit within one second fail explicitly. The adaptive-feedback capability is
+mandatory, so older receivers reject it instead of misreading the wire format.
+Recovery uses authenticated IDR requests and suppresses dependent frames until
+an IDR is accepted by the decoder. Selective video retransmission and FEC remain
+future work; the reliable-window primitive is not used by live video.
+No claim of outperforming lowlat/BUD/Phaze is made. Until live validation and
+end-to-end latency/quality comparisons are complete,
 live validation are complete, keep this prototype to controlled test networks.
 
 ICE, STUN, TURN and DTLS use the existing reviewed standards implementations;
@@ -115,6 +125,26 @@ evoparseq-host serve host-settings.json
 evoparseq-host receive host-settings.json received.h264
 ```
 
+## Existing native client, minimal opt-in adapter
+
+```powershell
+cargo build --locked --release --manifest-path src-native/Cargo.toml --features experimental-host
+# Use this receiver's protected identity and the host's public key in the file.
+.\src-native\target\x86_64-pc-windows-msvc\release\evoparseq.exe --experimental-host client-settings.json
+```
+
+CI publishes this as `EvoParseq-experimental-client-win64`, separately from the
+normal client. The viewer has a native window, existing H.264 inspection,
+decoder/presentation workers and their GPU path, local fullscreen/disconnect
+shortcuts and decoder IDR feedback. No extra decoded-frame queue, CPU readback
+or decoder-surface copy is added by this adapter. This does not establish zero
+copy or hardware execution on an untested device. It uses the same experimental
+Nostr pairing, ICE/DTLS implementation and explicit routing policy as the host's
+diagnostic receiver, rather than duplicating protocol logic. Closing the window
+cancels signaling/media and closes the active DTLS/ICE connection. The first
+viewer is view-only; remote settings, audio, input and the remote-control menu
+are not exposed. The existing Parsec/Phaze account flow remains separate.
+
 Settings (no secrets):
 
 ```json
@@ -132,8 +162,9 @@ at least one must be reachable. Public relay availability, retention and free
 usage are not guaranteed. No production relay list is silently selected. Host
 settings cap the resolution/FPS/bitrate a paired receiver may request. `direct`
 and `relay` are explicit test modes; `turn-udp`, `turn-tcp` and `turn-tls` pin one
-carrier without retrying another. Host signaling currently has a 30-second
-idle/request deadline; launch both diagnostic endpoints within that interval.
+carrier without retrying another. The host can wait indefinitely while idle;
+an active signaling transaction has a 30-second response deadline. Unrelated
+relay traffic is processed in bounded batches without terminating the listener.
 
 For TURN tests, provision **short-lived Cloudflare TURN username/password** using
 Cloudflare's documented credential-generation API. Supply them only to the host
@@ -153,7 +184,7 @@ eligibility, pacing, additive negotiation, paired Nostr encryption, DPAPI and a
 real local ICE/DTLS exchange. These do not establish live hardware encoding,
 public relay availability, Internet routing or input-to-photon performance.
 The Sonar new-code coverage gate stays at 80%; actual host execution must be
-included in CI, with no production-source exclusions. This branch remains a
+included in CI, with no production-source exclusions. This branch remains
 under development while required checks, coverage and physical-GPU/live-route tests remain.
 
 Supported interface references checked during implementation:

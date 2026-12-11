@@ -7,6 +7,86 @@ use std::{
         Arc,
     },
 };
+#[tokio::test]
+async fn cancelled_receiver_never_opens_identity_or_network() {
+    let settings = Settings {
+        identity: "missing-isolated-identity.dpapi".into(),
+        peer: "00".repeat(32),
+        relays: vec!["wss://one.invalid".into(), "wss://two.invalid".into()],
+        video: Video::default(),
+        route: "automatic".into(),
+    };
+    let mut output = Vec::new();
+    receive_into(&settings, &mut Recording(&mut output), async { Ok(()) })
+        .await
+        .unwrap();
+    assert!(output.is_empty());
+}
+#[tokio::test]
+async fn decoder_backpressure_and_recovery_use_authenticated_feedback() {
+    struct Sink {
+        frames: usize,
+    }
+    impl VideoSink for Sink {
+        async fn frame(&mut self, bytes: &[u8]) -> Result<bool> {
+            assert_eq!(bytes, &[0, 0, 1, 0x65]);
+            self.frames += 1;
+            match self.frames {
+                1 => Ok(false),
+                2 => Ok(true),
+                _ => bail!("synthetic decoder failure"),
+            }
+        }
+        fn request_idr(&mut self) -> bool {
+            true
+        }
+    }
+    let (a, b, ac, bc) = pair().await;
+    let mut sink = Sink { frames: 0 };
+    let peer = async {
+        for sequence in 0..3 {
+            let mut packet = Vec::new();
+            Header {
+                channel: Channel::Video,
+                keyframe: true,
+                sequence,
+                frame: sequence,
+                part: 0,
+                parts: 1,
+                timestamp_us: 0,
+                generation: 0,
+                budget_10ms: 0,
+            }
+            .encode(&[0, 0, 1, 0x65], &mut packet)
+            .unwrap();
+            ac.write(&packet, None).await.unwrap();
+            if sequence < 2 {
+                loop {
+                    let mut packet = [0u8; 100];
+                    let length = ac
+                        .read(&mut packet, Some(Duration::from_secs(2)))
+                        .await
+                        .unwrap();
+                    let (header, payload) = Header::decode(&packet[..length]).unwrap();
+                    assert_eq!(header.channel, Channel::Feedback);
+                    if Feedback::decode(payload).unwrap().request_idr {
+                        break;
+                    }
+                }
+            }
+        }
+    };
+    let (result, ()) = tokio::join!(receive_frames(&bc, &mut sink, 1100), peer);
+    assert!(result
+        .unwrap_err()
+        .to_string()
+        .contains("synthetic decoder failure"));
+    assert_eq!(sink.frames, 3);
+    let _ = ac.close().await;
+    let _ = bc.close().await;
+    a.close().await;
+    b.close().await;
+}
 async fn pair() -> (Endpoint, Endpoint, DTLSConn, DTLSConn) {
     let a = Endpoint::new(Attempt::Direct, None, true).await.unwrap();
     let b = Endpoint::new(Attempt::Direct, None, true).await.unwrap();
@@ -34,6 +114,10 @@ impl Source for Fixture {
     }
     fn request_keyframe(&self) -> Result<()> {
         self.requested.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+    fn set_bitrate(&mut self, bitrate: u32) -> Result<()> {
+        assert!((100_000..=200_000_000).contains(&bitrate));
         Ok(())
     }
 }
@@ -78,6 +162,62 @@ impl AsyncWrite for Writer {
     ) -> std::task::Poll<std::io::Result<()>> {
         std::task::Poll::Ready(Ok(()))
     }
+}
+#[tokio::test]
+async fn recording_flushes_on_success_and_failure_and_surfaces_final_io_errors() {
+    struct Sink {
+        flushed: bool,
+        fail: bool,
+    }
+    impl AsyncWrite for Sink {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            bytes: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            std::task::Poll::Ready(Ok(bytes.len()))
+        }
+        fn poll_flush(
+            mut self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            self.flushed = true;
+            std::task::Poll::Ready(if self.fail {
+                Err(std::io::ErrorKind::StorageFull.into())
+            } else {
+                Ok(())
+            })
+        }
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+    let mut sink = Sink {
+        flushed: false,
+        fail: false,
+    };
+    finish_recording(&mut sink, Ok(())).await.unwrap();
+    assert!(sink.flushed);
+    sink.flushed = false;
+    assert!(
+        finish_recording(&mut sink, Err(anyhow!("synthetic session failure")))
+            .await
+            .is_err()
+    );
+    assert!(sink.flushed);
+    sink.fail = true;
+    assert_eq!(
+        finish_recording(&mut sink, Ok(()))
+            .await
+            .unwrap_err()
+            .downcast::<std::io::Error>()
+            .unwrap()
+            .kind(),
+        std::io::ErrorKind::StorageFull
+    );
 }
 #[tokio::test]
 async fn fragmented_encoded_frames_cross_the_real_dtls_send_receive_path() {
@@ -127,6 +267,7 @@ async fn lost_reference_frames_request_idr_and_negotiated_limits_are_enforced() 
         parts: 1,
         timestamp_us: 0,
         generation: 0,
+        budget_10ms: 0,
     }
     .encode(&[0, 0, 1, 0x41], &mut packet)
     .unwrap();
@@ -139,7 +280,7 @@ async fn lost_reference_frames_request_idr_and_negotiated_limits_are_enforced() 
             .unwrap();
         let (header, payload) = Header::decode(&feedback[..length]).unwrap();
         assert_eq!(header.channel, Channel::Feedback);
-        assert_eq!(payload, [1]);
+        assert!(Feedback::decode(payload).unwrap().request_idr);
         let _ = ac.close().await;
     };
     let (_, result) = tokio::join!(peer, receive_video(&bc, &mut output, 1100));
@@ -158,6 +299,7 @@ async fn lost_reference_frames_request_idr_and_negotiated_limits_are_enforced() 
         parts: 1,
         timestamp_us: 0,
         generation: 0,
+        budget_10ms: 0,
     }
     .encode(&vec![1; 600], &mut packet)
     .unwrap();
@@ -183,6 +325,7 @@ async fn authenticated_feedback_reaches_source_and_invalid_feedback_stops_sessio
             parts: 1,
             timestamp_us: 0,
             generation: 0,
+            budget_10ms: 0,
         };
         h.encode(&[1], &mut feedback).unwrap();
         bc.write(&feedback, None).await.unwrap();

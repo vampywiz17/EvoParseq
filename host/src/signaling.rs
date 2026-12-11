@@ -259,7 +259,14 @@ impl Mailbox {
         Ok(())
     }
     pub async fn receive(&mut self, session: Option<&str>) -> Result<Signal> {
-        tokio::time::timeout(Duration::from_secs(30), async {
+        if session.is_some() {
+            tokio::time::timeout(Duration::from_secs(30), self.receive_inner(session)).await?
+        } else {
+            self.receive_inner(None).await
+        }
+    }
+    async fn receive_inner(&mut self, session: Option<&str>) -> Result<Signal> {
+        loop {
             for _ in 0..128 {
                 let Some((index, message)) = self.streams.next().await else {
                     bail!("all Nostr relays closed");
@@ -299,13 +306,16 @@ impl Mailbox {
                 if self.seen.iter().any(|(seen, _)| seen == &key) {
                     continue;
                 }
-                ensure!(self.seen.len() < 128, "signaling replay budget exhausted");
+                // Preserve fresh replay entries; overload is rate-limited,
+                // never a reason to terminate a healthy idle listener.
+                if self.seen.len() >= 128 {
+                    continue;
+                }
                 self.seen.push_back((key, signal.expires));
                 return Ok(signal);
             }
-            bail!("Nostr receive budget exhausted")
-        })
-        .await?
+            tokio::task::yield_now().await;
+        }
     }
 }
 
@@ -333,7 +343,7 @@ mod tests {
             .with_no_client_auth();
         let connector = Connector::Rustls(Arc::new(client));
         let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server));
-        let (bus, _) = broadcast::channel::<String>(32);
+        let (bus, _) = broadcast::channel::<String>(512);
         let mut relays = Vec::new();
         let mut tasks = Vec::new();
         for _ in 0..2 {
@@ -377,6 +387,16 @@ mod tests {
             Mailbox::connect_using(b.clone(), a.public_key(), &relays, Some(connector.clone()))
                 .await
                 .unwrap();
+        tokio::time::pause();
+        tokio::select! {
+            result=bm.receive(None)=>panic!("idle listener ended: {}",result.err().unwrap()),
+            _=tokio::time::sleep(Duration::from_secs(31))=>{},
+        }
+        assert!(bm.receive(Some("absent-session")).await.is_err());
+        tokio::time::resume();
+        for _ in 0..140 {
+            bus.send("{}".into()).unwrap();
+        }
         for noise in [
             "not-json",
             "{}",

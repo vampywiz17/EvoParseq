@@ -373,6 +373,24 @@ impl crate::media::Source for Capture {
     fn request_keyframe(&self) -> Result<()> {
         Capture::request_keyframe(self)
     }
+    fn set_bitrate(&mut self, bitrate: u32) -> Result<()> {
+        Video {
+            bitrate,
+            ..self.video
+        }
+        .validate()?;
+        unsafe {
+            let codec: ICodecAPI = self.encoder.transform.cast()?;
+            ensure!(
+                codec.IsModifiable(&CODECAPI_AVEncCommonMeanBitRate)
+                    == windows::Win32::Foundation::S_OK,
+                "selected hardware encoder cannot change bitrate while streaming"
+            );
+            codec.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &uint(bitrate))?;
+        }
+        self.video.bitrate = bitrate;
+        Ok(())
+    }
 }
 impl Capture {
     pub fn open(video: Video) -> Result<Self> {

@@ -2,17 +2,19 @@
 //! Static dispatch keeps policy testable without a second queue or runtime.
 use anyhow::Result;
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU32, Ordering},
     Arc,
 };
 
 pub trait Source {
     fn poll(&mut self) -> Result<Option<Vec<u8>>>;
     fn request_keyframe(&self) -> Result<()>;
+    fn set_bitrate(&mut self, bitrate: u32) -> Result<()>;
 }
 pub struct Worker {
     pub frames: tokio::sync::mpsc::Receiver<Result<Vec<u8>>>,
     pub force: Arc<AtomicBool>,
+    pub bitrate: Arc<AtomicU32>,
     stop: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -21,6 +23,8 @@ impl Worker {
         let (tx, frames) = tokio::sync::mpsc::channel(1);
         let stop = Arc::new(AtomicBool::new(false));
         let force = Arc::new(AtomicBool::new(false));
+        let bitrate = Arc::new(AtomicU32::new(0));
+        let worker_bitrate = bitrate.clone();
         let worker_stop = stop.clone();
         let worker_force = force.clone();
         let thread = std::thread::spawn(move || {
@@ -29,6 +33,10 @@ impl Worker {
                 // the source itself does not need Send or an unsafe Send impl.
                 let mut source = open()?;
                 while !worker_stop.load(Ordering::Relaxed) {
+                    let rate = worker_bitrate.swap(0, Ordering::Relaxed);
+                    if rate > 0 {
+                        source.set_bitrate(rate)?;
+                    }
                     if worker_force.swap(false, Ordering::Relaxed) {
                         source.request_keyframe()?;
                     }
@@ -47,6 +55,7 @@ impl Worker {
         Self {
             frames,
             force,
+            bitrate,
             stop,
             thread: Some(thread),
         }
@@ -77,6 +86,9 @@ mod tests {
             Ok(Some(vec![1]))
         }
         fn request_keyframe(&self) -> Result<()> {
+            Ok(())
+        }
+        fn set_bitrate(&mut self, _: u32) -> Result<()> {
             Ok(())
         }
     }

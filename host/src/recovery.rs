@@ -137,31 +137,58 @@ impl Reliable {
     }
 }
 
-/// No catch-up bursts after a scheduler pause. All wire bytes, including resends,
-/// must consume this budget. This is pacing, not a congestion-control claim.
+/// Bounded token-bucket pacing tolerates coarse Windows timer wakeups. At most
+/// 20 ms of rate budget (or one packet at low rates) may accumulate. All
+/// accounted bytes, including resends, must consume this reservation.
 pub struct Pacer {
     bitrate: u64,
-    next_us: u64,
+    last_us: u64,
+    credit: u128,
 }
 impl Pacer {
     pub fn new(bitrate: u64) -> Result<Self> {
         ensure!(
-            (100_000..=200_000_000).contains(&bitrate),
+            (100_000..=240_000_000).contains(&bitrate),
             "invalid pacing bitrate"
         );
         Ok(Self {
             bitrate,
-            next_us: 0,
+            last_us: 0,
+            credit: (u128::from(bitrate) * 20_000).max(1500 * 8_000_000),
         })
+    }
+    pub fn set_bitrate(&mut self, bitrate: u64) -> Result<()> {
+        ensure!(
+            (100_000..=240_000_000).contains(&bitrate),
+            "invalid pacing bitrate"
+        );
+        self.bitrate = bitrate;
+        self.credit = self.credit.min(self.capacity());
+        Ok(())
+    }
+    fn capacity(&self) -> u128 {
+        (u128::from(self.bitrate) * 20_000).max(1500 * 8_000_000)
     }
     pub fn schedule(&mut self, now_us: u64, wire_bytes: usize) -> Result<u64> {
         ensure!(
             wire_bytes > 0 && wire_bytes <= 1500,
             "invalid paced datagram"
         );
-        let at = now_us.max(self.next_us);
-        self.next_us = at.saturating_add((wire_bytes as u64 * 8_000_000).div_ceil(self.bitrate));
-        Ok(at)
+        self.credit = self
+            .credit
+            .saturating_add(
+                u128::from(now_us.saturating_sub(self.last_us)) * u128::from(self.bitrate),
+            )
+            .min(self.capacity());
+        self.last_us = self.last_us.max(now_us);
+        let cost = wire_bytes as u128 * 8_000_000;
+        if self.credit >= cost {
+            self.credit -= cost;
+            Ok(now_us)
+        } else {
+            Ok(now_us
+                .saturating_add((cost - self.credit).div_ceil(u128::from(self.bitrate)) as u64))
+        }
     }
 }
 
@@ -229,14 +256,43 @@ mod tests {
         r.insert(1, b"x", 0, 100).unwrap();
         assert!(r.insert(2, b"x", 0, 100).is_err());
         assert!(Pacer::new(0).is_err());
-        assert!(Pacer::new(200_000_001).is_err());
+        assert!(Pacer::new(240_000_001).is_err());
         let mut p = Pacer::new(8_000_000).unwrap();
-        assert_eq!(p.schedule(0, 1000).unwrap(), 0);
+        for _ in 0..20 {
+            assert_eq!(p.schedule(0, 1000).unwrap(), 0);
+        }
         assert_eq!(p.schedule(0, 1000).unwrap(), 1000);
-        assert_eq!(p.schedule(50_000, 1000).unwrap(), 50_000);
+        for _ in 0..20 {
+            assert_eq!(p.schedule(50_000, 1000).unwrap(), 50_000);
+        }
         assert_eq!(p.schedule(50_000, 1000).unwrap(), 51_000);
+        assert!(p.set_bitrate(0).is_err());
+        p.set_bitrate(100_000).unwrap();
         assert!(p.schedule(0, 0).is_err());
         assert!(p.schedule(0, 1501).is_err());
         assert_eq!(p.schedule(u64::MAX, 1).unwrap(), u64::MAX);
+    }
+    #[test]
+    fn coarse_windows_wakeups_preserve_rate_without_unbounded_bursts() {
+        let mut pacer = Pacer::new(24_000_000).unwrap();
+        let mut now = 0;
+        let mut bytes = 0;
+        while now < 1_000_000 {
+            let at = pacer.schedule(now, 1100).unwrap();
+            if at == now {
+                bytes += 1100;
+            } else {
+                now = at.div_ceil(15_625) * 15_625;
+            }
+        }
+        assert!(
+            (2_850_000..=3_100_000).contains(&bytes),
+            "coarse timer accounted bytes: {bytes}"
+        );
+        let mut burst = 0;
+        while pacer.schedule(10_000_000, 1100).unwrap() == 10_000_000 {
+            burst += 1100;
+        }
+        assert!(burst <= 60_000);
     }
 }
