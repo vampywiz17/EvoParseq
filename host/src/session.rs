@@ -285,7 +285,10 @@ async fn send_worker(
                 wake=Instant::now();
                 frame=frame.wrapping_add(1);
             }
-            _=tokio::time::sleep_until(tokio::time::Instant::from_std(wake)),if pending.is_some()=>{
+            // A due packet must be immediately ready. Re-registering an
+            // already-due timer for every datagram adds a Windows timer tick
+            // per packet and defeats the pacer's bounded token bucket.
+            _=async {if wake>Instant::now(){tokio::time::sleep_until(tokio::time::Instant::from_std(wake)).await;}},if pending.is_some()=>{
                 let sending=pending.as_mut().unwrap();
                 let now=start.elapsed().as_micros().min(u64::MAX as u128) as u64;
                 if now.saturating_sub(sending.header.timestamp_us)>u64::from(sending.header.budget_10ms)*10_000 {

@@ -73,6 +73,9 @@ query, a failed write or `SetValue`'s `S_FALSE` is not accepted. Repeated comman
 for the already applied bitrate are no-ops. An unsupported dynamic
 bitrate change fails explicitly. Pacing permits at most 20 ms of accumulated
 credit (or one packet at low rates), accommodating coarse Windows timers.
+Already-due sends are immediately ready; only future pacing deadlines register
+a timer, avoiding an extra Windows timer tick for every fragment. A 256 KiB
+synthetic IDR regression exercises paced delivery and complete DTLS reassembly.
 ACKs are emitted after 32 new datagrams or 10 ms, whichever occurs first;
 packets never covered by an ACK report retain unknown delivery status. History
 grows on demand up to 32768 records (768 KiB on 64-bit targets).

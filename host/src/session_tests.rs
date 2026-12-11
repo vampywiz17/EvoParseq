@@ -222,7 +222,9 @@ async fn recording_flushes_on_success_and_failure_and_surfaces_final_io_errors()
 #[tokio::test]
 async fn fragmented_encoded_frames_cross_the_real_dtls_send_receive_path() {
     let (a, b, ac, bc) = pair().await;
-    let mut idr = vec![7u8; 2200];
+    // Exceed the initial pacing bucket: delivery must survive real paced
+    // wakeups/ACKs and assemble a complete large IDR, not only a tiny burst.
+    let mut idr = vec![7u8; 256 * 1024];
     idr[..5].copy_from_slice(&[0, 0, 0, 1, 0x65]);
     let delta = vec![0, 0, 1, 0x41, 9, 8, 7];
     let expected = [idr.clone(), delta.clone()].concat();
