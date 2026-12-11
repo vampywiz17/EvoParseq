@@ -148,13 +148,12 @@ fn update_bitrate(
     requested: u32,
     query: impl FnOnce() -> windows::core::HRESULT,
     write: impl FnOnce() -> windows::core::HRESULT,
-) -> Result<()> {
+) -> Result<Option<windows::core::HRESULT>> {
     use windows::Win32::Foundation::{E_NOTIMPL, S_OK};
     if current == requested {
-        return Ok(());
+        return Ok(None);
     }
     let modifiable = query();
-    log::info!(target:crate::diagnostics::TARGET,"bitrate_modifiable_hresult=0x{:08X}",modifiable.0 as u32);
     // E_NOTIMPL means the query is unavailable, not that SetValue is rejected.
     // Preserve an explicit S_FALSE and other query failures as failures.
     if modifiable != S_OK && modifiable != E_NOTIMPL {
@@ -162,11 +161,9 @@ fn update_bitrate(
         bail!("selected hardware encoder reports bitrate as read-only");
     }
     let result = write();
-    log::info!(target:crate::diagnostics::TARGET,"bitrate_set_hresult=0x{:08X}",result.0 as u32);
     // SetValue's S_FALSE means read-only. Result<()> would discard that status.
     codec_write_result(result)?;
-    log::info!(target:crate::diagnostics::TARGET,"encoder_bitrate={requested} evidence=set_value_accepted");
-    Ok(())
+    Ok(Some(modifiable))
 }
 
 fn codec_write_result(result: windows::core::HRESULT) -> Result<()> {
@@ -502,6 +499,7 @@ pub struct Capture {
     started: Instant,
     next_frame: Instant,
     input_ready: bool,
+    bitrate_reported: bool,
     // Keep manager/device alive until encoder and allocator are released.
     _manager: IMFDXGIDeviceManager,
     _device: ID3D11Device,
@@ -522,14 +520,21 @@ impl crate::media::Source for Capture {
         .validate()?;
         unsafe {
             let codec: ICodecAPI = self.encoder.transform.cast()?;
-            crate::diagnostics::sync_step("mft_bitrate_update", || {
-                update_bitrate(
-                    self.video.bitrate,
-                    bitrate,
-                    || codec.IsModifiable(&CODECAPI_AVEncCommonMeanBitRate),
-                    || codec_set_value(&codec, &CODECAPI_AVEncCommonMeanBitRate, &uint(bitrate)),
-                )
-            })?;
+            let updated = update_bitrate(
+                self.video.bitrate,
+                bitrate,
+                || codec.IsModifiable(&CODECAPI_AVEncCommonMeanBitRate),
+                || codec_set_value(&codec, &CODECAPI_AVEncCommonMeanBitRate, &uint(bitrate)),
+            )
+            .context("EvoParseq step failed: mft_bitrate_update")?;
+            // Console writes are synchronous. Report setup evidence once, not
+            // every adaptive update on the capture thread. Failures propagate.
+            if !self.bitrate_reported {
+                if let Some(query) = updated {
+                    log::info!(target:crate::diagnostics::TARGET,"first_bitrate_update encoder_bitrate={bitrate} query_hresult=0x{:08X} write_hresult=0x00000000 evidence=set_value_accepted",query.0 as u32);
+                    self.bitrate_reported = true;
+                }
+            }
         }
         self.video.bitrate = bitrate;
         Ok(())
@@ -670,6 +675,7 @@ impl Capture {
                 started: Instant::now(),
                 next_frame: Instant::now(),
                 input_ready: false,
+                bitrate_reported: false,
                 _manager: manager,
                 _device: device,
                 _runtime: runtime,
@@ -805,16 +811,19 @@ mod tests {
     #[test]
     fn bitrate_query_unavailability_is_not_read_only_and_writes_need_s_ok() {
         use windows::Win32::Foundation::{E_ACCESSDENIED, E_FAIL, E_NOTIMPL, S_FALSE, S_OK};
-        update_bitrate(
-            5_000_000,
-            5_000_000,
-            || panic!("unchanged bitrate must not query"),
-            || panic!("unchanged bitrate must not write"),
-        )
-        .unwrap();
+        assert_eq!(
+            update_bitrate(
+                5_000_000,
+                5_000_000,
+                || panic!("unchanged bitrate must not query"),
+                || panic!("unchanged bitrate must not write"),
+            )
+            .unwrap(),
+            None
+        );
         for query in [S_OK, E_NOTIMPL] {
             let called = std::cell::Cell::new(false);
-            update_bitrate(
+            let applied = update_bitrate(
                 20_000_000,
                 5_000_000,
                 || query,
@@ -824,6 +833,7 @@ mod tests {
                 },
             )
             .unwrap();
+            assert_eq!(applied, Some(query));
             assert!(called.get());
             for write in [S_FALSE, E_FAIL] {
                 assert!(update_bitrate(20_000_000, 5_000_000, || query, || write).is_err());

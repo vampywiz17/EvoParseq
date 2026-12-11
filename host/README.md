@@ -242,6 +242,10 @@ not establish that an MFT accepts this device/configuration. Adapter
 identity is required for encoder binding; a failed identity query stops setup.
 The selected H.264 profile and zero-B-frame evidence are reported. Hardware-only,
 low latency and zero-B-frame requirements remain unchanged.
+Only the first successful dynamic bitrate update is reported. Later successful
+updates do not write to the console from the capture thread; failures still
+propagate with the MFT update stage. For latency/quality comparisons, run without
+`--diagnostics`: synchronous diagnostic output can perturb capture scheduling.
 
 Records contain no public/private identity keys, IP addresses, relay URLs,
 candidate strings, ICE/TURN credentials, certificates, arbitrary relay text or
