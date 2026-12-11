@@ -35,6 +35,8 @@ mod lowlat_ingress;
 mod lowlat_routes;
 #[path = "../../src-native/src/network_settings.rs"]
 mod network_settings;
+#[path = "../../src-native/src/presentation_settings.rs"]
+pub mod presentation_settings;
 #[path = "../../src-native/src/native_core/profile.rs"]
 pub(crate) mod profile;
 #[path = "../../src-native/src/release_flatpak.rs"]
