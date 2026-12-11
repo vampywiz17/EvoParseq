@@ -145,7 +145,7 @@ impl Fixture {
         };
         let directory =
             std::env::temp_dir().join(format!("evoparseq-relays-{}", session_id().unwrap()));
-        std::fs::create_dir(&directory).unwrap();
+        tokio::fs::create_dir(&directory).await.unwrap();
         Self {
             network,
             urls,
@@ -330,9 +330,11 @@ async fn cache_roundtrip_limits_signature_validation_and_replaceable_order() {
         .peer
         .is_none());
     cache.write(&path).await.unwrap(); // replacement is supported on Windows.
-    std::fs::write(&path, vec![0; CACHE_LIMIT + 1]).unwrap();
+    tokio::fs::write(&path, vec![0; CACHE_LIMIT + 1])
+        .await
+        .unwrap();
     assert!(Cache::read(&path, peer.public_key()).await.peer.is_none());
-    std::fs::write(&path, b"{}").unwrap();
+    tokio::fs::write(&path, b"{}").await.unwrap();
     assert_eq!(Cache::read(&path, peer.public_key()).await.version, 0);
     let mut invalid = cache;
     invalid.version = 2;
