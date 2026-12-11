@@ -143,6 +143,59 @@ fn profile_for_zero_b_frames(property_verified: bool) -> u32 {
     }
 }
 
+fn update_bitrate(
+    current: u32,
+    requested: u32,
+    query: impl FnOnce() -> windows::core::HRESULT,
+    write: impl FnOnce() -> windows::core::HRESULT,
+) -> Result<()> {
+    use windows::Win32::Foundation::{E_NOTIMPL, S_OK};
+    if current == requested {
+        return Ok(());
+    }
+    let modifiable = query();
+    log::info!(target:crate::diagnostics::TARGET,"bitrate_modifiable_hresult=0x{:08X}",modifiable.0 as u32);
+    // E_NOTIMPL means the query is unavailable, not that SetValue is rejected.
+    // Preserve an explicit S_FALSE and other query failures as failures.
+    if modifiable != S_OK && modifiable != E_NOTIMPL {
+        modifiable.ok()?;
+        bail!("selected hardware encoder reports bitrate as read-only");
+    }
+    let result = write();
+    log::info!(target:crate::diagnostics::TARGET,"bitrate_set_hresult=0x{:08X}",result.0 as u32);
+    // SetValue's S_FALSE means read-only. Result<()> would discard that status.
+    codec_write_result(result)?;
+    log::info!(target:crate::diagnostics::TARGET,"encoder_bitrate={requested} evidence=set_value_accepted");
+    Ok(())
+}
+
+fn codec_write_result(result: windows::core::HRESULT) -> Result<()> {
+    result.ok()?;
+    ensure!(
+        result == windows::Win32::Foundation::S_OK,
+        "hardware encoder did not accept property update (HRESULT 0x{:08X})",
+        result.0 as u32
+    );
+    Ok(())
+}
+
+unsafe fn codec_set_value(
+    codec: &ICodecAPI,
+    property: &GUID,
+    value: &VARIANT,
+) -> windows::core::HRESULT {
+    // The documented COM method returns S_FALSE for read-only properties;
+    // the generated Result<()> method would discard this distinction.
+    (codec.vtable().SetValue)(codec.as_raw(), property, value)
+}
+
+fn request_keyframe_with(
+    write: impl FnOnce(&GUID, &VARIANT) -> windows::core::HRESULT,
+) -> Result<()> {
+    // CODECAPI_AVEncVideoForceKeyFrame requires ULONG/VT_UI4, not VT_BOOL.
+    codec_write_result(unsafe { write(&CODECAPI_AVEncVideoForceKeyFrame, &uint(1)) })
+}
+
 // Documented MFTEnum2 adapter binding: the encoder and its D3D manager must
 // belong to the same adapter. No cross-adapter or software fallback.
 unsafe fn adapter_attributes(luid: LUID) -> Result<IMFAttributes> {
@@ -469,12 +522,14 @@ impl crate::media::Source for Capture {
         .validate()?;
         unsafe {
             let codec: ICodecAPI = self.encoder.transform.cast()?;
-            ensure!(
-                codec.IsModifiable(&CODECAPI_AVEncCommonMeanBitRate)
-                    == windows::Win32::Foundation::S_OK,
-                "selected hardware encoder cannot change bitrate while streaming"
-            );
-            codec.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &uint(bitrate))?;
+            crate::diagnostics::sync_step("mft_bitrate_update", || {
+                update_bitrate(
+                    self.video.bitrate,
+                    bitrate,
+                    || codec.IsModifiable(&CODECAPI_AVEncCommonMeanBitRate),
+                    || codec_set_value(&codec, &CODECAPI_AVEncCommonMeanBitRate, &uint(bitrate)),
+                )
+            })?;
         }
         self.video.bitrate = bitrate;
         Ok(())
@@ -737,10 +792,8 @@ impl Capture {
     }
     pub fn request_keyframe(&self) -> Result<()> {
         unsafe {
-            self.encoder
-                .transform
-                .cast::<ICodecAPI>()?
-                .SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &boolean(true))?;
+            let codec: ICodecAPI = self.encoder.transform.cast()?;
+            request_keyframe_with(|property, value| codec_set_value(&codec, property, value))?;
         }
         Ok(())
     }
@@ -749,6 +802,64 @@ impl Capture {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn bitrate_query_unavailability_is_not_read_only_and_writes_need_s_ok() {
+        use windows::Win32::Foundation::{E_ACCESSDENIED, E_FAIL, E_NOTIMPL, S_FALSE, S_OK};
+        update_bitrate(
+            5_000_000,
+            5_000_000,
+            || panic!("unchanged bitrate must not query"),
+            || panic!("unchanged bitrate must not write"),
+        )
+        .unwrap();
+        for query in [S_OK, E_NOTIMPL] {
+            let called = std::cell::Cell::new(false);
+            update_bitrate(
+                20_000_000,
+                5_000_000,
+                || query,
+                || {
+                    called.set(true);
+                    S_OK
+                },
+            )
+            .unwrap();
+            assert!(called.get());
+            for write in [S_FALSE, E_FAIL] {
+                assert!(update_bitrate(20_000_000, 5_000_000, || query, || write).is_err());
+            }
+        }
+        for query in [S_FALSE, E_ACCESSDENIED] {
+            assert!(update_bitrate(
+                20_000_000,
+                5_000_000,
+                || query,
+                || panic!("explicit rejection must not write")
+            )
+            .is_err());
+        }
+        let error = update_bitrate(20_000_000, 5_000_000, || E_NOTIMPL, || E_FAIL).unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<windows::core::Error>().unwrap().code(),
+            E_FAIL
+        );
+    }
+
+    #[test]
+    fn keyframe_request_uses_documented_ulong_and_rejects_read_only_status() {
+        use windows::Win32::Foundation::{E_INVALIDARG, S_FALSE, S_OK};
+        for status in [S_OK, S_FALSE, E_INVALIDARG] {
+            let result = request_keyframe_with(|property, value| {
+                assert_eq!(*property, CODECAPI_AVEncVideoForceKeyFrame);
+                unsafe {
+                    assert_eq!(value.Anonymous.Anonymous.vt, VT_UI4);
+                    assert_eq!(value.Anonymous.Anonymous.Anonymous.ulVal, 1);
+                }
+                status
+            });
+            assert_eq!(result.is_ok(), status == S_OK);
+        }
+    }
     #[test]
     fn encoder_binding_preserves_full_luid_and_zero_b_frame_profile_policy() {
         unsafe {

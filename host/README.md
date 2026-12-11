@@ -66,7 +66,11 @@ Authenticated ACK bitmaps now drive bounded adaptive video rate control:
 start at up to 5 Mbps, increase on clean acknowledged traffic, and back off on
 delay inflation, unacknowledged pressure or missing feedback. These signals do
 not establish packet loss or available path capacity. Bitrate commands execute
-on the capture thread through documented ICodecAPI; an unsupported dynamic
+on the capture thread through documented ICodecAPI. An unimplemented
+`IsModifiable` query (`E_NOTIMPL`) leaves support unknown; the host then attempts
+the documented `SetValue` operation and requires `S_OK`. An explicit read-only
+query, a failed write or `SetValue`'s `S_FALSE` is not accepted. Repeated commands
+for the already applied bitrate are no-ops. An unsupported dynamic
 bitrate change fails explicitly. Pacing permits at most 20 ms of accumulated
 credit (or one packet at low rates), accommodating coarse Windows timers.
 ACKs are emitted after 32 new datagrams or 10 ms, whichever occurs first;
@@ -246,6 +250,10 @@ Supported interface references checked during implementation:
 
 - [DXGI Desktop Duplication](https://learn.microsoft.com/en-us/windows/win32/direct3ddxgi/desktop-dup-api)
 - [Hardware MFT enumeration and ownership](https://learn.microsoft.com/en-us/windows/win32/api/mfapi/nf-mfapi-mftenumex)
+- [Hardware MFT binding to a DXGI adapter](https://learn.microsoft.com/en-us/windows/win32/api/mfapi/nf-mfapi-mftenum2)
+- [CodecAPI modifiability query](https://learn.microsoft.com/en-us/windows/win32/api/strmif/nf-strmif-icodecapi-ismodifiable)
+- [CodecAPI property writes and read-only status](https://learn.microsoft.com/en-us/windows/win32/api/strmif/nf-strmif-icodecapi-setvalue)
+- [Keyframe request requires ULONG/VT_UI4](https://learn.microsoft.com/en-us/windows/win32/medfound/codecapi-avencvideoforcekeyframe)
 - [Asynchronous MFT events and shutdown](https://learn.microsoft.com/en-us/windows/win32/medfound/asynchronous-mfts)
 - [D3D11-aware MFT device-manager contract](https://learn.microsoft.com/en-us/windows/win32/medfound/mf-sa-d3d11-aware)
 - [NIP-44 limitations](https://github.com/nostr-protocol/nips/blob/master/44.md) and [NIP-59](https://github.com/nostr-protocol/nips/blob/master/59.md)
