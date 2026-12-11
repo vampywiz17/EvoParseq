@@ -465,10 +465,9 @@ impl AutoMailbox {
                 .await;
         let previous = std::mem::take(&mut self.cache.candidates);
         self.cache.candidates = self
-            .healthy
-            .keys()
+            .active_urls()
+            .into_iter()
             .filter(|url| !self.anchors.contains(url))
-            .cloned()
             .collect();
         for urls in results
             .into_iter()
@@ -476,13 +475,19 @@ impl AutoMailbox {
             .chain(std::iter::once(previous))
         {
             for url in urls {
-                if self.cache.candidates.len() < MAX_CANDIDATES
+                if self.cache.candidates.len() < MAX_CANDIDATES.saturating_sub(self.anchors.len())
                     && !self.cache.candidates.contains(&url)
                 {
                     self.cache.candidates.push(url);
                 }
             }
         }
+        // Retain the active inbox, explore fresh reports ahead of old standby
+        // URLs, and bound health/cooldown state across catalogue churn.
+        self.healthy
+            .retain(|url, _| self.anchors.contains(url) || self.cache.candidates.contains(url));
+        self.cooldown
+            .retain(|url, _| self.anchors.contains(url) || self.cache.candidates.contains(url));
         self.next_catalogue = Instant::now() + Duration::from_secs(900);
     }
     fn active_urls(&self) -> Vec<String> {

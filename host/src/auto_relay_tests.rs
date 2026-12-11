@@ -392,3 +392,32 @@ async fn health_failure_recovers_after_cooldown_without_infinite_extension() {
     assert!(manual.receive(None).await.is_err());
     assert!(manual.send(&signal).await.is_err());
 }
+
+#[tokio::test]
+async fn fresh_catalogue_replaces_old_standbys_and_bounds_health_history() {
+    let f = Fixture::new(4).await;
+    let a = Keys::generate();
+    let b = Keys::generate();
+    let mut am = f.inbox(a, b.public_key(), "churn").await;
+    let now = Instant::now();
+    for i in 0..MAX_CANDIDATES {
+        let url = format!("wss://old-{i}.example/");
+        am.cache.candidates.push(url.clone());
+        am.healthy.insert(url.clone(), (1, now));
+        am.cooldown.insert(url, now + HEALTH_INTERVAL);
+        f.monitor(2, &format!("wss://fresh-{i}.example/"));
+    }
+    let active = am.active_urls();
+    am.discover().await;
+    assert_eq!(am.cache.candidates.len(), MAX_CANDIDATES - am.anchors.len());
+    assert!(am.cache.candidates.iter().all(|url| url.contains("fresh-")));
+    assert!(am.cooldown.is_empty());
+    assert!(am.healthy.keys().all(|url| active.contains(url)));
+    assert_eq!(am.active_urls(), active);
+    // Monitoring outages preserve the bounded cache and live inbox.
+    f.stores[2].lock().unwrap().offline = true;
+    let previous = am.cache.candidates.clone();
+    am.discover().await;
+    assert_eq!(am.cache.candidates, previous);
+    assert_eq!(am.active_urls(), active);
+}
