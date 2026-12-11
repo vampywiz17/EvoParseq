@@ -94,12 +94,20 @@ async fn local(window: &Window, mut failure: impl FnMut() -> Option<&'static str
     // frames go directly to the decoder, without a second event queue.
     let mut tick = tokio::time::interval(Duration::from_millis(50));
     let mut events = std::collections::VecDeque::new();
+    let mut fullscreen = window.native_fullscreen();
     loop {
         tick.tick().await;
         window.events.take_batch(&mut events);
         while let Some(event) = events.pop_front() {
             match event {
-                crate::window::Event::Fullscreen(active) => window.set_fullscreen(active),
+                crate::window::Event::Fullscreen(active) => {
+                    fullscreen = active;
+                    window.set_fullscreen(active);
+                }
+                crate::window::Event::Shortcut(crate::input::Shortcut::Fullscreen) => {
+                    fullscreen = !fullscreen;
+                    window.set_fullscreen(fullscreen);
+                }
                 crate::window::Event::Shortcut(crate::input::Shortcut::Disconnect) => return Ok(()),
                 _ => {}
             }
@@ -163,7 +171,10 @@ mod tests {
         let lifecycle = create_window().unwrap();
         let window = &lifecycle.0;
         assert!(!window.remote_controls.load(Ordering::Acquire));
-        window.events.push(crate::window::Event::Fullscreen(true));
+        window.events.push(crate::window::Event::Fullscreen(false));
+        window.events.push(crate::window::Event::Shortcut(
+            crate::input::Shortcut::Fullscreen,
+        ));
         window.events.push(crate::window::Event::Shortcut(
             crate::input::Shortcut::Disconnect,
         ));
