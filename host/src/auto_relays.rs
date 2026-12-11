@@ -1104,10 +1104,14 @@ impl AutoMailbox {
         if self.peer_observed
             && self
                 .mailbox
-                .live
+                .relay_indices
                 .iter()
-                .zip(&self.mailbox.peer_subscriptions)
-                .any(|(live, subscribed)| *live && *subscribed)
+                .enumerate()
+                .any(|(slot, index)| {
+                    self.mailbox.live[slot]
+                        && self.mailbox.peer_subscriptions[slot]
+                        && self.anchors.contains(&self.urls[*index])
+                })
         {
             if let Some(event) = &self.cache.peer {
                 let urls = policy::inbox_list(event, self.mailbox.peer, unix_seconds()?)?;

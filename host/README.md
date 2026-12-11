@@ -252,8 +252,10 @@ Mailbox teardown cancels them. A late ACK for an older event cannot validate a
 new event. Signed peer-list queries and the primary publication ACK reuse the
 inbox WebSockets. Each automatic inbox also keeps a standard NIP-65 subscription
 for the pinned peer. After a valid signed list has actually been observed in this
-process, subsequent signals reuse it while an inbox/list subscription remains
-live. Already readable updates are drained before sending; newer observed signed
+process, subsequent signals reuse it while an inbox/list subscription on a shared
+bootstrap remains live. Non-anchor-only inboxes still query the anchors explicitly:
+their own unrelated relays cannot be assumed to receive the peer's future lists.
+Already readable updates are drained before sending; newer observed signed
 empty lists revoke the cache. A disk cache alone does not enable this fast path.
 Missing or closed list subscriptions retain explicit signed-query fallback.
 This removes a fresh list query from every Connect/Offer/Answer/candidate message.

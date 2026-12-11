@@ -85,7 +85,8 @@ budget. The normal fast path adds no handshake round trip.
 The optional probe runs in the bounded publication task set, so its slow ACK
 cannot hold up an offer already in flight. Standard persistent NIP-65 subscriptions
 provide signed peer-list updates; an actually observed valid list is reused for
-the following signals. Newer observed empty lists revoke it. Missing/closed
+the following signals while a shared bootstrap subscription remains live.
+Non-anchor-only inboxes retain explicit discovery. Newer observed empty lists revoke it. Missing/closed
 subscriptions use signed-query fallback, and cached disk data alone does not
 enable reuse. Non-overlapping recipient relays can reuse one publication socket
 instead of opening TCP/TLS for every message; destination/age checks and exact

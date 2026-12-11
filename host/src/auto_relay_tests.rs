@@ -21,6 +21,27 @@ struct Store {
     deny_peer_lists: bool,
 }
 #[tokio::test]
+async fn non_anchor_only_inbox_refreshes_a_peer_list_after_remote_pool_rotation() {
+    let f = Fixture::new(4).await;
+    let a = Keys::generate();
+    let b = Keys::generate();
+    let mut am = f.inbox(a, b.public_key(), "no-anchor").await;
+    am.measure(vec![f.urls[3].clone()]).await;
+    am.healthy.retain(|url, _| url == &f.urls[3]);
+    am.replace().await.unwrap();
+    assert_eq!(am.active_urls(), [f.urls[3].clone()]);
+    let now = unix_seconds().unwrap();
+    am.cache.peer = Some(policy::announce(&b, &[f.urls[2].clone()], now + 5).unwrap());
+    am.peer_observed = true;
+    let updated = policy::announce(&b, &[f.urls[0].clone()], now + 6).unwrap();
+    for url in &f.urls[..2] {
+        publish(&f.network, url, &updated).await.unwrap();
+    }
+    assert_eq!(am.destinations().await.unwrap(), [f.urls[0].clone()]);
+    assert_eq!(am.cache.peer.as_ref().unwrap().id, updated.id);
+}
+
+#[tokio::test]
 async fn automatic_relay_tls_socket_has_nodelay_before_protocol_io() {
     let f = Fixture::new(3).await;
     let socket = f.network.open(&f.urls[0]).await.unwrap();
