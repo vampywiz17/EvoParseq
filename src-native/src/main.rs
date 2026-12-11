@@ -7,7 +7,6 @@ use {rcgen as _, rustls as _, tokio_rustls as _};
 const APP_TITLE: &str = "EvoParseq";
 mod about;
 pub mod app_style;
-pub use evoparseq_host_interop::display_text;
 mod attempt;
 #[cfg(windows)]
 mod audio_endpoint_windows;

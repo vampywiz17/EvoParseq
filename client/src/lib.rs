@@ -9,8 +9,6 @@ pub mod branding;
 pub mod codec_initialization;
 #[path = "../../src-native/src/presentation_settings.rs"]
 pub mod connection_settings;
-#[path = "../../src-native/crates/host-interop/src/display_text.rs"]
-pub mod display_text;
 #[path = "../../src-native/src/event_log.rs"]
 pub mod event_log;
 #[path = "../../src-native/src/frame_timing.rs"]

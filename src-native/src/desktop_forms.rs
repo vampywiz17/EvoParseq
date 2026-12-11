@@ -116,8 +116,8 @@ pub const VIDEO_FORMAT:SettingRow=SettingRow{tab:1,group:0,label:"Video format",
 pub const MIRROR_DISPLAY: SettingRow = SettingRow {
     tab: 1,
     group: 0,
-    label: crate::display_text::MIRROR_LABEL,
-    help: crate::display_text::MIRROR_HELP,
+    label: super::display_text::MIRROR_LABEL,
+    help: super::display_text::MIRROR_HELP,
     y: 1034,
     help_height: 48,
     field_height: 32,
@@ -127,8 +127,8 @@ pub const MIRROR_DISPLAY: SettingRow = SettingRow {
 pub const VIRTUAL_DISPLAY_COUNT: SettingRow = SettingRow {
     tab: 1,
     group: 0,
-    label: crate::display_text::DISPLAY_COUNT_LABEL,
-    help: crate::display_text::DISPLAY_COUNT_HELP,
+    label: super::display_text::DISPLAY_COUNT_LABEL,
+    help: super::display_text::DISPLAY_COUNT_HELP,
     y: 1130,
     help_height: 48,
     field_height: 32,
@@ -145,7 +145,7 @@ pub const VIRTUAL_DISPLAY_RESOLUTIONS: [SettingRow; 4] = [
 const fn virtual_display_resolution(label: &'static str, y: i32) -> SettingRow {
     SettingRow {
         label,
-        help: crate::display_text::RESOLUTION_HELP,
+        help: super::display_text::RESOLUTION_HELP,
         y,
         ..VIRTUAL_DISPLAY_COUNT
     }

@@ -138,5 +138,7 @@ pub mod session {
     }
 }
 
+#[path = "../crates/host-interop/src/display_text.rs"]
+pub mod display_text;
 #[path = "desktop_forms.rs"]
 pub mod forms;
