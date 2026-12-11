@@ -64,8 +64,13 @@ not establish packet loss or available path capacity. Bitrate commands execute
 on the capture thread through documented ICodecAPI; an unsupported dynamic
 bitrate change fails explicitly. Pacing permits at most 20 ms of accumulated
 credit (or one packet at low rates), accommodating coarse Windows timers.
+ACKs are emitted after 32 new datagrams or 10 ms, whichever occurs first;
+packets never covered by an ACK report retain unknown delivery status. History
+grows on demand up to 32768 records (768 KiB on 64-bit targets).
 Frame assembly deadlines account for serialization and RTT; frames that cannot
-fit within one second fail explicitly. The adaptive-feedback capability is
+fit within one second at the operator cap fail explicitly. An already-encoded
+frame that no longer fits after adaptive backoff is dropped and requests an IDR
+at the updated encoder rate, without ending the session. The adaptive-feedback capability is
 mandatory, so older receivers reject it instead of misreading the wire format.
 Recovery uses authenticated IDR requests and suppresses dependent frames until
 an IDR is accepted by the decoder. Selective video retransmission and FEC remain

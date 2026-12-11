@@ -4,6 +4,33 @@ use crate::protocol::newer;
 use anyhow::{ensure, Result};
 use std::collections::BTreeMap;
 
+/// Bound ACK delay by time and half the bitmap's span, including on coarse
+/// Windows timers. High-rate delivered packets must still appear in a report.
+#[derive(Default)]
+pub struct AckCadence {
+    packets: u8,
+    due: Option<u64>,
+}
+impl AckCadence {
+    pub fn packet(&mut self, now: u64) {
+        self.packets = self.packets.saturating_add(1);
+        if self.packets >= 32 {
+            self.force(now);
+        } else if self.due.is_none() {
+            self.due = Some(now.saturating_add(10_000));
+        }
+    }
+    pub fn force(&mut self, now: u64) {
+        self.due = Some(now);
+    }
+    pub fn due(&self) -> Option<u64> {
+        self.due
+    }
+    pub fn sent(&mut self) {
+        *self = Self::default();
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Ack {
     pub newest: Option<u32>,
@@ -195,6 +222,26 @@ impl Pacer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn ack_cadence_bounds_both_idle_delay_and_high_rate_bitmap_coverage() {
+        let mut cadence = AckCadence::default();
+        assert_eq!(cadence.due(), None);
+        for now in 0..31 {
+            cadence.packet(now);
+            assert_eq!(cadence.due(), Some(10_000));
+        }
+        cadence.packet(31);
+        assert_eq!(cadence.due(), Some(31));
+        cadence.sent();
+        assert_eq!(cadence.due(), None);
+        cadence.packet(20_000);
+        assert_eq!(cadence.due(), Some(30_000));
+        cadence.force(20_001);
+        assert_eq!(cadence.due(), Some(20_001));
+        cadence.sent();
+        cadence.packet(u64::MAX);
+        assert_eq!(cadence.due(), Some(u64::MAX));
+    }
     #[test]
     fn ack_handles_reordering_gaps_duplicates_and_sequence_wrap() {
         let mut ack = Ack::default();

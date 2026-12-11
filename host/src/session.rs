@@ -4,10 +4,10 @@
 mod tests;
 use crate::{
     config::{Settings, Video},
-    congestion::{frame_budget_10ms, Controller, Feedback},
+    congestion::{adaptive_frame_budget, Controller, Feedback},
     media::Worker,
     protocol::{Assembly, Channel, Header, MAX_FRAME},
-    recovery::{Ack, Pacer},
+    recovery::{Ack, AckCadence, Pacer},
     route::{Attempt, Failure, Plan},
     signaling::{session_id, Body, Mailbox, Signal},
     transport::{Endpoint, Turn, Unreachable},
@@ -260,7 +260,9 @@ async fn send_worker(
                 if keyframe {need_idr=false;}
                 let parts=bytes.len().div_ceil(payload_limit);ensure!(bytes.len()<=MAX_FRAME && parts<=crate::protocol::MAX_PARTS,"encoded frame exceeds negotiated fragment budget");
                 let timestamp_us=start.elapsed().as_micros().min(u64::MAX as u128) as u64;
-                let budget_10ms=frame_budget_10ms(bytes.len(),payload_limit,controller.wire_budget(),controller.rtt_us().unwrap_or(50_000))?;
+                let Some(budget_10ms)=adaptive_frame_budget(bytes.len(),payload_limit,controller.wire_budget(),u64::from(video.bitrate)*12/10,controller.rtt_us().unwrap_or(50_000))? else {
+                    need_idr=true;worker.force.store(true,Ordering::Relaxed);continue;
+                };
                 pending=Some(Sending {bytes,header:Header {channel:Channel::Video,keyframe,sequence,frame,part:0,parts:parts as u16,timestamp_us,generation:0,budget_10ms},offset:0});
                 wake=Instant::now();
                 frame=frame.wrapping_add(1);
@@ -319,11 +321,12 @@ async fn receive_frames(
     let mut sequence = 0u32;
     let mut ack = Ack::default();
     let mut newest_at = 0u64;
-    let mut ack_due = None;
+    let mut cadence = AckCadence::default();
     let mut want_idr = false;
     let mut last_request = 0u64;
     loop {
-        let next = ack_due
+        let next = cadence
+            .due()
             .into_iter()
             .chain(assembly.next_deadline_us())
             .chain(want_idr.then_some(last_request.saturating_add(100_000)))
@@ -341,7 +344,7 @@ async fn receive_frames(
         let fresh=ack.observe(header.sequence);
         if fresh {
             if ack.newest==Some(header.sequence){newest_at=now;}
-            if ack_due.is_none(){ack_due=Some(now+10_000);}
+            cadence.packet(now);
         }
         if let Some(frame) = assembly.push(
             header,
@@ -351,16 +354,16 @@ async fn receive_frames(
             if !want_idr || header.keyframe {
             let accepted=sink.frame(&frame).await?;
             if accepted && header.keyframe {want_idr=false;}
-            if !accepted || sink.request_idr(){want_idr=true;ack_due=Some(now);}
+            if !accepted || sink.request_idr(){want_idr=true;cadence.force(now);}
             }
         }
-        if assembly.needs_keyframe() && !header.keyframe {want_idr=true;ack_due=Some(now);}
+        if assembly.needs_keyframe() && !header.keyframe {want_idr=true;cadence.force(now);}
         }
         _=tokio::time::sleep_until(tokio::time::Instant::from_std(start+Duration::from_micros(next.unwrap_or(0)))),if next.is_some()=>{
             let now=start.elapsed().as_micros().min(u64::MAX as u128) as u64;
             if assembly.expire(now){want_idr=true;}
             let request=want_idr && (last_request==0 || now.saturating_sub(last_request)>=100_000);
-            if ack_due.is_none() && !request {continue;}
+            if cadence.due().is_none() && !request {continue;}
             Header {
                 channel: Channel::Feedback,
                 keyframe: false,
@@ -377,7 +380,7 @@ async fn receive_frames(
                 .write(&feedback, Some(Duration::from_secs(2)))
                 .await?;
             sequence = sequence.wrapping_add(1);
-            ack_due=None;if request {last_request=now;}
+            cadence.sent();if request {last_request=now;}
         }
         }
     }

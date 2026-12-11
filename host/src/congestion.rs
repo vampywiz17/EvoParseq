@@ -43,6 +43,7 @@ impl Feedback {
 struct Sent {
     sequence: u32,
     at: u64,
+    missing: bool,
 }
 pub struct Controller {
     cap: u32,
@@ -92,11 +93,16 @@ impl Controller {
             self.last_sent.is_none_or(|last| newer(sequence, last)),
             "packet sequence reuse"
         );
-        if self.pending.len() == 512 {
+        // Grow only as needed, up to 768 KiB of records on 64-bit targets.
+        // History eviction is missing telemetry, never congestion evidence.
+        if self.pending.len() == 32768 {
             self.pending.pop_front();
-            self.pressure = true;
         }
-        self.pending.push_back(Sent { sequence, at: now });
+        self.pending.push_back(Sent {
+            sequence,
+            at: now,
+            missing: false,
+        });
         self.last_sent = Some(sequence);
         Ok(())
     }
@@ -112,7 +118,7 @@ impl Controller {
         let mut sample = None;
         let mut delivered = false;
         let mut pressure = false;
-        self.pending.retain(|packet| {
+        self.pending.retain_mut(|packet| {
             if report.ack.contains(packet.sequence) {
                 delivered = true;
                 if packet.sequence == sequence && now >= packet.at {
@@ -130,8 +136,11 @@ impl Controller {
                 && sequence.wrapping_sub(packet.sequence) > 64
                 && now.saturating_sub(packet.at) > self.rtt.saturating_mul(3).max(50_000)
             {
-                pressure = true;
+                pressure |= packet.missing;
                 return false;
+            }
+            if newer(sequence, packet.sequence) && sequence.wrapping_sub(packet.sequence) <= 64 {
+                packet.missing = true;
             }
             true
         });
@@ -208,6 +217,23 @@ pub fn frame_budget_10ms(
         "encoded frame cannot fit the bounded latency budget at this bitrate"
     );
     Ok(budget.div_ceil(10_000) as u8)
+}
+
+/// A frame may predate an asynchronous bitrate reduction. Drop it for recovery
+/// instead of ending the session; fail only on an impossible operator cap.
+pub fn adaptive_frame_budget(
+    bytes: usize,
+    payload: usize,
+    current: u64,
+    cap: u64,
+    rtt: u64,
+) -> Result<Option<u8>> {
+    frame_budget_10ms(bytes, payload, cap, 0)?;
+    ensure!(
+        current >= 100_000 && current <= cap,
+        "invalid adaptive wire rate"
+    );
+    Ok(frame_budget_10ms(bytes, payload, current, rtt).ok())
 }
 
 #[cfg(test)]
@@ -302,9 +328,9 @@ mod tests {
         for seq in 4..530 {
             c.sent(seq, 1000, 22_000_000).unwrap();
         }
-        assert_eq!(c.pending.len(), 512);
+        assert_eq!(c.pending.len(), 526);
         c.feedback(report(529), 23_000_000).unwrap();
-        assert!(c.bitrate() <= before);
+        assert!(c.bitrate() >= before); // packets outside every report are unknown
         assert!(Controller::new(0, 0).is_err());
         assert!(Controller::new(200_000_001, 0).is_err());
     }
@@ -326,6 +352,51 @@ mod tests {
         assert!(c.feedback(report(1), 20_000).is_err());
         c.tick(2_000_000);
         assert_eq!(c.bitrate(), 100_000); // no in-flight data, no idle backoff
+    }
+    #[test]
+    fn ack_window_gaps_and_history_eviction_are_not_fabricated_pressure() {
+        let mut c = Controller::new(200_000_000, 0).unwrap();
+        for sequence in 0..40_000 {
+            c.sent(sequence, 1164, 0).unwrap();
+        }
+        assert_eq!(c.pending.len(), 32768);
+        c.feedback(report(39_999), 200_000).unwrap();
+        assert!(c.bitrate() > 5_000_000);
+        let mut c = Controller::new(20_000_000, 0).unwrap();
+        for sequence in 0..3 {
+            c.sent(sequence, 1000, 0).unwrap();
+        }
+        c.feedback(
+            Feedback {
+                ack: Ack {
+                    newest: Some(2),
+                    previous: 2,
+                },
+                ..report(2)
+            },
+            10_000,
+        )
+        .unwrap();
+        assert!(c.pending.front().unwrap().missing);
+        c.sent(70, 1000, 200_000).unwrap();
+        c.feedback(report(70), 210_000).unwrap();
+        assert!(c.bitrate() < 5_000_000); // earlier report actually omitted packet 1
+    }
+    #[test]
+    fn adaptive_rate_reduction_drops_stale_idr_without_ending_the_session() {
+        assert!(
+            adaptive_frame_budget(200_000, 1068, 1_200_000, 24_000_000, 20_000)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            adaptive_frame_budget(200_000, 1068, 6_000_000, 24_000_000, 20_000)
+                .unwrap()
+                .is_some()
+        );
+        assert!(adaptive_frame_budget(200_000, 1068, 120_000, 120_000, 0).is_err());
+        assert!(adaptive_frame_budget(100, 1068, 0, 24_000_000, 0).is_err());
+        assert!(adaptive_frame_budget(100, 1068, 25_000_000, 24_000_000, 0).is_err());
     }
     #[test]
     fn frame_deadlines_cover_serialization_and_reject_impossible_latency() {
