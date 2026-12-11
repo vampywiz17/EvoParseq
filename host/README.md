@@ -1,0 +1,160 @@
+# Experimental EvoParseq Windows host
+
+Initial, video-only host bring-up on `codex/experimental-windows-host`. This is
+not a ready replacement for Parsec/Phaze and is not exposed as a working option
+in the existing EvoParseq GUI. The existing clients and their transport policy
+are unchanged. A separate diagnostic receiver records compressed H.264; it
+does not yet present video or forward input/audio.
+
+## Runtime and graphics
+
+An independent Rust executable, with no GUI toolkit, browser, Parsec/Phaze
+account, full lowlat host/SDK, audio stack, decoder or RTP/SCTP engine. Tokio
+uses its single-thread runtime. A single capture worker owns COM and graphics
+resources; a one-slot compressed-frame handoff bounds capture/network backlog.
+The Media Foundation allocator has a fixed two-sample texture pool. No service,
+driver, administrator permission or public signaling listener is installed.
+
+DXGI Desktop Duplication supplies the first output of the primary adapter.
+D3D11 video processing converts/scales BGRA to studio-range BT.709 NV12, then
+passes allocator-managed GPU samples to an asynchronous hardware-enumerated
+Media Foundation H.264 encoder. Low-latency, CBR and zero B-frame properties
+must be accepted. A rejected encoder is shut down before trying another;
+there is no software encoding fallback. Format conversion/output texture writes
+are necessary, so this is **GPU-resident processing**, not Zero copy mode.
+Only compressed H.264 is copied into CPU memory. Property acceptance and hardware
+enumeration are not measurements of latency or proof of internal driver work.
+
+Current defaults: 1920x1080, 60 FPS maximum, 20 Mbit/s H.264 High, 8-bit 4:2:0.
+Desktop changes drive capture; unchanged frames are not duplicated. Rotated
+outputs, HDR, display hotplug recovery, pointer composition and multiple outputs
+are not implemented. Unsupported resources/configurations fail explicitly.
+Driver behavior and live encoding still require validation on physical GPUs.
+
+## Own application protocol, standard security/connectivity
+
+The application protocol is **EvoParseq v1** (`EVPQ`), not wire-compatible with
+BUD or Phaze. These projects inform the design, rather than define its wire
+contract: independent channels, selective acknowledgments, bounded recovery
+windows, explicit frame generations and avoiding indefinite video retransmission.
+See [the project's provenance record](../docs/NATIVE_REFERENCES.md).
+
+The current live video path fragments complete Annex B H.264 access units into
+at most 1100-byte application datagrams inside DTLS. Its 32-byte header contains
+major version, channel, flags, packet/frame indices, fragment indices, sender
+monotonic timestamp and encoder generation. Reassembly retains one incomplete
+access unit, has byte/fragment/time limits, rejects conflicting duplicates and
+requests a new IDR after missing reference video. Timestamp differences between
+different machines are not reported as one-way latency.
+
+Capability messages use length-delimited TLVs: codec lists, independently
+identified optional/required features and a negotiated datagram cap. Unknown
+optional TLVs/codecs/features can coexist with an older peer; an unknown mandatory
+TLV/feature or incompatible major version fails closed. Minor versions are
+additive. Identifiers are never reused for a different meaning. H.264 is the
+only advertised codec. HEVC and Subframe HEVC are separate capabilities and are
+**not implemented or advertised**. Adding a codec requires its actual backend,
+profile/format negotiation and receiver support; this is not runtime code loading.
+
+The ACK/reliable-window primitives are offline-tested groundwork, not yet wired
+into live media. Current recovery uses authenticated IDR requests. Video pacing
+uses the operator's configured bitrate with a bounded encapsulation allowance;
+adaptive congestion control, bandwidth estimation, deadline-aware selective
+video retransmission, FEC and end-to-end latency/quality comparisons are still
+required. No claim of outperforming lowlat/BUD/Phaze is made. Until that work and
+live validation are complete, keep this prototype to controlled test networks.
+
+ICE, STUN, TURN and DTLS use the existing reviewed standards implementations;
+no changes are made to those vendored engines. Nostr NIP-59/NIP-44 envelopes
+carry only encrypted signaling between manually paired public keys. Both
+endpoints verify DTLS certificates against the authenticated signaling
+fingerprints and require Extended Master Secret. Nostr identity keys are stored
+with CurrentUser DPAPI, never as plaintext configuration. Expiring session IDs,
+bounded messages and replay suppression are enforced locally: relay retention
+or NIP-40 deletion is not trusted as an authorization control. Nostr does not
+offer signaling forward secrecy or conceal a client's IP from its relays.
+
+Automatic initial routing attempts direct ICE, then Cloudflare TURN over UDP,
+TCP and TLS. Each retry has fresh credentials/certificate/session ID. Only ICE
+reachability failures permit a retry; authentication/protocol failures and an
+established-session failure do not silently select another route. Route output
+comes from the selected ICE pair, only after authenticated DTLS succeeds.
+The attempt's sole TURN URL determines its relay carrier. Live Cloudflare
+UDP/TCP/TLS validation for this new host remains outstanding; the existing
+Phaze client's successful TURN test does not validate this new protocol.
+
+## Build and deliberate diagnostics
+
+```powershell
+cargo build --locked --release --manifest-path host/Cargo.toml
+cargo test --locked --manifest-path host/Cargo.toml
+cargo clippy --locked --manifest-path host/Cargo.toml --all-targets --no-deps -- -D warnings
+```
+
+The binary is `host/target/x86_64-pc-windows-msvc/release/evoparseq-host.exe`
+when using the repository's Windows target configuration. It is not bundled into
+the existing client releases.
+
+```powershell
+# Run independently on both test endpoints; exchange only the printed PUBLIC key.
+evoparseq-host init identity.dpapi
+
+# Explicit local desktop recording; never overwrites an existing file.
+evoparseq-host capture diagnostic.h264 120
+
+# Fill in peer public key, protected identity path and reviewed WSS relay URLs.
+evoparseq-host serve host-settings.json
+
+# On the paired diagnostic receiver, use its own identity and the host's public key.
+evoparseq-host receive host-settings.json received.h264
+```
+
+Settings (no secrets):
+
+```json
+{
+  "identity": "identity.dpapi",
+  "peer": "REPLACE_WITH_PAIRED_PEER_HEX_PUBLIC_KEY",
+  "relays": ["wss://relay-one.example", "wss://relay-two.example"],
+  "video": {"width": 1920, "height": 1080, "fps": 60, "bitrate": 20000000},
+  "route": "automatic"
+}
+```
+
+Configure two to four independent, reviewed relays permitting NIP-59 gift wraps;
+at least one must be reachable. Public relay availability, retention and free
+usage are not guaranteed. No production relay list is silently selected. Host
+settings cap the resolution/FPS/bitrate a paired receiver may request. `direct`
+and `relay` are explicit test modes. Host signaling currently has a 30-second
+idle/request deadline; launch both diagnostic endpoints within that interval.
+
+For TURN tests, provision **short-lived Cloudflare TURN username/password** using
+Cloudflare's documented credential-generation API. Supply them only to the host
+process as `EVOPARSEQ_CF_TURN_USERNAME`, `EVOPARSEQ_CF_TURN_PASSWORD` and the Unix
+expiry `EVOPARSEQ_CF_TURN_EXPIRES`. These are environment inputs, not command-line
+arguments or configuration-file fields. Never use a persistent Cloudflare API
+token as a TURN password. The host sends temporary TURN credentials only inside
+the paired peer's encrypted signaling envelope. No long-term Cloudflare token,
+credential-generation backend or credential renewal is embedded in this stage.
+Do not put real identities, credentials, recordings or profiles into tests/CI.
+
+## Validation and release boundary
+
+Offline tests cover wire limits, reordering/duplicates, missing frame recovery,
+sequence wrapping, selective ACKs, reliable byte/count/deadline limits, RTT sample
+eligibility, pacing, additive negotiation, paired Nostr encryption, DPAPI and a
+real local ICE/DTLS exchange. These do not establish live hardware encoding,
+public relay availability, Internet routing or input-to-photon performance.
+The Sonar new-code coverage gate stays at 80%; actual host execution must be
+included in CI, with no production-source exclusions. This branch remains a
+draft while required checks, coverage and physical-GPU/live-route tests remain.
+
+Supported interface references checked during implementation:
+
+- [DXGI Desktop Duplication](https://learn.microsoft.com/en-us/windows/win32/direct3ddxgi/desktop-dup-api)
+- [Hardware MFT enumeration and ownership](https://learn.microsoft.com/en-us/windows/win32/api/mfapi/nf-mfapi-mftenumex)
+- [Asynchronous MFT events and shutdown](https://learn.microsoft.com/en-us/windows/win32/medfound/asynchronous-mfts)
+- [D3D11-aware MFT device-manager contract](https://learn.microsoft.com/en-us/windows/win32/medfound/mf-sa-d3d11-aware)
+- [NIP-44 limitations](https://github.com/nostr-protocol/nips/blob/master/44.md) and [NIP-59](https://github.com/nostr-protocol/nips/blob/master/59.md)
+- [Cloudflare TURN carriers](https://developers.cloudflare.com/realtime/turn/) and [temporary credentials](https://developers.cloudflare.com/realtime/turn/generate-credentials/)
+- [ICE RFC 8445](https://www.rfc-editor.org/rfc/rfc8445), [TURN RFC 8656](https://www.rfc-editor.org/rfc/rfc8656), [DTLS RFC 6347](https://www.rfc-editor.org/rfc/rfc6347)

@@ -1,0 +1,592 @@
+//! Windows capture/encode bring-up. GPU BGRA -> NV12 conversion is intentional;
+//! this is GPU-resident processing, not the application's Zero copy mode.
+//! Only compressed H.264 bytes are copied into CPU memory.
+use crate::config::Video;
+use anyhow::{anyhow, bail, ensure, Context, Result};
+use std::{
+    mem::ManuallyDrop,
+    sync::{Arc, Condvar, Mutex},
+    time::{Duration, Instant},
+};
+use windows::{
+    core::{implement, Interface, GUID},
+    Win32::{
+        Foundation::{HMODULE, RECT, VARIANT_TRUE},
+        Graphics::{
+            Direct3D::*,
+            Direct3D10::ID3D10Multithread,
+            Direct3D11::*,
+            Dxgi::{Common::*, *},
+        },
+        Media::MediaFoundation::*,
+        System::{Com::*, Variant::*},
+    },
+};
+
+struct Runtime;
+impl Runtime {
+    unsafe fn start() -> Result<Self> {
+        CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
+        if let Err(error) = MFStartup(MF_VERSION, MFSTARTUP_FULL) {
+            CoUninitialize();
+            return Err(error.into());
+        }
+        Ok(Self)
+    }
+}
+impl Drop for Runtime {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = MFShutdown();
+            CoUninitialize();
+        }
+    }
+}
+
+struct Activations {
+    list: *mut Option<IMFActivate>,
+    count: u32,
+}
+impl Drop for Activations {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.list.is_null() {
+                for index in 0..self.count {
+                    std::ptr::drop_in_place(self.list.add(index as usize));
+                }
+                CoTaskMemFree(Some(self.list.cast()));
+            }
+        }
+    }
+}
+
+/// A pending async MFT event is completed without a polling timer or extra thread.
+type EventSlot = Arc<(Mutex<Option<windows::core::Result<u32>>>, Condvar)>;
+#[implement(IMFAsyncCallback)]
+struct EventCallback {
+    generator: IMFMediaEventGenerator,
+    slot: EventSlot,
+}
+impl IMFAsyncCallback_Impl for EventCallback_Impl {
+    fn GetParameters(&self, _: *mut u32, _: *mut u32) -> windows::core::Result<()> {
+        Err(windows::core::Error::from_hresult(
+            windows::Win32::Foundation::E_NOTIMPL,
+        ))
+    }
+    fn Invoke(&self, result: windows::core::Ref<'_, IMFAsyncResult>) -> windows::core::Result<()> {
+        let value = unsafe {
+            self.generator
+                .EndGetEvent(result.as_ref())
+                .and_then(|event| {
+                    event.GetStatus()?.ok()?;
+                    event.GetType()
+                })
+        };
+        let (lock, wake) = &*self.slot;
+        if let Ok(mut slot) = lock.lock() {
+            *slot = Some(value);
+            wake.notify_one();
+        }
+        Ok(())
+    }
+}
+
+unsafe fn uint(value: u32) -> VARIANT {
+    VARIANT {
+        Anonymous: VARIANT_0 {
+            Anonymous: ManuallyDrop::new(VARIANT_0_0 {
+                vt: VT_UI4,
+                Anonymous: VARIANT_0_0_0 { ulVal: value },
+                ..Default::default()
+            }),
+        },
+    }
+}
+unsafe fn boolean(value: bool) -> VARIANT {
+    VARIANT {
+        Anonymous: VARIANT_0 {
+            Anonymous: ManuallyDrop::new(VARIANT_0_0 {
+                vt: VT_BOOL,
+                Anonymous: VARIANT_0_0_0 {
+                    boolVal: if value {
+                        VARIANT_TRUE
+                    } else {
+                        Default::default()
+                    },
+                },
+                ..Default::default()
+            }),
+        },
+    }
+}
+
+unsafe fn media_type(video: Video, subtype: &GUID) -> Result<IMFMediaType> {
+    let t = MFCreateMediaType()?;
+    t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+    t.SetGUID(&MF_MT_SUBTYPE, subtype)?;
+    t.SetUINT64(
+        &MF_MT_FRAME_SIZE,
+        (u64::from(video.width) << 32) | u64::from(video.height),
+    )?;
+    t.SetUINT64(&MF_MT_FRAME_RATE, (u64::from(video.fps) << 32) | 1)?;
+    t.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, (1u64 << 32) | 1)?;
+    t.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
+    t.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32)?;
+    t.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32)?;
+    t.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32)?;
+    t.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32)?;
+    Ok(t)
+}
+
+struct Encoder {
+    transform: IMFTransform,
+    activation: IMFActivate,
+    input: u32,
+    output: u32,
+    callback: IMFAsyncCallback,
+    slot: EventSlot,
+    armed: bool,
+}
+impl Drop for Encoder {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.transform.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+            let _ = self.activation.ShutdownObject();
+        }
+    }
+}
+impl Encoder {
+    unsafe fn create(video: Video, manager: &IMFDXGIDeviceManager) -> Result<Self> {
+        let input = MFT_REGISTER_TYPE_INFO {
+            guidMajorType: MFMediaType_Video,
+            guidSubtype: MFVideoFormat_NV12,
+        };
+        let output = MFT_REGISTER_TYPE_INFO {
+            guidMajorType: MFMediaType_Video,
+            guidSubtype: MFVideoFormat_H264,
+        };
+        let mut list = Activations {
+            list: std::ptr::null_mut(),
+            count: 0,
+        };
+        MFTEnumEx(
+            MFT_CATEGORY_VIDEO_ENCODER,
+            MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER,
+            Some(&input),
+            Some(&output),
+            &mut list.list,
+            &mut list.count,
+        )?;
+        if !list.list.is_null() {
+            for index in 0..list.count {
+                if let Some(activation) = &*list.list.add(index as usize) {
+                    match Self::activate(activation, video, manager) {
+                        Ok(encoder) => return Ok(encoder),
+                        Err(_) => {
+                            let _ = activation.ShutdownObject();
+                        }
+                    }
+                }
+            }
+        }
+        bail!("no hardware H.264 MFT accepted D3D11 NV12, low latency and zero B-frames; software fallback is disabled")
+    }
+    unsafe fn activate(
+        activation: &IMFActivate,
+        video: Video,
+        manager: &IMFDXGIDeviceManager,
+    ) -> Result<Self> {
+        let transform: IMFTransform = activation.ActivateObject()?;
+        let attrs = transform.GetAttributes()?;
+        ensure!(
+            attrs.GetUINT32(&MF_SA_D3D11_AWARE)? != 0,
+            "encoder is not D3D11 aware"
+        );
+        ensure!(
+            attrs.GetUINT32(&MF_TRANSFORM_ASYNC)? != 0,
+            "hardware encoder is not asynchronous"
+        );
+        attrs.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1)?;
+        attrs.SetUINT32(&MF_LOW_LATENCY, 1)?;
+        transform.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, manager.as_raw() as usize)?;
+        let codec: ICodecAPI = transform.cast()?;
+        codec.SetValue(&CODECAPI_AVLowLatencyMode, &boolean(true))?;
+        codec.SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &uint(0))?;
+        codec.SetValue(
+            &CODECAPI_AVEncCommonRateControlMode,
+            &uint(eAVEncCommonRateControlMode_CBR.0 as u32),
+        )?;
+        codec.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &uint(video.bitrate))?;
+        let mut input_id = [0];
+        let mut output_id = [0];
+        match transform.GetStreamIDs(&mut input_id, &mut output_id) {
+            Ok(()) => {}
+            Err(error) if error.code() == windows::Win32::Foundation::E_NOTIMPL => {}
+            Err(error) => return Err(error.into()),
+        }
+        let output = media_type(video, &MFVideoFormat_H264)?;
+        output.SetUINT32(&MF_MT_AVG_BITRATE, video.bitrate)?;
+        output.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High.0 as u32)?;
+        transform.SetOutputType(output_id[0], &output, 0)?;
+        transform.SetInputType(input_id[0], &media_type(video, &MFVideoFormat_NV12)?, 0)?;
+        let slot = Arc::new((Mutex::new(None), Condvar::new()));
+        let generator: IMFMediaEventGenerator = transform.cast()?;
+        let callback = EventCallback {
+            generator,
+            slot: slot.clone(),
+        }
+        .into();
+        let encoder = Self {
+            transform,
+            activation: activation.clone(),
+            input: input_id[0],
+            output: output_id[0],
+            callback,
+            slot,
+            armed: false,
+        };
+        encoder
+            .transform
+            .ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
+        encoder
+            .transform
+            .ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
+        Ok(encoder)
+    }
+    unsafe fn event(&mut self) -> Result<u32> {
+        if !self.armed {
+            self.transform
+                .cast::<IMFMediaEventGenerator>()?
+                .BeginGetEvent(&self.callback, None)?;
+            self.armed = true;
+        }
+        let (lock, wake) = &*self.slot;
+        let slot = lock
+            .lock()
+            .map_err(|_| anyhow!("encoder event lock poisoned"))?;
+        let (mut slot, timeout) = wake
+            .wait_timeout_while(slot, Duration::from_secs(2), |s| s.is_none())
+            .map_err(|_| anyhow!("encoder event lock poisoned"))?;
+        ensure!(!timeout.timed_out(), "encoder event deadline expired");
+        self.armed = false;
+        Ok(slot
+            .take()
+            .ok_or_else(|| anyhow!("encoder event missing"))??)
+    }
+    unsafe fn output(&self) -> Result<Vec<u8>> {
+        let info = self.transform.GetOutputStreamInfo(self.output)?;
+        let sample = if info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32 == 0 {
+            let sample = MFCreateSample()?;
+            sample.AddBuffer(&MFCreateMemoryBuffer(info.cbSize.max(1))?)?;
+            Some(sample)
+        } else {
+            None
+        };
+        let mut output = [MFT_OUTPUT_DATA_BUFFER {
+            dwStreamID: self.output,
+            pSample: ManuallyDrop::new(sample),
+            ..Default::default()
+        }];
+        let result = self.transform.ProcessOutput(0, &mut output, &mut 0);
+        // MFT_OUTPUT_DATA_BUFFER holds COM pointers in ManuallyDrop fields.
+        let sample = ManuallyDrop::take(&mut output[0].pSample);
+        drop(ManuallyDrop::take(&mut output[0].pEvents));
+        result?;
+        let sample = sample.ok_or_else(|| anyhow!("encoder returned no sample"))?;
+        let buffer = sample.ConvertToContiguousBuffer()?;
+        let mut bytes = std::ptr::null_mut();
+        let mut length = 0;
+        buffer.Lock(&mut bytes, None, Some(&mut length))?;
+        let encoded = std::slice::from_raw_parts(bytes, length as usize).to_vec();
+        buffer.Unlock()?;
+        ensure!(
+            !encoded.is_empty() && encoded.len() <= crate::protocol::MAX_FRAME,
+            "invalid encoded access unit size"
+        );
+        Ok(encoded)
+    }
+}
+
+struct Acquired<'a>(&'a IDXGIOutputDuplication);
+impl Drop for Acquired<'_> {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.0.ReleaseFrame();
+        }
+    }
+}
+
+/// All COM and GPU ownership stays on the creating thread; no unsafe Send impl.
+pub struct Capture {
+    encoder: Encoder,
+    duplication: IDXGIOutputDuplication,
+    video_device: ID3D11VideoDevice,
+    context: ID3D11VideoContext1,
+    enumerator: ID3D11VideoProcessorEnumerator,
+    processor: ID3D11VideoProcessor,
+    allocator: IMFVideoSampleAllocatorEx,
+    video: Video,
+    frames: u64,
+    started: Instant,
+    next_frame: Instant,
+    input_ready: bool,
+    // Keep manager/device alive until encoder and allocator are released.
+    _manager: IMFDXGIDeviceManager,
+    _device: ID3D11Device,
+    _runtime: Runtime,
+}
+impl Capture {
+    pub fn open(video: Video) -> Result<Self> {
+        let video = video.validate()?;
+        unsafe {
+            let runtime = Runtime::start()?;
+            let factory: IDXGIFactory1 = CreateDXGIFactory1()?;
+            let adapter = factory.EnumAdapters1(0)?;
+            let output: IDXGIOutput1 = adapter.EnumOutputs(0)?.cast()?;
+            let output_desc = output.GetDesc()?;
+            let rect = output_desc.DesktopCoordinates;
+            ensure!(
+                output_desc.Rotation == DXGI_MODE_ROTATION_IDENTITY,
+                "rotated displays are not implemented"
+            );
+            let mut device = None;
+            let mut context = None;
+            D3D11CreateDevice(
+                &adapter,
+                D3D_DRIVER_TYPE_UNKNOWN,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                Some(&[D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0]),
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                Some(&mut context),
+            )?;
+            let device = device.context("D3D11 device missing")?;
+            let context: ID3D11DeviceContext = context.context("D3D11 context missing")?;
+            let _ = context
+                .cast::<ID3D10Multithread>()?
+                .SetMultithreadProtected(true);
+            let duplication = output.DuplicateOutput(&device)?;
+            let mut token = 0;
+            let mut manager = None;
+            MFCreateDXGIDeviceManager(&mut token, &mut manager)?;
+            let manager = manager.context("DXGI manager missing")?;
+            manager.ResetDevice(&device, token)?;
+            let video_device: ID3D11VideoDevice = device.cast()?;
+            let desc = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
+                InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+                InputFrameRate: DXGI_RATIONAL {
+                    Numerator: video.fps,
+                    Denominator: 1,
+                },
+                InputWidth: (rect.right - rect.left) as u32,
+                InputHeight: (rect.bottom - rect.top) as u32,
+                OutputFrameRate: DXGI_RATIONAL {
+                    Numerator: video.fps,
+                    Denominator: 1,
+                },
+                OutputWidth: video.width,
+                OutputHeight: video.height,
+                Usage: D3D11_VIDEO_USAGE_OPTIMAL_SPEED,
+            };
+            let enumerator = video_device.CreateVideoProcessorEnumerator(&desc)?;
+            ensure!(
+                enumerator.CheckVideoProcessorFormat(DXGI_FORMAT_B8G8R8A8_UNORM)?
+                    & D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_INPUT.0 as u32
+                    != 0,
+                "BGRA video input unsupported"
+            );
+            ensure!(
+                enumerator.CheckVideoProcessorFormat(DXGI_FORMAT_NV12)?
+                    & D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_OUTPUT.0 as u32
+                    != 0,
+                "NV12 video output unsupported"
+            );
+            let processor = video_device.CreateVideoProcessor(&enumerator, 0)?;
+            let video_context: ID3D11VideoContext1 = context.cast()?;
+            video_context.VideoProcessorSetStreamFrameFormat(
+                &processor,
+                0,
+                D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+            );
+            video_context.VideoProcessorSetStreamAutoProcessingMode(&processor, 0, false);
+            video_context.VideoProcessorSetStreamColorSpace1(
+                &processor,
+                0,
+                DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
+            );
+            video_context.VideoProcessorSetOutputColorSpace1(
+                &processor,
+                DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
+            );
+            let target = RECT {
+                left: 0,
+                top: 0,
+                right: video.width as i32,
+                bottom: video.height as i32,
+            };
+            video_context.VideoProcessorSetStreamDestRect(&processor, 0, true, Some(&target));
+            video_context.VideoProcessorSetOutputTargetRect(&processor, true, Some(&target));
+            let allocator: IMFVideoSampleAllocatorEx = {
+                let mut raw = std::ptr::null_mut();
+                MFCreateVideoSampleAllocatorEx(&IMFVideoSampleAllocatorEx::IID, &mut raw)?;
+                IMFVideoSampleAllocatorEx::from_raw(raw)
+            };
+            allocator.SetDirectXManager(&manager)?;
+            // A fixed two-sample pool is recycled only when the encoder releases
+            // its references. No overwrite of in-flight encoder textures.
+            let mut attributes = None;
+            MFCreateAttributes(&mut attributes, 1)?;
+            let attributes = attributes.context("allocator attributes missing")?;
+            attributes.SetUINT32(&MF_SA_D3D11_BINDFLAGS, D3D11_BIND_RENDER_TARGET.0 as u32)?;
+            allocator.InitializeSampleAllocatorEx(
+                2,
+                2,
+                &attributes,
+                &media_type(video, &MFVideoFormat_NV12)?,
+            )?;
+            let encoder = Encoder::create(video, &manager)?;
+            Ok(Self {
+                encoder,
+                duplication,
+                video_device,
+                context: video_context,
+                enumerator,
+                processor,
+                allocator,
+                video,
+                frames: 0,
+                started: Instant::now(),
+                next_frame: Instant::now(),
+                input_ready: false,
+                _manager: manager,
+                _device: device,
+                _runtime: runtime,
+            })
+        }
+    }
+    pub fn next_access_unit(&mut self) -> Result<Vec<u8>> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(bytes) = self.poll_access_unit()? {
+                return Ok(bytes);
+            }
+            ensure!(
+                Instant::now() < deadline,
+                "desktop did not change during capture diagnostic"
+            );
+        }
+    }
+    pub fn poll_access_unit(&mut self) -> Result<Option<Vec<u8>>> {
+        unsafe {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                ensure!(
+                    Instant::now() < deadline,
+                    "capture/encoder produced no output before deadline"
+                );
+                let event = if self.input_ready {
+                    METransformNeedInput.0 as u32
+                } else {
+                    self.encoder.event()?
+                };
+                match event {
+                    event if event == METransformNeedInput.0 as u32 => {
+                        self.input_ready = true;
+                        let now = Instant::now();
+                        if self.next_frame > now {
+                            std::thread::sleep(self.next_frame - now);
+                        }
+                        self.next_frame = Instant::now()
+                            + Duration::from_nanos(1_000_000_000 / u64::from(self.video.fps));
+                        let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
+                        let mut desktop = None;
+                        // Desktop duplication produces frames only on desktop changes.
+                        // Static-screen repetition is deliberately not synthesized here.
+                        match self
+                            .duplication
+                            .AcquireNextFrame(1000, &mut info, &mut desktop)
+                        {
+                            Err(error) if error.code() == DXGI_ERROR_WAIT_TIMEOUT => {
+                                return Ok(None)
+                            }
+                            result => result?,
+                        }
+                        let _acquired = Acquired(&self.duplication);
+                        let desktop: ID3D11Texture2D =
+                            desktop.context("desktop texture missing")?.cast()?;
+                        let sample = self.allocator.AllocateSample()?;
+                        let buffer: IMFDXGIBuffer = sample.GetBufferByIndex(0)?.cast()?;
+                        let mut raw = std::ptr::null_mut();
+                        buffer.GetResource(&ID3D11Texture2D::IID, &mut raw)?;
+                        let texture = ID3D11Texture2D::from_raw(raw);
+                        let mut input = None;
+                        self.video_device.CreateVideoProcessorInputView(
+                            &desktop,
+                            &self.enumerator,
+                            &D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+                                ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+                                ..Default::default()
+                            },
+                            Some(&mut input),
+                        )?;
+                        let mut output = None;
+                        let index = buffer.GetSubresourceIndex()?;
+                        ensure!(index == 0, "unexpected allocator texture subresource");
+                        self.video_device.CreateVideoProcessorOutputView(
+                            &texture,
+                            &self.enumerator,
+                            &D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
+                                ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
+                                ..Default::default()
+                            },
+                            Some(&mut output),
+                        )?;
+                        let mut stream = D3D11_VIDEO_PROCESSOR_STREAM {
+                            Enable: true.into(),
+                            pInputSurface: ManuallyDrop::new(input),
+                            ..Default::default()
+                        };
+                        let converted = self.context.VideoProcessorBlt(
+                            &self.processor,
+                            &output.context("conversion view missing")?,
+                            0,
+                            std::slice::from_ref(&stream),
+                        );
+                        drop(ManuallyDrop::take(&mut stream.pInputSurface));
+                        converted?;
+                        sample.SetSampleTime(
+                            (self.started.elapsed().as_nanos() / 100).min(i64::MAX as u128) as i64,
+                        )?;
+                        sample.SetSampleDuration(self.video.duration_100ns())?;
+                        self.encoder
+                            .transform
+                            .ProcessInput(self.encoder.input, &sample, 0)?;
+                        self.input_ready = false;
+                        self.frames += 1;
+                    }
+                    event if event == METransformHaveOutput.0 as u32 => {
+                        return self.encoder.output().map(Some)
+                    }
+                    event if event == MEError.0 as u32 => {
+                        bail!("encoder reported an asynchronous error")
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    pub fn submitted_frames(&self) -> u64 {
+        self.frames
+    }
+    pub fn request_keyframe(&self) -> Result<()> {
+        unsafe {
+            self.encoder
+                .transform
+                .cast::<ICodecAPI>()?
+                .SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &boolean(true))?;
+        }
+        Ok(())
+    }
+}

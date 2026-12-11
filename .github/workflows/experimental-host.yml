@@ -1,0 +1,49 @@
+name: Experimental EvoParseq host
+on:
+  pull_request:
+    branches: [dev]
+  push:
+    branches: [codex/experimental-windows-host]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: experimental-host-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with:
+          toolchain: 1.98.1
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: host
+      - name: Check standalone host
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo fmt --manifest-path host/Cargo.toml -- --check
+          if ($LASTEXITCODE -ne 0) { throw 'Host formatting failed' }
+          cargo clippy --locked --manifest-path host/Cargo.toml --all-targets --no-deps -- -D warnings
+          if ($LASTEXITCODE -ne 0) { throw 'Host Clippy failed' }
+          cargo test --locked --manifest-path host/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { throw 'Host regression tests failed' }
+          $tree = cargo tree --locked --manifest-path host/Cargo.toml --edges normal --prefix none
+          if ($LASTEXITCODE -ne 0) { throw 'Host dependency audit failed' }
+          if ($tree | Select-String '^(webrtc |lowlat-|evoparseq-(host-interop|video|lowlat) |egui |eframe |libopus_sys |image )') { throw 'Client/SDK dependency leaked into standalone host' }
+          cargo build --locked --release --manifest-path host/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { throw 'Host release build failed' }
+          & ./host/target/x86_64-pc-windows-msvc/release/evoparseq-host.exe --version
+          if ($LASTEXITCODE -ne 0) { throw 'Host executable failed' }
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: EvoParseq-experimental-host-win64
+          path: |
+            host/target/x86_64-pc-windows-msvc/release/evoparseq-host.exe
+            host/README.md
+          if-no-files-found: error
