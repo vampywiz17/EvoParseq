@@ -250,8 +250,14 @@ continue as owned async tasks on the existing runtime, within their unchanged
 eight-second I/O window; at most 26 tasks/completion records are retained.
 Mailbox teardown cancels them. A late ACK for an older event cannot validate a
 new event. Signed peer-list queries and the primary publication ACK reuse the
-inbox WebSockets. Established bootstrap subscriptions are queried rather than
-reopening absent/slow anchors for every message. When no bootstrap socket is
+inbox WebSockets. Each automatic inbox also keeps a standard NIP-65 subscription
+for the pinned peer. After a valid signed list has actually been observed in this
+process, subsequent signals reuse it while an inbox/list subscription remains
+live. Already readable updates are drained before sending; newer observed signed
+empty lists revoke the cache. A disk cache alone does not enable this fast path.
+Missing or closed list subscriptions retain explicit signed-query fallback.
+This removes a fresh list query from every Connect/Offer/Answer/candidate message.
+When no bootstrap socket is
 available, the first valid signed lookup response advances discovery. The newest
 signed list actually observed is retained; globally newest metadata cannot be
 guaranteed across unreachable or unsynchronized relays. A newer signed empty
@@ -260,6 +266,15 @@ remain correlated to the exact event and relay slot. ICE/STUN gathering runs
 alongside connection establishment rather than holding up the first candidate
 offer. Its maximum lifetime and ICE/DTLS deadlines are unchanged. External
 relay reachability, TURN allocation and GPU setup can still delay the first image.
+When recipient relays do not overlap the local inbox, the first eligible ACK also
+retains its publication socket for reuse; slower fanout completions cannot replace
+that socket. There is at most one such cached socket per mailbox. Reuse requires
+an exact current destination match and a last-use age below 15 seconds. A closed
+cached connection can reconnect and resend the same event within the existing
+eight-second publication budget; a negative ACK is not retried. All ACKs still
+match the exact event. Automatic and manual Nostr TCP connections use documented
+TCP_NODELAY support before TLS/WebSocket protocol I/O. This affects signaling,
+not ICE/TURN or media transport settings.
 Discovery uses async control-plane I/O, no capture-thread logging or extra
 media buffers/threads. A bounded public cache beside the identity file
 (`identity.dpapi.evoparseq-relays.json`) retains candidate URLs and the signed
@@ -277,9 +292,15 @@ Manual relay configurations obtain the instance through encrypted
 has not arrived after 750 ms, the client makes that same authenticated liveness
 exchange once and can correct a stale instance within the original 30-second
 offer budget. A query crossing an already valid offer does not abort answer
-handling. Ordinary fast offers incur no extra round trip. No persistent secret
+handling. The optional discovery publications use the existing bounded owned
+task set without waiting for their ACKs before receiving the original offer;
+normal Connect/Offer/Answer publications still require a matching successful ACK.
+Ordinary fast offers incur no extra round trip. No persistent secret
 or replay-cache file is added. A shortened SHA-256 attempt token (`trace`) lets
 host/client setup logs be correlated without exposing the actual session ID.
+`peer_list_source` distinguishes subscription reuse from explicit lookup.
+`relay_socket_open` separates DNS, TCP and TLS/WebSocket setup times without
+printing peer keys, relay URLs, credentials or message contents.
 
 The inbox list is public. ICE/TURN credentials and session messages remain
 NIP-44/NIP-59 encrypted; video remains on DTLS, outside Nostr. Relay operators

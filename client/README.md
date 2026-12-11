@@ -82,6 +82,15 @@ discovery/challenge exchange instead. Both peers must be updated together.
 An automatic offer still missing after 750 ms triggers one such liveness exchange
 to repair stale signed instance metadata, within the original 30-second offer
 budget. The normal fast path adds no handshake round trip.
+The optional probe runs in the bounded publication task set, so its slow ACK
+cannot hold up an offer already in flight. Standard persistent NIP-65 subscriptions
+provide signed peer-list updates; an actually observed valid list is reused for
+the following signals. Newer observed empty lists revoke it. Missing/closed
+subscriptions use signed-query fallback, and cached disk data alone does not
+enable reuse. Non-overlapping recipient relays can reuse one publication socket
+instead of opening TCP/TLS for every message; destination/age checks and exact
+ACK matching remain required. Nostr TCP sockets use TCP_NODELAY. ICE/TURN policy
+and deadlines are unchanged.
 Diagnostics include a shortened hash of the attempt ID as `trace` to correlate
 the two logs without logging public keys, ICE/TURN credentials or payloads.
 

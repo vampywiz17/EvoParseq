@@ -213,6 +213,7 @@ enum Received {
     Acknowledged(bool),
     RelayControl(usize, Vec<serde_json::Value>),
 }
+const PEER_LIST_SUBSCRIPTION: &str = "evoparseq-peer";
 pub struct Mailbox {
     instance: Option<String>,
     keys: Keys,
@@ -232,6 +233,7 @@ pub struct Mailbox {
     live: Vec<bool>,
     public_only: bool,
     pings: Vec<Option<(Vec<u8>, Instant)>>,
+    peer_subscriptions: Vec<bool>,
 }
 impl Mailbox {
     pub async fn connect(keys: Keys, peer: PublicKey, relays: &[String]) -> Result<Self> {
@@ -263,7 +265,7 @@ impl Mailbox {
                 .max_frame_size(Some(MAX_SIGNAL));
             if let Ok(Ok((socket, _))) = tokio::time::timeout(
                 Duration::from_secs(5),
-                connect_async_tls_with_config(relay, Some(config), false, connector.clone()),
+                connect_async_tls_with_config(relay, Some(config), true, connector.clone()),
             )
             .await
             {
@@ -290,6 +292,7 @@ impl Mailbox {
             live: Vec::new(),
             public_only,
             pings: Vec::new(),
+            peer_subscriptions: Vec::new(),
         }
     }
     async fn attach(&mut self, relay_index: usize, mut socket: Socket) -> bool {
@@ -305,12 +308,27 @@ impl Mailbox {
             log::warn!(target:crate::diagnostics::TARGET,"relay={relay_index} subscription_write=failed");
             return false;
         }
+        if self.public_only {
+            let request = Message::Text(
+                serde_json::json!(["REQ", PEER_LIST_SUBSCRIPTION,
+                {"kinds":[10002],"authors":[self.peer.to_hex()],"limit":1}])
+                .to_string()
+                .into(),
+            );
+            if !matches!(
+                tokio::time::timeout(Duration::from_secs(3), socket.send(request)).await,
+                Ok(Ok(()))
+            ) {
+                return false;
+            }
+        }
         let index = self.sinks.len();
         let (sink, stream) = socket.split();
         self.sinks.push(sink);
         self.relay_indices.push(relay_index);
         self.live.push(true);
         self.pings.push(None);
+        self.peer_subscriptions.push(self.public_only);
         self.streams
             .push(stream.map(move |item| (index, item)).boxed());
         log::info!(target:crate::diagnostics::TARGET,"relay={relay_index} websocket_connect=completed subscription_write=completed");
@@ -388,7 +406,15 @@ impl Mailbox {
                     continue;
                 };
                 crate::diagnostics::relay_control(self.relay_indices[index], parts);
-                if query.is_some_and(|id| parts.get(1).is_some_and(|p| p == id)) {
+                if query.is_some_and(|id| parts.get(1).is_some_and(|p| p == id))
+                    || (self.public_only
+                        && parts.get(1).is_some_and(|p| p == PEER_LIST_SUBSCRIPTION))
+                {
+                    if parts.first().is_some_and(|p| p == "CLOSED")
+                        && parts.get(1).is_some_and(|p| p == PEER_LIST_SUBSCRIPTION)
+                    {
+                        self.peer_subscriptions[index] = false;
+                    }
                     return Ok(Received::RelayControl(index, parts.clone()));
                 }
                 if let Some((expected_index, id)) = ack {

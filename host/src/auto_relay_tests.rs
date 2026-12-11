@@ -15,7 +15,263 @@ struct Store {
     early_replies: Vec<Event>,
     connections: usize,
     probe_delay: Duration,
+    list_delay: Duration,
+    list_queries: usize,
+    close_after_ack: bool,
+    deny_peer_lists: bool,
 }
+#[tokio::test]
+async fn automatic_relay_tls_socket_has_nodelay_before_protocol_io() {
+    let f = Fixture::new(3).await;
+    let socket = f.network.open(&f.urls[0]).await.unwrap();
+    let tokio_tungstenite::MaybeTlsStream::Rustls(stream) = socket.get_ref() else {
+        panic!("expected actual TLS socket")
+    };
+    assert!(stream.get_ref().0.nodelay().unwrap());
+}
+
+#[tokio::test]
+async fn fast_recipient_socket_wins_reuse_even_when_the_first_listed_relay_is_slow() {
+    let f = Fixture::new(4).await;
+    let a = Keys::generate();
+    let b = Keys::generate();
+    let mut am = f.inbox(a, b.public_key(), "winning-outbound").await;
+    am.cache.peer = Some(policy::announce(&b, &f.urls[2..], unix_seconds().unwrap() + 5).unwrap());
+    am.peer_observed = true;
+    f.stores[2].lock().unwrap().ack_delay = Duration::from_secs(3);
+    tokio::time::timeout(Duration::from_secs(1), async {
+        for _ in 0..2 {
+            am.send(&Signal::new(session_id().unwrap(), Body::Reject).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(am.outbound.as_ref().unwrap().0, f.urls[3]);
+        }
+    })
+    .await
+    .expect("slow first-listed recipient defeated first-ACK progress");
+    assert_eq!(f.stores[3].lock().unwrap().connections, 1);
+    tokio::time::sleep(Duration::from_millis(3100)).await;
+    am.collect_publications();
+    assert_eq!(am.outbound.as_ref().unwrap().0, f.urls[3]);
+}
+
+#[tokio::test]
+async fn recipient_only_socket_is_reused_and_closed_socket_reconnects_without_retrying_rejection() {
+    let f = Fixture::new(4).await;
+    let a = Keys::generate();
+    let b = Keys::generate();
+    let mut am = f.inbox(a, b.public_key(), "outbound-a").await;
+    let list = policy::announce(&b, &[f.urls[3].clone()], unix_seconds().unwrap() + 5).unwrap();
+    am.cache.peer = Some(list);
+    am.peer_observed = true;
+    let before = f.stores[3].lock().unwrap().connections;
+    for _ in 0..3 {
+        am.send(&Signal::new(session_id().unwrap(), Body::Reject).unwrap())
+            .await
+            .unwrap();
+    }
+    assert_eq!(f.stores[3].lock().unwrap().connections, before + 1);
+    assert_eq!(f.stores[3].lock().unwrap().events.len(), 3);
+    f.stores[3].lock().unwrap().reject = true;
+    assert!(am
+        .send(&Signal::new(session_id().unwrap(), Body::Reject).unwrap())
+        .await
+        .is_err());
+    assert_eq!(
+        f.stores[3].lock().unwrap().connections,
+        before + 1,
+        "negative ACK must not cause another attempt"
+    );
+    f.stores[3].lock().unwrap().reject = false;
+    f.stores[3].lock().unwrap().close_after_ack = true;
+    for _ in 0..2 {
+        am.send(&Signal::new(session_id().unwrap(), Body::Reject).unwrap())
+            .await
+            .unwrap();
+    }
+    assert_eq!(f.stores[3].lock().unwrap().connections, before + 3);
+    assert_eq!(f.stores[3].lock().unwrap().events.len(), 5);
+    // Expired or no-longer-listed sockets cannot supply the next ACK.
+    am.outbound.as_mut().unwrap().2 = Instant::now() - HEALTH_INTERVAL;
+    am.send(&Signal::new(session_id().unwrap(), Body::Reject).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(f.stores[3].lock().unwrap().connections, before + 4);
+    am.cache.peer =
+        Some(policy::announce(&b, &[f.urls[2].clone()], unix_seconds().unwrap() + 6).unwrap());
+    am.send(&Signal::new(session_id().unwrap(), Body::Reject).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        f.stores[2]
+            .lock()
+            .unwrap()
+            .events
+            .iter()
+            .filter(|event| event.kind == Kind::GiftWrap)
+            .count(),
+        1
+    );
+    assert_eq!(f.stores[3].lock().unwrap().connections, before + 4);
+}
+
+#[tokio::test]
+async fn denied_persistent_metadata_subscription_falls_back_to_signed_queries() {
+    let f = Fixture::new(3).await;
+    for store in &f.stores[..2] {
+        store.lock().unwrap().deny_peer_lists = true;
+    }
+    let a = Keys::generate();
+    let b = Keys::generate();
+    let mut am = f.inbox(a, b.public_key(), "denied-a").await;
+    let _bm = f.inbox(b, am.mailbox.keys.public_key(), "denied-b").await;
+    assert!(!am.destinations().await.unwrap().is_empty());
+    assert!(am.mailbox.peer_subscriptions.iter().all(|live| !live));
+    assert!(am.mailbox.live.iter().all(|live| *live));
+    assert!(f
+        .stores
+        .iter()
+        .any(|store| store.lock().unwrap().list_queries > 0));
+}
+
+#[tokio::test]
+async fn persistent_metadata_rejects_bad_signatures_and_optional_probe_budget_is_bounded() {
+    let f = Fixture::new(3).await;
+    let a = Keys::generate();
+    let b = Keys::generate();
+    let mut am = f.inbox(a, b.public_key(), "validation-a").await;
+    let now = unix_seconds().unwrap();
+    let valid = policy::announce(&b, &[f.urls[0].clone()], now).unwrap();
+    let mut invalid = serde_json::to_value(&valid).unwrap();
+    invalid["content"] = json!("tampered");
+    for payload in [
+        json!(["EOSE", PEER_LIST_SUBSCRIPTION]),
+        json!(["EVENT", PEER_LIST_SUBSCRIPTION, {}]),
+        json!(["EVENT", PEER_LIST_SUBSCRIPTION, invalid]),
+        json!([
+            "EVENT",
+            PEER_LIST_SUBSCRIPTION,
+            policy::announce(&Keys::generate(), &[f.urls[0].clone()], now).unwrap()
+        ]),
+    ] {
+        am.observe_control(payload.as_array().unwrap());
+        assert!(!am.peer_observed);
+    }
+    am.observe_control(
+        json!(["EVENT", PEER_LIST_SUBSCRIPTION, valid])
+            .as_array()
+            .unwrap(),
+    );
+    assert!(am.peer_observed);
+    assert!(am.queue_discovery("invalid").is_err());
+    while am.publications.len() < MAX_PUBLICATIONS {
+        am.publications.spawn(std::future::pending::<Publication>());
+    }
+    am.queue_discovery(&session_id().unwrap()).unwrap();
+    assert_eq!(am.publications.len(), MAX_PUBLICATIONS);
+}
+
+#[tokio::test]
+async fn live_signed_list_reuse_avoids_requeries_and_observes_updates_and_revocation() {
+    let f = Fixture::new(4).await;
+    let a = Keys::generate();
+    let b = Keys::generate();
+    let mut am = f.inbox(a.clone(), b.public_key(), "subscribe-a").await;
+    let mut bm = f.inbox(b.clone(), a.public_key(), "subscribe-b").await;
+    for store in &f.stores[..2] {
+        store.lock().unwrap().list_delay = Duration::from_secs(3);
+    }
+    tokio::time::timeout(Duration::from_secs(1), async {
+        for _ in 0..3 {
+            let signal = Signal::new(session_id().unwrap(), Body::Reject).unwrap();
+            bm.send(&signal).await.unwrap();
+            assert_eq!(
+                am.receive(Some(&signal.session)).await.unwrap().session,
+                signal.session
+            );
+            am.send(&signal).await.unwrap();
+            assert_eq!(
+                bm.receive(Some(&signal.session)).await.unwrap().session,
+                signal.session
+            );
+        }
+    })
+    .await
+    .expect("per-message metadata queries held up live signaling");
+    assert!(f
+        .stores
+        .iter()
+        .all(|store| store.lock().unwrap().list_queries == 0));
+    let now = unix_seconds().unwrap();
+    let updated = policy::announce(&b, &[f.urls[3].clone()], now + 5).unwrap();
+    let empty = EventBuilder::new(Kind::RelayList, "")
+        .custom_created_at(Timestamp::from(now + 6))
+        .finalize(&b)
+        .unwrap();
+    for event in [&updated, &empty] {
+        publish(&f.network, &f.urls[0], event).await.unwrap();
+        let signal = Signal::new(session_id().unwrap(), Body::Reject).unwrap();
+        publish(
+            &f.network,
+            &f.urls[0],
+            &seal(&b, a.public_key(), &signal).unwrap(),
+        )
+        .await
+        .unwrap();
+        am.receive(Some(&signal.session)).await.unwrap();
+        assert_eq!(am.cache.peer.as_ref().unwrap().id, event.id);
+        if event.id == updated.id {
+            assert_eq!(am.destinations().await.unwrap(), [f.urls[3].clone()]);
+        } else {
+            assert!(am.destinations().await.is_err());
+        }
+    }
+    assert!(f
+        .stores
+        .iter()
+        .all(|store| store.lock().unwrap().list_queries == 0));
+}
+
+#[tokio::test]
+async fn queued_liveness_probe_does_not_delay_an_already_in_flight_offer() {
+    let f = Fixture::new(3).await;
+    let host = Keys::generate();
+    let client = Keys::generate();
+    let _hm = f
+        .inbox(host.clone(), client.public_key(), "slow-probe-host")
+        .await;
+    let mut cm = Inbox::Automatic(Box::new(
+        f.inbox(client.clone(), host.public_key(), "slow-probe-client")
+            .await,
+    ));
+    let id = session_id().unwrap();
+    for store in &f.stores[..2] {
+        store.lock().unwrap().ack_delay = Duration::from_secs(3);
+    }
+    let event = seal(
+        &host,
+        client.public_key(),
+        &Signal::new(id.clone(), Body::Unavailable).unwrap(),
+    )
+    .unwrap();
+    let (_, reply) = tokio::time::timeout(Duration::from_millis(1800), async {
+        tokio::join!(
+            async {
+                tokio::time::sleep(Duration::from_millis(950)).await;
+                f.buses[0].send(event).unwrap();
+            },
+            cm.offer(&id, 0, crate::config::Video::default())
+        )
+    })
+    .await
+    .expect("optional discovery publication blocked the original reply");
+    assert!(matches!(reply.unwrap().body, Body::Unavailable));
+    let Inbox::Automatic(cm) = cm else {
+        unreachable!()
+    };
+    assert!(!cm.publications.is_empty());
+}
+
 #[tokio::test]
 async fn unchanged_background_pool_preserves_sockets_ping_and_announcement() {
     let f = Fixture::new(3).await;
@@ -167,7 +423,7 @@ async fn completed_refresh_preserves_replay_guard_revocation_and_reads_the_new_p
     let relay = f.urls[1].clone();
     work.publications.spawn(async move {
         let result = publish(&network, &relay, &delayed).await;
-        (delayed.id, true, result)
+        (delayed.id, true, result.map(|()| None))
     });
     let empty = EventBuilder::new(Kind::RelayList, "")
         .custom_created_at(Timestamp::from(unix_seconds().unwrap() + 5))
@@ -435,6 +691,9 @@ async fn authenticated_trickle_drivers_exchange_end_of_candidates_and_preserve_d
     let f = Fixture::new(3).await;
     f.stores[1].lock().unwrap().probe_delay = Duration::from_secs(3);
     f.stores[2].lock().unwrap().stall_catalogue = true;
+    for store in &f.stores[..2] {
+        store.lock().unwrap().list_delay = Duration::from_secs(3);
+    }
     tokio::time::timeout(Duration::from_secs(3),async {
     let a = Keys::generate();
     let b = Keys::generate();
@@ -613,6 +872,7 @@ struct Fixture {
     network: Network,
     urls: Vec<String>,
     stores: Vec<Arc<Mutex<Store>>>,
+    buses: Vec<broadcast::Sender<Event>>,
     task: JoinHandle<()>,
     directory: PathBuf,
 }
@@ -669,6 +929,7 @@ impl Fixture {
             .map(|_| broadcast::channel::<Event>(256).0)
             .collect();
         let state = stores.clone();
+        let broadcasts = buses.clone();
         let task = tokio::spawn(async move {
             while let Ok((tcp, _)) = listener.accept().await {
                 let acceptor = acceptor.clone();
@@ -719,7 +980,15 @@ impl Fixture {
                                     tokio::time::sleep(delay).await;
                                     if socket.send(Message::Text(json!(["OK",event.id.to_hex(),accepted,""]).to_string().into())).await.is_err(){return}
                                     if accepted {let _=bus.send(event);}
+                                    if store.lock().unwrap().close_after_ack {let _=socket.close(None).await;return}
                                 } else if value[0]=="REQ" {
+                                    if value[1]==PEER_LIST_SUBSCRIPTION && store.lock().unwrap().deny_peer_lists {
+                                        let _=socket.send(Message::Text(json!(["CLOSED",PEER_LIST_SUBSCRIPTION,"unsupported: fixture"]).to_string().into())).await;continue;
+                                    }
+                                    if value[1].as_str().is_some_and(|id| id.starts_with("evoparseq-list-")) {
+                                        let delay = {let mut state=store.lock().unwrap();state.list_queries+=1;state.list_delay};
+                                        tokio::time::sleep(delay).await;
+                                    }
                                     if value[2]["kinds"][0]==30166 && store.lock().unwrap().stall_catalogue {std::future::pending::<()>().await;}
                                     let id=value[1].as_str().unwrap().to_string();let filter=value[2].clone();
                                     if store.lock().unwrap().closed {let _=socket.send(Message::Text(json!(["CLOSED",id,"auth-required: fixture"]).to_string().into())).await;continue}
@@ -754,6 +1023,7 @@ impl Fixture {
             network,
             urls,
             stores,
+            buses: broadcasts,
             task,
             directory,
         }
@@ -813,7 +1083,7 @@ async fn inbox_advertisement_finishes_on_one_bootstrap_ack_and_background_tasks_
         .expect("background publication did not finish independently")
         .unwrap();
     assert!(eligible);
-    result.unwrap();
+    assert!(result.is_ok());
 }
 
 #[tokio::test]
