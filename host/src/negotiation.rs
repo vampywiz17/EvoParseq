@@ -84,11 +84,25 @@ impl Hello {
                 "required feature not supported by peer"
             );
         }
-        let features = self
+        let features: Vec<_> = self
             .features
             .iter()
             .filter(|f| peer.features.iter().any(|p| p.id == f.id))
             .map(|f| f.id)
+            .collect();
+        if codec != HEVC {
+            ensure!(
+                !self
+                    .features
+                    .iter()
+                    .chain(&peer.features)
+                    .any(|f| f.id == FEATURE_SUBFRAME_HEVC && f.required),
+                "required subframe HEVC is incompatible with selected codec"
+            );
+        }
+        let features = features
+            .into_iter()
+            .filter(|id| *id != FEATURE_SUBFRAME_HEVC || codec == HEVC)
             .collect();
         Ok(Agreed {
             codec,
@@ -314,6 +328,15 @@ mod tests {
         assert_eq!(
             Hello::decode(&subframe.encode().unwrap()).unwrap(),
             subframe
+        );
+        let mut both = subframe.clone();
+        both.codecs.push(H264);
+        assert!(both.negotiate(&both, H264).is_err());
+        both.features[0].required = false;
+        assert!(both.negotiate(&both, H264).unwrap().features.is_empty());
+        assert_eq!(
+            both.negotiate(&both, HEVC).unwrap().features,
+            vec![FEATURE_SUBFRAME_HEVC]
         );
     }
 }

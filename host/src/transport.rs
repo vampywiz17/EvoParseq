@@ -265,4 +265,21 @@ mod tests {
         bad.password = "x".repeat(1025);
         assert!(bad.validate(0).is_err());
     }
+    #[tokio::test]
+    async fn mismatched_authenticated_fingerprint_fails_without_route_retry_classification() {
+        let a = Endpoint::new(Attempt::Direct, None, true).await.unwrap();
+        let b = Endpoint::new(Attempt::Direct, None, true).await.unwrap();
+        let (ad, bd) = tokio::join!(a.description(), b.description());
+        let ad = ad.unwrap();
+        let mut bd = bd.unwrap();
+        bd.fingerprint[0] ^= 1;
+        let (ac, bc) = tokio::join!(a.establish(&bd, true), b.establish(&ad, false));
+        assert!(ac.is_err());
+        assert!(!ac.err().unwrap().is::<Unreachable>());
+        if let Ok(connection) = bc {
+            let _ = connection.close().await;
+        }
+        a.close().await;
+        b.close().await;
+    }
 }
