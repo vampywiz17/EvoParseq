@@ -10,6 +10,8 @@ struct Store {
     reject: bool,
     closed: bool,
     offline: bool,
+    stall_catalogue: bool,
+    ack_delay: Duration,
 }
 struct Fixture {
     network: Network,
@@ -114,9 +116,12 @@ impl Fixture {
                                     let event:Event=serde_json::from_value(value[1].clone()).unwrap();assert!(event.verify().is_ok());
                                     let accepted=!store.lock().unwrap().reject;
                                     if accepted {store.lock().unwrap().events.push(event.clone());}
+                                    let delay=store.lock().unwrap().ack_delay;
+                                    tokio::time::sleep(delay).await;
                                     if socket.send(Message::Text(json!(["OK",event.id.to_hex(),accepted,""]).to_string().into())).await.is_err(){return}
                                     if accepted {let _=bus.send(event);}
                                 } else if value[0]=="REQ" {
+                                    if value[2]["kinds"][0]==30166 && store.lock().unwrap().stall_catalogue {std::future::pending::<()>().await;}
                                     let id=value[1].as_str().unwrap().to_string();let filter=value[2].clone();
                                     if store.lock().unwrap().closed {let _=socket.send(Message::Text(json!(["CLOSED",id,"auth-required: fixture"]).to_string().into())).await;continue}
                                     let events=store.lock().unwrap().events.clone();
@@ -158,7 +163,7 @@ impl Fixture {
         self.directory.join(name)
     }
     async fn inbox(&self, keys: Keys, peer: PublicKey, name: &str) -> AutoMailbox {
-        AutoMailbox::start(
+        let mut inbox = AutoMailbox::start(
             keys,
             peer,
             &self.cache(name),
@@ -167,7 +172,11 @@ impl Fixture {
             vec![self.urls[2].clone()],
         )
         .await
-        .unwrap()
+        .unwrap();
+        // Establish deterministic stored metadata before a test injects faults
+        // into later publications. Production start still advances on one ACK.
+        while inbox.publications.join_next().await.is_some() {}
+        inbox
     }
     fn monitor(&self, index: usize, url: &str) {
         let event = EventBuilder::new(Kind::Custom(30166), "")
@@ -176,6 +185,90 @@ impl Fixture {
             .unwrap();
         self.stores[index].lock().unwrap().events.push(event);
     }
+}
+
+#[tokio::test]
+async fn inbox_advertisement_finishes_on_one_bootstrap_ack_and_background_tasks_run_without_maintenance(
+) {
+    let f = Fixture::new(3).await;
+    let mut am = f
+        .inbox(Keys::generate(), Keys::generate().public_key(), "advertise")
+        .await;
+    f.stores[1].lock().unwrap().ack_delay = Duration::from_secs(2);
+    let urls = am.active_urls();
+    tokio::time::timeout(Duration::from_secs(1), am.advertise(&urls))
+        .await
+        .expect("slow second bootstrap delayed an acknowledged inbox")
+        .unwrap();
+    assert_eq!(am.advertised, urls);
+    assert!(am.publications.len() <= MAX_PUBLICATIONS);
+    // Simulate ICE/DTLS work: the mailbox itself is not polled here.
+    tokio::time::sleep(Duration::from_millis(2200)).await;
+    let (_, eligible, result) = am
+        .publications
+        .try_join_next()
+        .expect("background publication did not finish independently")
+        .unwrap();
+    assert!(eligible);
+    result.unwrap();
+}
+
+#[tokio::test]
+async fn first_ack_advances_signaling_while_other_publications_finish_and_acks_stay_correlated() {
+    let f = Fixture::new(3).await;
+    let a = Keys::generate();
+    let b = Keys::generate();
+    let mut am = f.inbox(a.clone(), b.public_key(), "fast-a").await;
+    let _bm = f.inbox(b, a.public_key(), "fast-b").await;
+    f.stores[1].lock().unwrap().ack_delay = Duration::from_secs(2);
+    let before = f.stores[1].lock().unwrap().events.len();
+    let first = Signal::new(session_id().unwrap(), Body::Reject).unwrap();
+    tokio::time::timeout(Duration::from_secs(1), am.send(&first))
+        .await
+        .expect("slow unrelated relay held up the accepted signal")
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while f.stores[1].lock().unwrap().events.len() == before {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("background publication did not reach the other recipient");
+    // Both destinations receive attempts; an old event's later successful ACK
+    // must not make a new event succeed when every recipient rejects it.
+    for store in &f.stores[..2] {
+        store.lock().unwrap().reject = true;
+    }
+    let second = Signal::new(session_id().unwrap(), Body::Reject).unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(3), am.send(&second))
+            .await
+            .unwrap()
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn session_reply_is_received_before_due_slow_catalogue_maintenance() {
+    let f = Fixture::new(3).await;
+    let a = Keys::generate();
+    let b = Keys::generate();
+    let mut am = f.inbox(a.clone(), b.public_key(), "reply-a").await;
+    let mut bm = f.inbox(b, a.public_key(), "reply-b").await;
+    f.stores[2].lock().unwrap().stall_catalogue = true;
+    am.next_tick = Instant::now() - Duration::from_secs(1);
+    am.next_catalogue = Instant::now() - Duration::from_secs(1);
+    let response = Signal::new(session_id().unwrap(), Body::Reject).unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::join!(am.receive(Some(&response.session)), async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            bm.send(&response).await
+        })
+    })
+    .await
+    .expect("due catalogue maintenance delayed the paired reply beyond the ICE startup budget");
+    assert_eq!(result.0.unwrap().session, response.session);
+    result.1.unwrap();
 }
 
 #[tokio::test]

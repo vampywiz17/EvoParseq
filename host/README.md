@@ -206,6 +206,15 @@ Maintenance checks live WebSocket Ping/Pong and closed subscriptions every
 a bounded cooldown, and refreshes catalogue/measurements every 15 minutes.
 It opens replacement subscriptions before publishing their list and dropping
 the old inbox. A signaling outage does not stop established DTLS video.
+During a bounded per-session offer/answer wait, existing subscriptions are
+drained immediately and pool maintenance is deferred until idle or authenticated
+operation. Publication advances after the first matching successful ACK from
+an eligible destination (a bootstrap for inbox advertisements). Other attempts
+continue as owned async tasks on the existing runtime, within their unchanged
+eight-second I/O window; at most 26 tasks/completion records are retained.
+Mailbox teardown cancels them. A late ACK for an older event cannot validate a
+new event. ICE/STUN gathering and ICE/DTLS deadlines are unchanged; external
+relay reachability and STUN timeouts can still make cold startup take seconds.
 Discovery uses async control-plane I/O, no capture-thread logging or extra
 media buffers/threads. A bounded public cache beside the identity file
 (`identity.dpapi.evoparseq-relays.json`) retains candidate URLs and the signed

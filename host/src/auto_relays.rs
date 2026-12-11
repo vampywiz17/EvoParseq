@@ -11,11 +11,13 @@ use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
+    sync::Arc,
     time::{Duration, Instant},
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
+    task::JoinSet,
 };
 use tokio_tungstenite::{
     client_async_tls_with_config,
@@ -25,6 +27,7 @@ use tokio_tungstenite::{
 const IO_TIMEOUT: Duration = Duration::from_secs(8);
 const HEALTH_INTERVAL: Duration = Duration::from_secs(15);
 const CACHE_LIMIT: usize = 128 * 1024;
+const MAX_PUBLICATIONS: usize = 2 * (TARGET + BOOTSTRAPS.len());
 
 #[cfg(test)]
 #[path = "auto_relay_tests.rs"]
@@ -372,6 +375,7 @@ pub(crate) struct AutoMailbox {
     next_tick: Instant,
     next_catalogue: Instant,
     advertised: Vec<String>,
+    publications: JoinSet<(EventId, bool, Result<()>)>,
 }
 
 impl AutoMailbox {
@@ -408,6 +412,7 @@ impl AutoMailbox {
             next_tick: now,
             next_catalogue: now,
             advertised: Vec::new(),
+            publications: JoinSet::new(),
         };
         // Establish shared discovery first. Catalogue expansion runs while idle
         // or during a session, outside capture/encode/presentation threads.
@@ -519,22 +524,16 @@ impl AutoMailbox {
                 destinations.push(url.clone());
             }
         }
-        let network = &self.network;
-        let event_ref = &event;
-        let accepted: Vec<_> = stream::iter(
-            destinations
-                .iter()
-                .map(|url| async move { (url, publish(network, url, event_ref).await.is_ok()) }),
-        )
-        .buffer_unordered(4)
-        .collect()
-        .await;
-        ensure!(
-            accepted
-                .iter()
-                .any(|(url, ok)| *ok && self.anchors.contains(url)),
-            "no public bootstrap accepted the signed inbox list"
-        );
+        let destinations = destinations
+            .into_iter()
+            .map(|url| {
+                let eligible = self.anchors.contains(&url);
+                (url, eligible)
+            })
+            .collect();
+        self.publish_event(destinations, event)
+            .await
+            .context("no public bootstrap accepted the signed inbox list")?;
         self.cache.published_at = stamp;
         self.advertised = urls.to_vec();
         self.save().await;
@@ -604,6 +603,7 @@ impl AutoMailbox {
         Ok(())
     }
     async fn tick(&mut self) -> Result<()> {
+        while self.publications.try_join_next().is_some() {}
         let now = Instant::now();
         for index in 0..self.mailbox.sinks.len() {
             if self.mailbox.pings[index]
@@ -687,30 +687,66 @@ impl AutoMailbox {
     async fn send(&mut self, signal: &Signal) -> Result<()> {
         let destinations = self.recipient().await?;
         let event = seal(&self.mailbox.keys, self.mailbox.peer, signal)?;
-        let mut results = stream::iter(
-            destinations
-                .iter()
-                .map(|url| publish(&self.network, url, &event)),
+        self.publish_event(
+            destinations.into_iter().map(|url| (url, true)).collect(),
+            event,
         )
-        .buffer_unordered(TARGET);
-        // All recipient relays start together within one existing I/O window;
-        // slow endpoints cannot multiply a signaling response deadline.
-        let mut accepted = false;
-        let _ = tokio::time::timeout(IO_TIMEOUT, async {
-            while let Some(result) = results.next().await {
-                accepted |= result.is_ok();
-            }
-        })
-        .await;
+        .await
+        .context("no recipient inbox acknowledged the encrypted signal")
+    }
+    async fn publish_event(
+        &mut self,
+        destinations: Vec<(String, bool)>,
+        event: Event,
+    ) -> Result<()> {
         ensure!(
-            accepted,
-            "no recipient inbox acknowledged the encrypted signal"
+            !destinations.is_empty() && destinations.len() <= TARGET + BOOTSTRAPS.len(),
+            "invalid publication fanout"
         );
-        Ok(())
+        let event = Arc::new(event);
+        let event_id = event.id;
+        while self.publications.try_join_next().is_some() {}
+        // Bound both running tasks and retained completion records. Ordinary
+        // offer/answer traffic has at most two publication groups in flight.
+        while self.publications.len() + destinations.len() > MAX_PUBLICATIONS {
+            let _ = self.publications.join_next().await;
+        }
+        let mut remaining = destinations.len();
+        for (url, eligible) in destinations {
+            let network = self.network.clone();
+            let event = Arc::clone(&event);
+            self.publications.spawn(async move {
+                let result = publish(&network, &url, &event).await;
+                (event.id, eligible, result)
+            });
+        }
+        // Each task retains the existing I/O timeout and continues polling
+        // independently during ICE/DTLS. A fast matching ACK advances the
+        // transaction without abandoning the other recipients. Dropping this
+        // mailbox aborts all outstanding tasks through JoinSet's owned scope.
+        while let Some(result) = self.publications.join_next().await {
+            if let Ok((id, eligible, result)) = result {
+                if id == event_id {
+                    if eligible && result.is_ok() {
+                        return Ok(());
+                    }
+                    remaining -= 1;
+                    if remaining == 0 {
+                        break;
+                    }
+                }
+            }
+        }
+        bail!("no eligible relay acknowledged the event")
     }
     async fn receive(&mut self, session: Option<&str>) -> Result<Signal> {
         if session.is_some() {
-            tokio::time::timeout(Duration::from_secs(30), self.receive_loop(session)).await?
+            // A bounded offer/answer transaction must drain its existing
+            // subscriptions immediately. Catalogue/probe/advertisement work
+            // can otherwise consume the peer's independent ICE startup budget
+            // while its answer is already queued. Resume maintenance while
+            // idle or after authentication; keep transport deadlines intact.
+            self.mailbox.receive(session).await
         } else {
             self.receive_loop(None).await
         }
