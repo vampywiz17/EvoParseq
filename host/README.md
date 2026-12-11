@@ -79,7 +79,13 @@ TCP and TLS. Each retry has fresh credentials/certificate/session ID. Only ICE
 reachability failures permit a retry; authentication/protocol failures and an
 established-session failure do not silently select another route. Route output
 comes from the selected ICE pair, only after authenticated DTLS succeeds.
-The attempt's sole TURN URL determines its relay carrier. Live Cloudflare
+The attempt's sole TURN URL determines its relay carrier. An empty gathered
+candidate set has an unknown cause: it is not classified as a reachability
+timeout and does not trigger a retry. The ICE library does not expose a complete
+typed allocation-failure reason to this adapter. In particular, if UDP allocation
+produces no candidate, select `turn-tcp` or `turn-tls` explicitly for testing;
+automatic carrier recovery for that case still needs supported error evidence.
+Live Cloudflare
 UDP/TCP/TLS validation for this new host remains outstanding; the existing
 Phaze client's successful TURN test does not validate this new protocol.
 
@@ -125,7 +131,8 @@ Configure two to four independent, reviewed relays permitting NIP-59 gift wraps;
 at least one must be reachable. Public relay availability, retention and free
 usage are not guaranteed. No production relay list is silently selected. Host
 settings cap the resolution/FPS/bitrate a paired receiver may request. `direct`
-and `relay` are explicit test modes. Host signaling currently has a 30-second
+and `relay` are explicit test modes; `turn-udp`, `turn-tcp` and `turn-tls` pin one
+carrier without retrying another. Host signaling currently has a 30-second
 idle/request deadline; launch both diagnostic endpoints within that interval.
 
 For TURN tests, provision **short-lived Cloudflare TURN username/password** using

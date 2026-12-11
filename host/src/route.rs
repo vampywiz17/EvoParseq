@@ -6,6 +6,9 @@ pub enum Mode {
     Automatic,
     DirectOnly,
     RelayOnly,
+    TurnUdpOnly,
+    TurnTcpOnly,
+    TurnTlsOnly,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Attempt {
@@ -32,15 +35,20 @@ pub struct Plan {
 impl Plan {
     pub fn new(mode: Mode, turn_available: bool) -> Result<Self> {
         ensure!(
-            mode != Mode::RelayOnly || turn_available,
+            matches!(mode, Mode::Automatic | Mode::DirectOnly) || turn_available,
             "TURN credentials are required"
         );
         let mut attempts = Vec::with_capacity(4);
-        if mode != Mode::RelayOnly {
+        if matches!(mode, Mode::Automatic | Mode::DirectOnly) {
             attempts.push(Attempt::Direct);
         }
         if mode != Mode::DirectOnly && turn_available {
-            attempts.extend([Attempt::TurnUdp, Attempt::TurnTcp, Attempt::TurnTls]);
+            match mode {
+                Mode::TurnUdpOnly => attempts.push(Attempt::TurnUdp),
+                Mode::TurnTcpOnly => attempts.push(Attempt::TurnTcp),
+                Mode::TurnTlsOnly => attempts.push(Attempt::TurnTls),
+                _ => attempts.extend([Attempt::TurnUdp, Attempt::TurnTcp, Attempt::TurnTls]),
+            }
         }
         Ok(Self {
             attempts,
@@ -50,6 +58,9 @@ impl Plan {
     }
     pub fn current(&self) -> Option<Attempt> {
         self.attempts.get(self.index).copied()
+    }
+    pub fn allows(&self, attempt: Attempt) -> bool {
+        self.attempts.contains(&attempt)
     }
     pub fn selected(&mut self, evidence: Attempt) -> Result<()> {
         ensure!(
@@ -74,6 +85,18 @@ mod tests {
     use super::*;
     #[test]
     fn fallback_is_explicit_bounded_and_only_for_initial_reachability() {
+        for (mode, attempt) in [
+            (Mode::TurnUdpOnly, Attempt::TurnUdp),
+            (Mode::TurnTcpOnly, Attempt::TurnTcp),
+            (Mode::TurnTlsOnly, Attempt::TurnTls),
+        ] {
+            assert!(Plan::new(mode, false).is_err());
+            let mut plan = Plan::new(mode, true).unwrap();
+            assert_eq!(plan.current(), Some(attempt));
+            assert!(plan.allows(attempt));
+            assert!(!plan.allows(Attempt::Direct));
+            assert_eq!(plan.failed(Failure::Unreachable), None);
+        }
         let mut p = Plan::new(Mode::Automatic, true).unwrap();
         assert_eq!(p.current(), Some(Attempt::Direct));
         for expected in [

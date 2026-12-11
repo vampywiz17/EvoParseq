@@ -133,7 +133,6 @@ impl Endpoint {
             fingerprint: Sha256::digest(self.certificate.certificate[0].as_ref()).to_vec(),
             hello: Hello::implemented().encode()?,
         };
-        ensure!(!description.candidates.is_empty(), Unreachable);
         description.validate()?;
         Ok(description)
     }
@@ -153,8 +152,7 @@ impl Endpoint {
                     .dial(rx, remote.ufrag.clone(), remote.password.clone()),
             )
             .await
-            .map_err(|_| Unreachable)?
-            .map_err(|_| Unreachable)?
+            .map_err(|_| Unreachable)??
         } else {
             tokio::time::timeout(
                 Duration::from_secs(8),
@@ -162,12 +160,11 @@ impl Endpoint {
                     .accept(rx, remote.ufrag.clone(), remote.password.clone()),
             )
             .await
-            .map_err(|_| Unreachable)?
-            .map_err(|_| Unreachable)?
+            .map_err(|_| Unreachable)??
         };
         ensure!(
             self.agent.get_selected_candidate_pair().is_some(),
-            Unreachable
+            "ICE completed without selected-pair evidence"
         );
         let fingerprint = remote.fingerprint.clone();
         let verify = Arc::new(

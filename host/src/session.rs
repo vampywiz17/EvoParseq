@@ -54,6 +54,9 @@ impl Settings {
             "automatic" => Ok(Mode::Automatic),
             "direct" => Ok(Mode::DirectOnly),
             "relay" => Ok(Mode::RelayOnly),
+            "turn-udp" => Ok(Mode::TurnUdpOnly),
+            "turn-tcp" => Ok(Mode::TurnTcpOnly),
+            "turn-tls" => Ok(Mode::TurnTlsOnly),
             _ => bail!("unknown route mode"),
         }
     }
@@ -157,9 +160,7 @@ pub async fn serve(settings: &Settings) -> Result<()> {
                 .await?;
             continue;
         }
-        if (mode == Mode::DirectOnly && attempt != Attempt::Direct)
-            || (mode == Mode::RelayOnly && attempt == Attempt::Direct)
-        {
+        if !Plan::new(mode, true)?.allows(attempt) {
             mailbox
                 .send(&Signal::new(request.session, Body::Reject)?)
                 .await?;
