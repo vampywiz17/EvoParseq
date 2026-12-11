@@ -3,6 +3,7 @@ pub mod config;
 pub mod h264;
 #[cfg(windows)]
 pub mod identity;
+pub mod media;
 pub mod negotiation;
 pub mod protocol;
 pub mod recovery;

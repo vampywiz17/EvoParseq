@@ -4,9 +4,8 @@ use anyhow::{bail, ensure, Result};
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     use evoparseq_host::{
-        config::Video,
-        identity,
-        session::{self, Settings},
+        config::{Settings, Video},
+        identity, session,
         windows::Capture,
     };
     use std::{io::Write, path::Path};

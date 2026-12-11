@@ -143,9 +143,83 @@ struct Encoder {
     activation: IMFActivate,
     input: u32,
     output: u32,
+    events: EventPump,
+}
+struct EventPump {
+    generator: IMFMediaEventGenerator,
     callback: IMFAsyncCallback,
     slot: EventSlot,
     armed: bool,
+}
+impl EventPump {
+    fn new(generator: IMFMediaEventGenerator) -> Self {
+        let slot = Arc::new((Mutex::new(None), Condvar::new()));
+        let callback = EventCallback {
+            generator: generator.clone(),
+            slot: slot.clone(),
+        }
+        .into();
+        Self {
+            generator,
+            callback,
+            slot,
+            armed: false,
+        }
+    }
+    unsafe fn wait(&mut self, timeout: Duration) -> Result<u32> {
+        if !self.armed {
+            self.generator.BeginGetEvent(&self.callback, None)?;
+            self.armed = true;
+        }
+        let (lock, wake) = &*self.slot;
+        let slot = lock
+            .lock()
+            .map_err(|_| anyhow!("encoder event lock poisoned"))?;
+        let (mut slot, timeout) = wake
+            .wait_timeout_while(slot, timeout, |s| s.is_none())
+            .map_err(|_| anyhow!("encoder event lock poisoned"))?;
+        ensure!(!timeout.timed_out(), "encoder event deadline expired");
+        self.armed = false;
+        Ok(slot
+            .take()
+            .ok_or_else(|| anyhow!("encoder event missing"))??)
+    }
+}
+unsafe fn output_sample(info: MFT_OUTPUT_STREAM_INFO) -> Result<Option<IMFSample>> {
+    if info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32 != 0 {
+        return Ok(None);
+    }
+    ensure!(
+        info.cbSize <= crate::protocol::MAX_FRAME as u32,
+        "encoder output buffer exceeds limit"
+    );
+    let sample = MFCreateSample()?;
+    let buffer = if info.cbAlignment > 0 {
+        ensure!(
+            info.cbAlignment.is_power_of_two(),
+            "invalid encoder output alignment"
+        );
+        MFCreateAlignedMemoryBuffer(info.cbSize.max(1), info.cbAlignment - 1)?
+    } else {
+        MFCreateMemoryBuffer(info.cbSize.max(1))?
+    };
+    sample.AddBuffer(&buffer)?;
+    Ok(Some(sample))
+}
+unsafe fn encoded_bytes(sample: &IMFSample) -> Result<Vec<u8>> {
+    let buffer = sample.ConvertToContiguousBuffer()?;
+    let mut bytes = std::ptr::null_mut();
+    let mut length = 0;
+    buffer.Lock(&mut bytes, None, Some(&mut length))?;
+    // Validate before constructing a slice or allocating a compressed-frame
+    // copy; even a successful Lock may describe an empty output sample.
+    if bytes.is_null() || length == 0 || length as usize > crate::protocol::MAX_FRAME {
+        buffer.Unlock()?;
+        bail!("invalid encoded access unit size");
+    }
+    let encoded = std::slice::from_raw_parts(bytes, length as usize).to_vec();
+    buffer.Unlock()?;
+    Ok(encoded)
 }
 impl Drop for Encoder {
     fn drop(&mut self) {
@@ -229,21 +303,14 @@ impl Encoder {
         output.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High.0 as u32)?;
         transform.SetOutputType(output_id[0], &output, 0)?;
         transform.SetInputType(input_id[0], &media_type(video, &MFVideoFormat_NV12)?, 0)?;
-        let slot = Arc::new((Mutex::new(None), Condvar::new()));
         let generator: IMFMediaEventGenerator = transform.cast()?;
-        let callback = EventCallback {
-            generator,
-            slot: slot.clone(),
-        }
-        .into();
+        let events = EventPump::new(generator);
         let encoder = Self {
             transform,
             activation: activation.clone(),
             input: input_id[0],
             output: output_id[0],
-            callback,
-            slot,
-            armed: false,
+            events,
         };
         encoder
             .transform
@@ -253,35 +320,9 @@ impl Encoder {
             .ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
         Ok(encoder)
     }
-    unsafe fn event(&mut self) -> Result<u32> {
-        if !self.armed {
-            self.transform
-                .cast::<IMFMediaEventGenerator>()?
-                .BeginGetEvent(&self.callback, None)?;
-            self.armed = true;
-        }
-        let (lock, wake) = &*self.slot;
-        let slot = lock
-            .lock()
-            .map_err(|_| anyhow!("encoder event lock poisoned"))?;
-        let (mut slot, timeout) = wake
-            .wait_timeout_while(slot, Duration::from_secs(2), |s| s.is_none())
-            .map_err(|_| anyhow!("encoder event lock poisoned"))?;
-        ensure!(!timeout.timed_out(), "encoder event deadline expired");
-        self.armed = false;
-        Ok(slot
-            .take()
-            .ok_or_else(|| anyhow!("encoder event missing"))??)
-    }
     unsafe fn output(&self) -> Result<Vec<u8>> {
         let info = self.transform.GetOutputStreamInfo(self.output)?;
-        let sample = if info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32 == 0 {
-            let sample = MFCreateSample()?;
-            sample.AddBuffer(&MFCreateMemoryBuffer(info.cbSize.max(1))?)?;
-            Some(sample)
-        } else {
-            None
-        };
+        let sample = output_sample(info)?;
         let mut output = [MFT_OUTPUT_DATA_BUFFER {
             dwStreamID: self.output,
             pSample: ManuallyDrop::new(sample),
@@ -293,17 +334,7 @@ impl Encoder {
         drop(ManuallyDrop::take(&mut output[0].pEvents));
         result?;
         let sample = sample.ok_or_else(|| anyhow!("encoder returned no sample"))?;
-        let buffer = sample.ConvertToContiguousBuffer()?;
-        let mut bytes = std::ptr::null_mut();
-        let mut length = 0;
-        buffer.Lock(&mut bytes, None, Some(&mut length))?;
-        let encoded = std::slice::from_raw_parts(bytes, length as usize).to_vec();
-        buffer.Unlock()?;
-        ensure!(
-            !encoded.is_empty() && encoded.len() <= crate::protocol::MAX_FRAME,
-            "invalid encoded access unit size"
-        );
-        Ok(encoded)
+        encoded_bytes(&sample)
     }
 }
 
@@ -334,6 +365,14 @@ pub struct Capture {
     _manager: IMFDXGIDeviceManager,
     _device: ID3D11Device,
     _runtime: Runtime,
+}
+impl crate::media::Source for Capture {
+    fn poll(&mut self) -> Result<Option<Vec<u8>>> {
+        self.poll_access_unit()
+    }
+    fn request_keyframe(&self) -> Result<()> {
+        Capture::request_keyframe(self)
+    }
 }
 impl Capture {
     pub fn open(video: Video) -> Result<Self> {
@@ -489,7 +528,7 @@ impl Capture {
                 let event = if self.input_ready {
                     METransformNeedInput.0 as u32
                 } else {
-                    self.encoder.event()?
+                    self.encoder.events.wait(Duration::from_secs(2))?
                 };
                 match event {
                     event if event == METransformNeedInput.0 as u32 => {
@@ -588,5 +627,142 @@ impl Capture {
                 .SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &boolean(true))?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn documented_media_types_variants_and_compressed_output_buffers() {
+        unsafe {
+            let _runtime = Runtime::start().unwrap();
+            let video = Video::default();
+            let media = media_type(video, &MFVideoFormat_NV12).unwrap();
+            assert_eq!(media.GetGUID(&MF_MT_SUBTYPE).unwrap(), MFVideoFormat_NV12);
+            assert_eq!(
+                media.GetUINT64(&MF_MT_FRAME_SIZE).unwrap(),
+                (u64::from(video.width) << 32) | u64::from(video.height)
+            );
+            assert_eq!(
+                media.GetUINT64(&MF_MT_FRAME_RATE).unwrap(),
+                (60u64 << 32) | 1
+            );
+            assert_eq!(
+                media.GetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE).unwrap(),
+                MFNominalRange_16_235.0 as u32
+            );
+            assert_eq!(
+                media.GetUINT32(&MF_MT_YUV_MATRIX).unwrap(),
+                MFVideoTransferMatrix_BT709.0 as u32
+            );
+            let integer = uint(123);
+            assert_eq!(integer.Anonymous.Anonymous.vt, VT_UI4);
+            assert_eq!(integer.Anonymous.Anonymous.Anonymous.ulVal, 123);
+            for value in [false, true] {
+                let variant = boolean(value);
+                assert_eq!(variant.Anonymous.Anonymous.vt, VT_BOOL);
+                assert_eq!(
+                    variant.Anonymous.Anonymous.Anonymous.boolVal.as_bool(),
+                    value
+                );
+            }
+            assert!(output_sample(MFT_OUTPUT_STREAM_INFO {
+                dwFlags: MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32,
+                ..Default::default()
+            })
+            .unwrap()
+            .is_none());
+            for alignment in [0, 16, 64] {
+                let sample = output_sample(MFT_OUTPUT_STREAM_INFO {
+                    cbSize: 32,
+                    cbAlignment: alignment,
+                    ..Default::default()
+                })
+                .unwrap()
+                .unwrap();
+                assert!(encoded_bytes(&sample).is_err()); // Empty output must not become a raw null/zero-length slice.
+                let buffer = sample.GetBufferByIndex(0).unwrap();
+                let mut bytes = std::ptr::null_mut();
+                buffer.Lock(&mut bytes, None, None).unwrap();
+                std::ptr::copy_nonoverlapping(b"synthetic H264".as_ptr(), bytes, 14);
+                buffer.Unlock().unwrap();
+                buffer.SetCurrentLength(14).unwrap();
+                assert_eq!(encoded_bytes(&sample).unwrap(), b"synthetic H264");
+            }
+            assert!(output_sample(MFT_OUTPUT_STREAM_INFO {
+                cbSize: crate::protocol::MAX_FRAME as u32 + 1,
+                ..Default::default()
+            })
+            .is_err());
+            assert!(output_sample(MFT_OUTPUT_STREAM_INFO {
+                cbSize: 8,
+                cbAlignment: 3,
+                ..Default::default()
+            })
+            .is_err());
+            let empty = MFCreateSample().unwrap();
+            assert!(encoded_bytes(&empty).is_err());
+            let mut list = Activations {
+                list: std::ptr::null_mut(),
+                count: 0,
+            };
+            MFTEnumEx(
+                MFT_CATEGORY_VIDEO_ENCODER,
+                MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_LOCALMFT,
+                None,
+                None,
+                &mut list.list,
+                &mut list.count,
+            )
+            .unwrap();
+            assert!(list.count == 0 || !list.list.is_null());
+            drop(list);
+        }
+        assert!(Capture::open(Video {
+            width: 0,
+            ..Video::default()
+        })
+        .is_err());
+    }
+    #[test]
+    fn real_media_foundation_callbacks_preserve_late_events_and_error_status() {
+        unsafe {
+            let _runtime = Runtime::start().unwrap();
+            let session = MFCreateMediaSession(None).unwrap();
+            let generator: IMFMediaEventGenerator = session.cast().unwrap();
+            let mut pump = EventPump::new(generator.clone());
+            assert_eq!(
+                pump.callback
+                    .GetParameters(&mut 0, &mut 0)
+                    .unwrap_err()
+                    .code(),
+                windows::Win32::Foundation::E_NOTIMPL
+            );
+            assert!(pump.wait(Duration::from_millis(5)).is_err());
+            generator
+                .QueueEvent(
+                    METransformNeedInput.0 as u32,
+                    &GUID::zeroed(),
+                    windows::Win32::Foundation::S_OK,
+                    std::ptr::null(),
+                )
+                .unwrap();
+            assert_eq!(
+                pump.wait(Duration::from_secs(2)).unwrap(),
+                METransformNeedInput.0 as u32
+            );
+            generator
+                .QueueEvent(
+                    MEError.0 as u32,
+                    &GUID::zeroed(),
+                    windows::Win32::Foundation::E_FAIL,
+                    std::ptr::null(),
+                )
+                .unwrap();
+            assert!(pump.wait(Duration::from_secs(2)).is_err());
+            session.Shutdown().unwrap();
+            assert!(pump.wait(Duration::from_millis(5)).is_err());
+        }
     }
 }

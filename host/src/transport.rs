@@ -246,7 +246,7 @@ mod tests {
     fn turn_secrets_are_bounded_and_short_lived() {
         let t = Turn {
             username: "synthetic".into(),
-            password: "fixture".into(),
+            password: crate::signaling::session_id().unwrap(),
             expires: 3600,
         };
         assert!(t.validate(0).is_ok());

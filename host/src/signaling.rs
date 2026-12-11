@@ -16,9 +16,9 @@ use std::{
 };
 use tokio::net::TcpStream;
 use tokio_tungstenite::{
-    connect_async_with_config,
+    connect_async_tls_with_config,
     tungstenite::{protocol::WebSocketConfig, Message},
-    MaybeTlsStream, WebSocketStream,
+    Connector, MaybeTlsStream, WebSocketStream,
 };
 
 pub const SIGNAL_KIND: u16 = 21_731; // Application-specific inner rumor; not a registered NIP.
@@ -183,6 +183,16 @@ pub struct Mailbox {
 }
 impl Mailbox {
     pub async fn connect(keys: Keys, peer: PublicKey, relays: &[String]) -> Result<Self> {
+        Self::connect_using(keys, peer, relays, None).await
+    }
+    // The production entry point always uses the normal public-root connector.
+    // Private injection is used by isolated loopback TLS regression fixtures.
+    async fn connect_using(
+        keys: Keys,
+        peer: PublicKey,
+        relays: &[String],
+        connector: Option<Connector>,
+    ) -> Result<Self> {
         ensure!(
             (2..=4).contains(&relays.len()),
             "configure two to four independent Nostr relays"
@@ -201,11 +211,20 @@ impl Mailbox {
                 .max_frame_size(Some(MAX_SIGNAL));
             if let Ok(Ok((mut socket, _))) = tokio::time::timeout(
                 Duration::from_secs(5),
-                connect_async_with_config(relay, Some(config), false),
+                connect_async_tls_with_config(relay, Some(config), false, connector.clone()),
             )
             .await
             {
-                socket.send(Message::Text(request.clone().into())).await?;
+                if !matches!(
+                    tokio::time::timeout(
+                        Duration::from_secs(3),
+                        socket.send(Message::Text(request.clone().into()))
+                    )
+                    .await,
+                    Ok(Ok(()))
+                ) {
+                    continue;
+                }
                 let index = sinks.len();
                 let (sink, stream) = socket.split();
                 sinks.push(sink);
@@ -293,6 +312,124 @@ impl Mailbox {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn tls_relays_deliver_only_paired_fresh_messages_and_suppress_duplicates() {
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+        use std::sync::Arc;
+        use tokio::{net::TcpListener, sync::broadcast};
+        let certificate = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let der = CertificateDer::from(certificate.cert.der().to_vec());
+        let private = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+            certificate.key_pair.serialize_der(),
+        ));
+        let server = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![der.clone()], private)
+            .unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(der).unwrap();
+        let client = rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let connector = Connector::Rustls(Arc::new(client));
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server));
+        let (bus, _) = broadcast::channel::<String>(32);
+        let mut relays = Vec::new();
+        let mut tasks = Vec::new();
+        for _ in 0..2 {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            relays.push(format!(
+                "wss://localhost:{}",
+                listener.local_addr().unwrap().port()
+            ));
+            let acceptor = acceptor.clone();
+            let bus = bus.clone();
+            tasks.push(tokio::spawn(async move {
+                while let Ok((tcp,_))=listener.accept().await {
+                    let acceptor=acceptor.clone();let bus=bus.clone();let mut messages=bus.subscribe();
+                    tokio::spawn(async move {
+                        let Ok(tls)=acceptor.accept(tcp).await else {return;};
+                        let Ok(mut socket)=tokio_tungstenite::accept_async(tls).await else {return;};
+                        loop {tokio::select! {
+                            incoming=socket.next()=>{
+                                let Some(Ok(Message::Text(text)))=incoming else {return;};
+                                let value:serde_json::Value=serde_json::from_str(&text).unwrap();
+                                if value[0]=="EVENT" {let _=bus.send(serde_json::json!(["EVENT","evoparseq",value[1]]).to_string());}
+                                else {assert_eq!(value[0],"REQ");assert_eq!(value[2]["kinds"][0],1059);}
+                            }
+                            outgoing=messages.recv()=>{
+                                let Ok(message)=outgoing else {return;};
+                                if socket.send(Message::Text(message.into())).await.is_err(){return;}
+                            }
+                        }}
+                    });
+                }
+            }));
+        }
+        let a = Keys::generate();
+        let b = Keys::generate();
+        let unpaired = Keys::generate();
+        let mut am =
+            Mailbox::connect_using(a.clone(), b.public_key(), &relays, Some(connector.clone()))
+                .await
+                .unwrap();
+        let mut bm =
+            Mailbox::connect_using(b.clone(), a.public_key(), &relays, Some(connector.clone()))
+                .await
+                .unwrap();
+        for noise in [
+            "not-json",
+            "{}",
+            "[\"NOTICE\",\"fixture\"]",
+            "[\"EVENT\",\"other\",{}]",
+            "[\"EVENT\",\"evoparseq\",{}]",
+        ] {
+            bus.send(noise.into()).unwrap();
+        }
+        let first = Signal::new(session_id().unwrap(), Body::Reject).unwrap();
+        let alien = seal(&unpaired, b.public_key(), &first).unwrap();
+        bus.send(serde_json::json!(["EVENT", "evoparseq", alien]).to_string())
+            .unwrap();
+        am.send(&first).await.unwrap();
+        assert_eq!(
+            bm.receive(Some(&first.session)).await.unwrap().session,
+            first.session
+        );
+        // The same gift arrives via both relays and is sent again: only a new
+        // inner session/type may be accepted, independent of the outer event ID.
+        am.send(&first).await.unwrap();
+        let second = Signal::new(session_id().unwrap(), Body::Unavailable).unwrap();
+        am.send(&second).await.unwrap();
+        assert_eq!(bm.receive(None).await.unwrap().session, second.session);
+        let response = Signal::new(second.session.clone(), Body::Reject).unwrap();
+        bm.send(&response).await.unwrap();
+        assert_eq!(
+            am.receive(Some(&second.session)).await.unwrap().session,
+            second.session
+        );
+        assert!(Mailbox::connect(a.clone(), b.public_key(), &[])
+            .await
+            .is_err());
+        for url in ["ws://localhost", "wss://user:secret@localhost", "invalid"] {
+            assert!(
+                Mailbox::connect(a.clone(), b.public_key(), &[url.into(), relays[0].clone()])
+                    .await
+                    .is_err()
+            );
+        }
+        let dead = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = dead.local_addr().unwrap().port();
+        drop(dead);
+        let unavailable = vec![format!("wss://localhost:{port}"); 2];
+        assert!(
+            Mailbox::connect_using(a, b.public_key(), &unavailable, Some(connector))
+                .await
+                .is_err()
+        );
+        for task in tasks {
+            task.abort();
+        }
+    }
     #[test]
     fn synthetic_pairing_encryption_expiry_and_sender_authentication() {
         let a = Keys::generate();

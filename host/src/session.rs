@@ -1,73 +1,33 @@
 //! Experimental video-only session, separate from all existing client sessions.
+#[cfg(test)]
+#[path = "session_tests.rs"]
+mod tests;
 use crate::{
-    config::Video,
+    config::{Settings, Video},
+    media::Worker,
     protocol::{Assembly, Channel, Header, MAX_FRAME},
     recovery::Pacer,
-    route::{Attempt, Failure, Mode, Plan},
+    route::{Attempt, Failure, Plan},
     signaling::{session_id, Body, Mailbox, Signal},
     transport::{Endpoint, Turn, Unreachable},
 };
 use anyhow::{anyhow, bail, ensure, Result};
 use dtls::conn::DTLSConn;
 use nostr::prelude::*;
-use serde::Deserialize;
 use std::{
-    io::{Read, Write},
-    path::{Path, PathBuf},
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
-    },
+    path::Path,
+    sync::atomic::Ordering,
     time::{Duration, Instant},
 };
+use tokio::io::{AsyncWrite, AsyncWriteExt};
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Settings {
-    pub identity: PathBuf,
-    pub peer: String,
-    pub relays: Vec<String>,
-    #[serde(default)]
-    pub video: Video,
-    /// automatic, direct, or relay. Only affects this experimental application.
-    pub route: String,
-}
-impl Settings {
-    pub fn read(path: &Path) -> Result<Self> {
-        let mut bytes = Vec::new();
-        std::fs::File::open(path)?
-            .take(16 * 1024 + 1)
-            .read_to_end(&mut bytes)?;
-        ensure!(bytes.len() <= 16 * 1024, "settings file too large");
-        let settings: Self = serde_json::from_slice(&bytes)?;
-        settings.video.validate()?;
-        settings.mode()?;
-        PublicKey::from_hex(&settings.peer)?;
-        ensure!(
-            (2..=4).contains(&settings.relays.len()),
-            "configure two to four Nostr relays"
-        );
-        Ok(settings)
-    }
-    fn mode(&self) -> Result<Mode> {
-        match self.route.as_str() {
-            "automatic" => Ok(Mode::Automatic),
-            "direct" => Ok(Mode::DirectOnly),
-            "relay" => Ok(Mode::RelayOnly),
-            "turn-udp" => Ok(Mode::TurnUdpOnly),
-            "turn-tcp" => Ok(Mode::TurnTcpOnly),
-            "turn-tls" => Ok(Mode::TurnTlsOnly),
-            _ => bail!("unknown route mode"),
-        }
-    }
-    async fn mailbox(&self) -> Result<Mailbox> {
-        Mailbox::connect(
-            crate::identity::load(&self.identity)?,
-            PublicKey::from_hex(&self.peer)?,
-            &self.relays,
-        )
-        .await
-    }
+async fn mailbox(settings: &Settings) -> Result<Mailbox> {
+    Mailbox::connect(
+        crate::identity::load(&settings.identity)?,
+        PublicKey::from_hex(&settings.peer)?,
+        &settings.relays,
+    )
+    .await
 }
 fn route_id(attempt: Attempt) -> u8 {
     match attempt {
@@ -92,11 +52,12 @@ fn route(value: u8) -> Result<Attempt> {
 pub async fn receive(settings: &Settings, output: &Path) -> Result<()> {
     // create_new prevents overwriting an existing recording. Recording is a
     // deliberate diagnostic command, not the eventual product client GUI.
-    let mut file = std::fs::OpenOptions::new()
+    let mut file = tokio::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(output)?;
-    let mut mailbox = settings.mailbox().await?;
+        .open(output)
+        .await?;
+    let mut mailbox = mailbox(settings).await?;
     let mut plan = Plan::new(settings.mode()?, true)?;
     while let Some(attempt) = plan.current() {
         let id = session_id()?;
@@ -138,7 +99,7 @@ pub async fn receive(settings: &Settings, output: &Path) -> Result<()> {
     bail!("no permitted route established an authenticated session")
 }
 pub async fn serve(settings: &Settings) -> Result<()> {
-    let mut mailbox = settings.mailbox().await?;
+    let mut mailbox = mailbox(settings).await?;
     let mode = settings.mode()?;
     loop {
         let request = tokio::select! {result=mailbox.receive(None)=>result?,_=tokio::signal::ctrl_c()=>return Ok(())};
@@ -206,56 +167,25 @@ pub async fn serve(settings: &Settings) -> Result<()> {
     }
 }
 
-struct Worker {
-    stop: Arc<AtomicBool>,
-    force: Arc<AtomicBool>,
-    thread: Option<std::thread::JoinHandle<()>>,
-}
-impl Drop for Worker {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
-    }
-}
-fn capture(video: Video) -> (Worker, tokio::sync::mpsc::Receiver<Result<Vec<u8>>>) {
-    let (tx, rx) = tokio::sync::mpsc::channel(1);
-    let stop = Arc::new(AtomicBool::new(false));
-    let force = Arc::new(AtomicBool::new(false));
-    let worker_stop = stop.clone();
-    let worker_force = force.clone();
-    let thread = std::thread::spawn(move || {
-        let result = (|| -> Result<()> {
-            let mut capture = crate::windows::Capture::open(video)?;
-            while !worker_stop.load(Ordering::Relaxed) {
-                if worker_force.swap(false, Ordering::Relaxed) {
-                    capture.request_keyframe()?;
-                }
-                let Some(bytes) = capture.poll_access_unit()? else {
-                    continue;
-                };
-                if tx.blocking_send(Ok(bytes)).is_err() {
-                    break;
-                }
-            }
-            Ok(())
-        })();
-        if let Err(error) = result {
-            let _ = tx.blocking_send(Err(error));
-        }
-    });
-    (
-        Worker {
-            stop,
-            force,
-            thread: Some(thread),
-        },
-        rx,
-    )
-}
 async fn send_video(connection: &DTLSConn, video: Video, datagram: u16) -> Result<()> {
-    let (worker, mut frames) = capture(video);
+    send_worker(
+        connection,
+        video,
+        datagram,
+        Worker::spawn(move || crate::windows::Capture::open(video)),
+    )
+    .await
+}
+async fn send_worker(
+    connection: &DTLSConn,
+    video: Video,
+    datagram: u16,
+    mut worker: Worker,
+) -> Result<()> {
+    ensure!(
+        (576..=1100).contains(&datagram),
+        "invalid negotiated datagram limit"
+    );
     let start = Instant::now();
     let mut sequence = 0u32;
     let mut frame = 0u32;
@@ -265,39 +195,32 @@ async fn send_video(connection: &DTLSConn, video: Video, datagram: u16) -> Resul
     let mut pacer = Pacer::new(u64::from(video.bitrate).saturating_mul(12) / 10)?;
     let mut feedback = [0u8; 1100];
     let payload_limit = usize::from(datagram) - crate::protocol::HEADER;
-    let result=async {
-        loop {
-            tokio::select! {
-                next=frames.recv()=>{
-                    let bytes=next.ok_or_else(||anyhow!("capture worker stopped"))??;
-                    let keyframe=crate::h264::idr(&bytes)?;
-                    let parts=bytes.len().div_ceil(payload_limit);ensure!(bytes.len()<=MAX_FRAME && parts<=crate::protocol::MAX_PARTS,"encoded frame exceeds negotiated fragment budget");
-                    let timestamp_us=start.elapsed().as_micros().min(u64::MAX as u128) as u64;
-                    for (part,payload) in bytes.chunks(payload_limit).enumerate() {
-                        Header {channel:Channel::Video,keyframe,sequence,frame,part:part as u16,parts:parts as u16,timestamp_us,generation:0}.encode(payload,&mut packet)?;
-                        let at=pacer.schedule(start.elapsed().as_micros().min(u64::MAX as u128) as u64,packet.len()+64)?;
-                        tokio::time::sleep_until(tokio::time::Instant::from_std(start+Duration::from_micros(at))).await;
-                        connection.write(&packet,Some(Duration::from_secs(2))).await?;sequence=sequence.wrapping_add(1);
-                    }
-                    frame=frame.wrapping_add(1);
+    loop {
+        tokio::select! {
+            next=worker.frames.recv()=>{
+                let bytes=next.ok_or_else(||anyhow!("capture worker stopped"))??;
+                let keyframe=crate::h264::idr(&bytes)?;
+                let parts=bytes.len().div_ceil(payload_limit);ensure!(bytes.len()<=MAX_FRAME && parts<=crate::protocol::MAX_PARTS,"encoded frame exceeds negotiated fragment budget");
+                let timestamp_us=start.elapsed().as_micros().min(u64::MAX as u128) as u64;
+                for (part,payload) in bytes.chunks(payload_limit).enumerate() {
+                    Header {channel:Channel::Video,keyframe,sequence,frame,part:part as u16,parts:parts as u16,timestamp_us,generation:0}.encode(payload,&mut packet)?;
+                    let at=pacer.schedule(start.elapsed().as_micros().min(u64::MAX as u128) as u64,packet.len()+64)?;
+                    tokio::time::sleep_until(tokio::time::Instant::from_std(start+Duration::from_micros(at))).await;
+                    connection.write(&packet,Some(Duration::from_secs(2))).await?;sequence=sequence.wrapping_add(1);
                 }
-                received=connection.read(&mut feedback,None)=>{
-                    let length=received?;let (header,payload)=Header::decode(&feedback[..length])?;
-                    ensure!(header.channel==Channel::Feedback && payload==[1],"unexpected session feedback");
-                    worker.force.store(true,Ordering::Relaxed);
-                }
+                frame=frame.wrapping_add(1);
+            }
+            received=connection.read(&mut feedback,None)=>{
+                let length=received?;let (header,payload)=Header::decode(&feedback[..length])?;
+                ensure!(header.channel==Channel::Feedback && payload==[1],"unexpected session feedback");
+                worker.force.store(true,Ordering::Relaxed);
             }
         }
-    }.await;
-    // Drop receiver before joining, releasing a worker blocked on its one-slot
-    // channel. Worker Drop alone cannot safely unblock a blocking_send.
-    drop(frames);
-    drop(worker);
-    result
+    }
 }
-async fn receive_video(
+async fn receive_video<W: AsyncWrite + Unpin>(
     connection: &DTLSConn,
-    file: &mut std::fs::File,
+    file: &mut W,
     datagram: u16,
 ) -> Result<()> {
     let start = Instant::now();
@@ -318,7 +241,7 @@ async fn receive_video(
             payload,
             start.elapsed().as_micros().min(u64::MAX as u128) as u64,
         )? {
-            file.write_all(&frame)?;
+            file.write_all(&frame).await?;
         }
         if assembly.needs_keyframe() && last_request.elapsed() >= Duration::from_millis(100) {
             Header {

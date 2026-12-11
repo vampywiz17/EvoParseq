@@ -154,7 +154,7 @@ real local ICE/DTLS exchange. These do not establish live hardware encoding,
 public relay availability, Internet routing or input-to-photon performance.
 The Sonar new-code coverage gate stays at 80%; actual host execution must be
 included in CI, with no production-source exclusions. This branch remains a
-draft while required checks, coverage and physical-GPU/live-route tests remain.
+under development while required checks, coverage and physical-GPU/live-route tests remain.
 
 Supported interface references checked during implementation:
 
