@@ -1,6 +1,7 @@
 //! Independent experimental host. No dependency on the existing client runtime.
 pub mod config;
 pub mod congestion;
+pub mod diagnostics;
 pub mod h264;
 #[cfg(windows)]
 pub mod identity;

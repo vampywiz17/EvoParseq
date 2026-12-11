@@ -19,14 +19,19 @@ driver, administrator permission or public signaling listener is installed.
 DXGI Desktop Duplication supplies the first output of the primary adapter.
 D3D11 video processing converts/scales BGRA to studio-range BT.709 NV12, then
 passes allocator-managed GPU samples to an asynchronous hardware-enumerated
-Media Foundation H.264 encoder. Low-latency, CBR and zero B-frame properties
-must be accepted. A rejected encoder is shut down before trying another;
+Media Foundation H.264 encoder. MFTEnum2 binds hardware-only enumeration to the
+capture/D3D adapter's LUID; software and remote DXGI adapters are rejected.
+Low-latency and CBR properties must be accepted. High profile requires an
+accepted zero B-frame setting or a verified zero property readback. If this
+optional driver property cannot establish zero, Baseline profile enforces no
+B-slices instead, at a possible compression-efficiency cost. A rejected encoder is shut down before trying another;
 there is no software encoding fallback. Format conversion/output texture writes
 are necessary, so this is **GPU-resident processing**, not Zero copy mode.
 Only compressed H.264 is copied into CPU memory. Property acceptance and hardware
 enumeration are not measurements of latency or proof of internal driver work.
 
-Current defaults: 1920x1080, 60 FPS maximum, 20 Mbit/s H.264 High, 8-bit 4:2:0.
+Current defaults: 1920x1080, 60 FPS maximum, 20 Mbit/s H.264 High (Baseline when
+the driver's zero-B-frame property is unavailable), 8-bit 4:2:0.
 Desktop changes drive capture; unchanged frames are not duplicated. Rotated
 outputs, HDR, display hotplug recovery, pointer composition and multiple outputs
 are not implemented. Unsupported resources/configurations fail explicitly.
@@ -182,6 +187,51 @@ credential-generation backend or credential renewal is embedded in this stage.
 Do not put real identities, credentials, recordings or profiles into tests/CI.
 
 ## Validation and release boundary
+
+### Opt-in connection and hardware-initialization diagnostics
+
+The experimental client entry point has its own opt-in log switch; the normal
+account UI's logging setting does not enable this separate entry point:
+
+```powershell
+.\EvoParseq.exe --experimental-host .\client-settings.json --log .\client-connection.jsonl
+Get-Content .\client-connection.jsonl -Tail 40
+```
+
+Use a separate `.jsonl` file. The existing bounded asynchronous writer rotates
+at 5 MiB and drains on exit, including errors. No logger thread is started by
+the experimental entry point unless `--log` is supplied. Upstream transport
+debug logging is filtered out; `RUST_LOG` is not a supported switch here.
+
+For host-side setup/MFT diagnostics, append `--diagnostics`. Its controlled
+JSON metadata goes to stderr, optionally captured with PowerShell:
+
+```powershell
+.\evoparseq-host.exe serve .\host-settings.json --diagnostics 2>&1 | Tee-Object -FilePath .\host-diagnostics.log
+```
+
+These flags require the updated diagnostic build. Connection records distinguish
+`identity_load`, `nostr_connect`, `nostr_connect_request`, `nostr_offer_wait`,
+`ice_agent_create`, `ice_gather`, `nostr_answer_publish`, `ice_connect`,
+`dtls_handshake` and `video_receive`. Stages report start/completion/failure and
+elapsed milliseconds. An unfinished stage can also mean cancellation; it does
+not establish a network failure. An authenticated selected route is logged only
+after DTLS succeeds. Relay control replies distinguish socket writes from relay
+publication acknowledgements, subscription closure, rate limits and unsupported
+AUTH challenges. Rejected encrypted envelopes have an unclassified cause.
+
+Host diagnostics additionally report the selected DXGI adapter's vendor/device
+IDs, the number of enumerated hardware H.264 MFTs, each MFT configuration stage
+and a rejected candidate's HRESULT when available. Hardware availability does
+not establish that an MFT accepts this device/configuration. Adapter
+identity is required for encoder binding; a failed identity query stops setup.
+The selected H.264 profile and zero-B-frame evidence are reported. Hardware-only,
+low latency and zero-B-frame requirements remain unchanged.
+
+Records contain no public/private identity keys, IP addresses, relay URLs,
+candidate strings, ICE/TURN credentials, certificates, arbitrary relay text or
+media. New connection instrumentation is confined to setup/session boundaries; no per-frame logging,
+packet capture, routing/timer changes or software fallback is introduced.
 
 Offline tests cover wire limits, reordering/duplicates, missing frame recovery,
 sequence wrapping, selective ACKs, reliable byte/count/deadline limits, RTT sample

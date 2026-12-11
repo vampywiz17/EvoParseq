@@ -1,5 +1,6 @@
 //! Standard ICE/DTLS below the independent EvoParseq application protocol.
 //! No RTP, SCTP, Parsec/Phaze session runtime or second GUI is linked.
+use crate::diagnostics::step;
 use crate::{negotiation::Hello, route::Attempt, signaling::Description};
 use anyhow::{anyhow, ensure, Result};
 use dtls::{
@@ -115,16 +116,16 @@ impl Endpoint {
             Box::pin(async {})
         }));
         self.agent.gather_candidates()?;
-        tokio::time::timeout(Duration::from_secs(10), wait)
-            .await
-            .map_err(|_| Unreachable)??;
-        let candidates = self
-            .agent
-            .get_local_candidates()
-            .await?
-            .iter()
-            .map(|c| c.marshal())
-            .collect();
+        step("ice_gather", async {
+            tokio::time::timeout(Duration::from_secs(10), wait)
+                .await
+                .map_err(|_| Unreachable)??;
+            Ok(())
+        })
+        .await?;
+        let gathered = self.agent.get_local_candidates().await?;
+        log::info!(target:crate::diagnostics::TARGET,"local_candidates={} host={} server_reflexive={} relay={}",gathered.len(),gathered.iter().filter(|c|c.candidate_type()==CandidateType::Host).count(),gathered.iter().filter(|c|c.candidate_type()==CandidateType::ServerReflexive).count(),gathered.iter().filter(|c|c.candidate_type()==CandidateType::Relay).count());
+        let candidates = gathered.iter().map(|c| c.marshal()).collect();
         let (ufrag, password) = self.agent.get_local_user_credentials().await;
         let description = Description {
             ufrag,
@@ -145,23 +146,28 @@ impl Endpoint {
             self.agent.add_remote_candidate(&candidate)?;
         }
         let (_cancel, rx) = mpsc::channel(1);
-        let raw: Arc<dyn webrtc_util::Conn + Send + Sync> = if client {
-            tokio::time::timeout(
-                Duration::from_secs(8),
-                self.agent
-                    .dial(rx, remote.ufrag.clone(), remote.password.clone()),
-            )
-            .await
-            .map_err(|_| Unreachable)??
-        } else {
-            tokio::time::timeout(
-                Duration::from_secs(8),
-                self.agent
-                    .accept(rx, remote.ufrag.clone(), remote.password.clone()),
-            )
-            .await
-            .map_err(|_| Unreachable)??
-        };
+        log::info!(target:crate::diagnostics::TARGET,"remote_candidates={}",remote.candidates.len());
+        let raw: Arc<dyn webrtc_util::Conn + Send + Sync> = step("ice_connect", async {
+            let raw: Arc<dyn webrtc_util::Conn + Send + Sync> = if client {
+                tokio::time::timeout(
+                    Duration::from_secs(8),
+                    self.agent
+                        .dial(rx, remote.ufrag.clone(), remote.password.clone()),
+                )
+                .await
+                .map_err(|_| Unreachable)??
+            } else {
+                tokio::time::timeout(
+                    Duration::from_secs(8),
+                    self.agent
+                        .accept(rx, remote.ufrag.clone(), remote.password.clone()),
+                )
+                .await
+                .map_err(|_| Unreachable)??
+            };
+            Ok(raw)
+        })
+        .await?;
         ensure!(
             self.agent.get_selected_candidate_pair().is_some(),
             "ICE completed without selected-pair evidence"
@@ -192,11 +198,14 @@ impl Endpoint {
             mtu: 1200,
             ..Default::default()
         };
-        Ok(tokio::time::timeout(
-            Duration::from_secs(8),
-            DTLSConn::new(raw, config, client, None),
-        )
-        .await??)
+        step("dtls_handshake", async {
+            Ok(tokio::time::timeout(
+                Duration::from_secs(8),
+                DTLSConn::new(raw, config, client, None),
+            )
+            .await??)
+        })
+        .await
     }
     pub fn selected_route(&self) -> Option<&'static str> {
         self.agent.get_selected_candidate_pair().map(|pair| {

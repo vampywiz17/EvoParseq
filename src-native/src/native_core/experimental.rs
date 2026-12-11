@@ -44,7 +44,7 @@ where
 
 pub(super) fn run(path: &Path) -> Result<()> {
     // Validate before creating a window or opening any network connection.
-    let settings = Settings::read(path)?;
+    let settings = Settings::read(path).context("Cannot read experimental client configuration")?;
     let lifecycle = create_window()?;
     let window = &lifecycle.0;
     let pipeline = Pipeline::start(
@@ -66,6 +66,32 @@ pub(super) fn run(path: &Path) -> Result<()> {
             local(window, || pipeline.native_failure()),
         ));
     pipeline.stop();
+    result
+}
+pub(super) fn run_logged(path: &Path, log_path: &Path) -> Result<()> {
+    anyhow::ensure!(
+        log_path != path
+            && log_path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("jsonl")),
+        "Use a separate .jsonl diagnostic log file"
+    );
+    crate::event_log::initialize(log_path.to_path_buf(), true)
+        .context("Cannot open experimental diagnostic log")?;
+    let _guard = crate::event_log::Guard;
+    super::experimental_log::install()?;
+    crate::event_log::record(
+        "INFO",
+        "experimental_connection_started",
+        serde_json::json!({"protocol":"EvoParseq","diagnostic_schema":1}),
+    );
+    let result = run(path);
+    crate::event_log::record(
+        if result.is_ok() { "INFO" } else { "ERROR" },
+        "experimental_connection_finished",
+        serde_json::json!({"success":result.is_ok()}),
+    );
     result
 }
 fn create_window() -> Result<SessionWindow> {
@@ -161,6 +187,12 @@ mod tests {
     #[test]
     fn missing_configuration_fails_before_network_or_desktop_access() {
         assert!(run(Path::new("missing-isolated-evoparseq-viewer-settings.json")).is_err());
+        assert!(run_logged(
+            Path::new("missing-isolated-evoparseq-viewer-settings.json"),
+            Path::new("identity.dpapi")
+        )
+        .is_err());
+        assert!(run_logged(Path::new("same.jsonl"), Path::new("same.jsonl")).is_err());
     }
     #[test]
     fn view_only_window_handles_local_controls_cancellation_and_decoder_failure() {

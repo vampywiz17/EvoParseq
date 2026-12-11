@@ -47,6 +47,12 @@ fn executable_dispatch_is_bounded_and_does_not_replace_identity_or_recordings() 
     let config = root.join("absent.json");
     let config = config.to_str().unwrap();
     assert!(!run(&["serve", config]).status.success());
+    let diagnostic = run(&["serve", config, "--diagnostics"]);
+    assert!(!diagnostic.status.success());
+    let diagnostic = String::from_utf8_lossy(&diagnostic.stderr);
+    assert!(diagnostic.contains("diagnostic_schema=1 state=enabled"));
+    assert!(!diagnostic.contains("invalid arguments"));
+    assert!(run(&["--version", "--diagnostics"]).status.success());
     assert!(!run(&["receive", config, output]).status.success());
     std::fs::remove_file(identity).unwrap();
     std::fs::remove_file(output).unwrap();

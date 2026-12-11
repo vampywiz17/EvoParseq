@@ -10,7 +10,14 @@ async fn main() -> Result<()> {
     };
     use std::{io::Write, path::Path};
     let args: Vec<String> = std::env::args().skip(1).collect();
-    match args.as_slice() {
+    let diagnostics = args.last().is_some_and(|arg| arg == "--diagnostics");
+    let args = if diagnostics {
+        evoparseq_host::diagnostics::enable_console()?;
+        &args[..args.len() - 1]
+    } else {
+        &args[..]
+    };
+    match args {
         [version] if version=="--version"=>println!("EvoParseq experimental host {}",env!("CARGO_PKG_VERSION")),
         [command,path] if command=="init"=>println!("Pair this public key out of band: {}",identity::create(Path::new(path))?.to_hex()),
         [command,output,frames] if command=="capture"=>{
@@ -22,7 +29,7 @@ async fn main() -> Result<()> {
         }
         [command,config] if command=="serve"=>session::serve(&Settings::read(Path::new(config))?).await?,
         [command,config,output] if command=="receive"=>session::receive(&Settings::read(Path::new(config))?,Path::new(output)).await?,
-        []=>println!("Experimental, video-only EvoParseq host\n  init <identity.dpapi>\n  capture <new-output.h264> <1..600 frames>\n  serve <host-settings.json>\n  receive <host-settings.json> <new-output.h264>\n  --version\nNo Parsec/Phaze account, GUI, audio or input service is started."),
+        []=>println!("Experimental, video-only EvoParseq host\n  init <identity.dpapi>\n  capture <new-output.h264> <1..600 frames>\n  serve <host-settings.json>\n  receive <host-settings.json> <new-output.h264>\n  --version\nAppend --diagnostics for controlled setup/MFT metadata on stderr.\nNo Parsec/Phaze account, GUI, audio or input service is started."),
         _=>bail!("invalid arguments; run without arguments for usage"),
     }
     Ok(())

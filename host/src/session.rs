@@ -5,6 +5,7 @@ mod tests;
 use crate::{
     config::{Settings, Video},
     congestion::{adaptive_frame_budget, Controller, Feedback},
+    diagnostics::step,
     media::Worker,
     protocol::{Assembly, Channel, Header, MAX_FRAME},
     recovery::{Ack, AckCadence, Pacer},
@@ -23,10 +24,13 @@ use std::{
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 
 async fn mailbox(settings: &Settings) -> Result<Mailbox> {
-    Mailbox::connect(
-        crate::identity::load(&settings.identity)?,
-        PublicKey::from_hex(&settings.peer)?,
-        &settings.relays,
+    let keys = step("identity_load", async {
+        crate::identity::load(&settings.identity)
+    })
+    .await?;
+    step(
+        "nostr_connect",
+        Mailbox::connect(keys, PublicKey::from_hex(&settings.peer)?, &settings.relays),
     )
     .await
 }
@@ -94,32 +98,39 @@ pub async fn receive_into(
     let mut plan = Plan::new(settings.mode()?, true)?;
     while let Some(attempt) = plan.current() {
         let id = session_id()?;
-        let offer = tokio::select! {result=&mut stop=>return result,result=async {mailbox
+        let offer = tokio::select! {result=&mut stop=>return result,result=async {step("nostr_connect_request",mailbox
             .send(&Signal::new(
                 id.clone(),
                 Body::Connect {
                     route: route_id(attempt),
                     video: settings.video,
                 },
-            )?)
+            )?))
             .await?;
-        mailbox.receive(Some(&id)).await}=>result?};
+        step("nostr_offer_wait",mailbox.receive(Some(&id))).await}=>result?};
         if matches!(offer.body, Body::Unavailable) {
+            log::warn!(target:crate::diagnostics::TARGET,"host_reported_route_unavailable=true");
             plan.failed(Failure::Unreachable);
             continue;
         }
         let Body::Offer { description, turn } = offer.body else {
             bail!("host rejected the connection attempt");
         };
-        let endpoint = Endpoint::new(attempt, turn.as_ref(), false).await?;
+        let endpoint = step(
+            "ice_agent_create",
+            Endpoint::new(attempt, turn.as_ref(), false),
+        )
+        .await?;
         let mut active = None;
         let result = tokio::select! {result=&mut stop=>result,result=async {
-            mailbox.send(&Signal::new(id.clone(),Body::Answer {description:endpoint.description().await?})?).await?;
+            let local=endpoint.description().await?;
+            step("nostr_answer_publish",mailbox.send(&Signal::new(id.clone(),Body::Answer {description:local})?)).await?;
             active=Some(endpoint.establish(&description,true).await?);
             let datagram=crate::negotiation::Hello::implemented().negotiate(&crate::negotiation::Hello::decode(&description.hello)?,crate::negotiation::H264)?.max_datagram;
             plan.selected(attempt)?;
             println!("Authenticated EvoParseq H.264; route={}",endpoint.selected_route().unwrap_or("Unknown"));
-            receive_frames(active.as_ref().unwrap(),sink,datagram).await
+            log::info!(target:crate::diagnostics::TARGET,"authenticated_route={}",endpoint.selected_route().unwrap_or("Unknown"));
+            step("video_receive",receive_frames(active.as_ref().unwrap(),sink,datagram)).await
         }=>result};
         if let Some(connection) = active {
             let _ = connection.close().await;
@@ -186,8 +197,8 @@ pub async fn serve(settings: &Settings) -> Result<()> {
                 }
                 Err(error)=>return Err(error),
             };
-            mailbox.send(&Signal::new(request.session.clone(),Body::Offer {description,turn})?).await?;
-            let answer=mailbox.receive(Some(&request.session)).await?;
+            step("nostr_offer_publish",mailbox.send(&Signal::new(request.session.clone(),Body::Offer {description,turn})?)).await?;
+            let answer=step("nostr_answer_wait",mailbox.receive(Some(&request.session))).await?;
             let Body::Answer {description}=answer.body else {bail!("expected authenticated answer");};
             let connection=endpoint.establish(&description,false).await?;
             let datagram=crate::negotiation::Hello::implemented().negotiate(&crate::negotiation::Hello::decode(&description.hello)?,crate::negotiation::H264)?.max_datagram;

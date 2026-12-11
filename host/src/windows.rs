@@ -11,7 +11,7 @@ use std::{
 use windows::{
     core::{implement, Interface, GUID},
     Win32::{
-        Foundation::{HMODULE, RECT, VARIANT_TRUE},
+        Foundation::{HMODULE, LUID, RECT, VARIANT_TRUE},
         Graphics::{
             Direct3D::*,
             Direct3D10::ID3D10Multithread,
@@ -118,6 +118,42 @@ unsafe fn boolean(value: bool) -> VARIANT {
             }),
         },
     }
+}
+
+unsafe fn variant_is_zero_uint(value: &VARIANT) -> bool {
+    value.Anonymous.Anonymous.vt == VT_UI4 && value.Anonymous.Anonymous.Anonymous.ulVal == 0
+}
+
+unsafe fn zero_b_frame_profile(codec: &ICodecAPI) -> u32 {
+    let set = codec.SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &uint(0));
+    let verified = set.is_ok()
+        || codec
+            .GetValue(&CODECAPI_AVEncMPVDefaultBPictureCount)
+            .is_ok_and(|value| variant_is_zero_uint(&value));
+    profile_for_zero_b_frames(verified)
+}
+
+fn profile_for_zero_b_frames(property_verified: bool) -> u32 {
+    if property_verified {
+        eAVEncH264VProfile_High.0 as u32
+    } else {
+        // H.264 Baseline forbids B-slices. A driver without this optional
+        // CodecAPI property must not silently use High with unknown reordering.
+        eAVEncH264VProfile_Base.0 as u32
+    }
+}
+
+// Documented MFTEnum2 adapter binding: the encoder and its D3D manager must
+// belong to the same adapter. No cross-adapter or software fallback.
+unsafe fn adapter_attributes(luid: LUID) -> Result<IMFAttributes> {
+    let mut attributes = None;
+    MFCreateAttributes(&mut attributes, 1)?;
+    let attributes = attributes.context("encoder adapter attributes missing")?;
+    let mut bytes = [0; 8];
+    bytes[..4].copy_from_slice(&luid.LowPart.to_le_bytes());
+    bytes[4..].copy_from_slice(&luid.HighPart.to_le_bytes());
+    attributes.SetBlob(&MFT_ENUM_ADAPTER_LUID, &bytes)?;
+    Ok(attributes)
 }
 
 unsafe fn media_type(video: Video, subtype: &GUID) -> Result<IMFMediaType> {
@@ -230,7 +266,7 @@ impl Drop for Encoder {
     }
 }
 impl Encoder {
-    unsafe fn create(video: Video, manager: &IMFDXGIDeviceManager) -> Result<Self> {
+    unsafe fn create(video: Video, manager: &IMFDXGIDeviceManager, luid: LUID) -> Result<Self> {
         let input = MFT_REGISTER_TYPE_INFO {
             guidMajorType: MFMediaType_Video,
             guidSubtype: MFVideoFormat_NV12,
@@ -243,20 +279,34 @@ impl Encoder {
             list: std::ptr::null_mut(),
             count: 0,
         };
-        MFTEnumEx(
-            MFT_CATEGORY_VIDEO_ENCODER,
-            MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER,
-            Some(&input),
-            Some(&output),
-            &mut list.list,
-            &mut list.count,
-        )?;
+        crate::diagnostics::sync_step("mft_enumerate", || {
+            let attributes = adapter_attributes(luid)?;
+            MFTEnum2(
+                MFT_CATEGORY_VIDEO_ENCODER,
+                MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER,
+                Some(&input),
+                Some(&output),
+                &attributes,
+                &mut list.list,
+                &mut list.count,
+            )?;
+            Ok(())
+        })?;
+        log::info!(target:crate::diagnostics::TARGET,"hardware_h264_candidates={}",list.count);
         if !list.list.is_null() {
             for index in 0..list.count {
                 if let Some(activation) = &*list.list.add(index as usize) {
                     match Self::activate(activation, video, manager) {
-                        Ok(encoder) => return Ok(encoder),
-                        Err(_) => {
+                        Ok(encoder) => {
+                            log::info!(target:crate::diagnostics::TARGET,"mft_candidate={index} accepted=true");
+                            return Ok(encoder);
+                        }
+                        Err(error) => {
+                            let hresult = error
+                                .downcast_ref::<windows::core::Error>()
+                                .map(|e| format!("0x{:08X}", e.code().0 as u32))
+                                .unwrap_or_else(|| "not_reported".into());
+                            log::warn!(target:crate::diagnostics::TARGET,"mft_candidate={index} accepted=false hresult={hresult}");
                             let _ = activation.ShutdownObject();
                         }
                     }
@@ -270,40 +320,74 @@ impl Encoder {
         video: Video,
         manager: &IMFDXGIDeviceManager,
     ) -> Result<Self> {
-        let transform: IMFTransform = activation.ActivateObject()?;
-        let attrs = transform.GetAttributes()?;
-        ensure!(
-            attrs.GetUINT32(&MF_SA_D3D11_AWARE)? != 0,
-            "encoder is not D3D11 aware"
-        );
-        ensure!(
-            attrs.GetUINT32(&MF_TRANSFORM_ASYNC)? != 0,
-            "hardware encoder is not asynchronous"
-        );
-        attrs.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1)?;
-        attrs.SetUINT32(&MF_LOW_LATENCY, 1)?;
-        transform.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, manager.as_raw() as usize)?;
-        let codec: ICodecAPI = transform.cast()?;
-        codec.SetValue(&CODECAPI_AVLowLatencyMode, &boolean(true))?;
-        codec.SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &uint(0))?;
-        codec.SetValue(
-            &CODECAPI_AVEncCommonRateControlMode,
-            &uint(eAVEncCommonRateControlMode_CBR.0 as u32),
-        )?;
-        codec.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &uint(video.bitrate))?;
+        use crate::diagnostics::sync_step;
+        let transform: IMFTransform =
+            sync_step("mft_activate_object", || Ok(activation.ActivateObject()?))?;
+        let attrs = sync_step("mft_attributes", || Ok(transform.GetAttributes()?))?;
+        sync_step("mft_d3d11_aware", || {
+            ensure!(
+                attrs.GetUINT32(&MF_SA_D3D11_AWARE)? != 0,
+                "encoder is not D3D11 aware"
+            );
+            Ok(())
+        })?;
+        sync_step("mft_async", || {
+            ensure!(
+                attrs.GetUINT32(&MF_TRANSFORM_ASYNC)? != 0,
+                "hardware encoder is not asynchronous"
+            );
+            Ok(())
+        })?;
+        sync_step("mft_async_unlock", || {
+            Ok(attrs.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1)?)
+        })?;
+        sync_step("mft_low_latency_attribute", || {
+            Ok(attrs.SetUINT32(&MF_LOW_LATENCY, 1)?)
+        })?;
+        sync_step("mft_device_manager", || {
+            Ok(transform.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, manager.as_raw() as usize)?)
+        })?;
+        let codec: ICodecAPI = sync_step("mft_codec_api", || Ok(transform.cast()?))?;
+        sync_step("mft_codec_low_latency", || {
+            Ok(codec.SetValue(&CODECAPI_AVLowLatencyMode, &boolean(true))?)
+        })?;
+        let profile = zero_b_frame_profile(&codec);
+        log::info!(target:crate::diagnostics::TARGET,"h264_profile={profile} zero_b_frames_evidence={}",if profile == eAVEncH264VProfile_High.0 as u32 {"codec_property"} else {"baseline_profile"});
+        sync_step("mft_cbr", || {
+            Ok(codec.SetValue(
+                &CODECAPI_AVEncCommonRateControlMode,
+                &uint(eAVEncCommonRateControlMode_CBR.0 as u32),
+            )?)
+        })?;
+        sync_step("mft_initial_bitrate", || {
+            Ok(codec.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &uint(video.bitrate))?)
+        })?;
         let mut input_id = [0];
         let mut output_id = [0];
-        match transform.GetStreamIDs(&mut input_id, &mut output_id) {
-            Ok(()) => {}
-            Err(error) if error.code() == windows::Win32::Foundation::E_NOTIMPL => {}
-            Err(error) => return Err(error.into()),
-        }
-        let output = media_type(video, &MFVideoFormat_H264)?;
-        output.SetUINT32(&MF_MT_AVG_BITRATE, video.bitrate)?;
-        output.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High.0 as u32)?;
-        transform.SetOutputType(output_id[0], &output, 0)?;
-        transform.SetInputType(input_id[0], &media_type(video, &MFVideoFormat_NV12)?, 0)?;
-        let generator: IMFMediaEventGenerator = transform.cast()?;
+        sync_step("mft_stream_ids", || {
+            match transform.GetStreamIDs(&mut input_id, &mut output_id) {
+                Ok(()) => {}
+                Err(error) if error.code() == windows::Win32::Foundation::E_NOTIMPL => {}
+                Err(error) => return Err(error.into()),
+            };
+            Ok(())
+        })?;
+        let output = sync_step("mft_h264_media_type", || {
+            media_type(video, &MFVideoFormat_H264)
+        })?;
+        sync_step("mft_h264_attributes", || {
+            output.SetUINT32(&MF_MT_AVG_BITRATE, video.bitrate)?;
+            output.SetUINT32(&MF_MT_MPEG2_PROFILE, profile)?;
+            Ok(())
+        })?;
+        sync_step("mft_output_type", || {
+            Ok(transform.SetOutputType(output_id[0], &output, 0)?)
+        })?;
+        sync_step("mft_input_type", || {
+            Ok(transform.SetInputType(input_id[0], &media_type(video, &MFVideoFormat_NV12)?, 0)?)
+        })?;
+        let generator: IMFMediaEventGenerator =
+            sync_step("mft_event_generator", || Ok(transform.cast()?))?;
         let events = EventPump::new(generator);
         let encoder = Self {
             transform,
@@ -312,12 +396,16 @@ impl Encoder {
             output: output_id[0],
             events,
         };
-        encoder
-            .transform
-            .ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
-        encoder
-            .transform
-            .ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
+        sync_step("mft_begin_streaming", || {
+            Ok(encoder
+                .transform
+                .ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?)
+        })?;
+        sync_step("mft_start_stream", || {
+            Ok(encoder
+                .transform
+                .ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?)
+        })?;
         Ok(encoder)
     }
     unsafe fn output(&self) -> Result<Vec<u8>> {
@@ -399,6 +487,16 @@ impl Capture {
             let runtime = Runtime::start()?;
             let factory: IDXGIFactory1 = CreateDXGIFactory1()?;
             let adapter = factory.EnumAdapters1(0)?;
+            let adapter_desc = adapter.GetDesc1()?;
+            ensure!(
+                adapter_desc.Flags
+                    & (DXGI_ADAPTER_FLAG_SOFTWARE.0 | DXGI_ADAPTER_FLAG_REMOTE.0) as u32
+                    == 0,
+                "capture adapter is software or remote; a hardware GPU is required"
+            );
+            if log::log_enabled!(target:crate::diagnostics::TARGET,log::Level::Info) {
+                log::info!(target:crate::diagnostics::TARGET,"capture_adapter=0 vendor_id=0x{:04X} device_id=0x{:04X}",adapter_desc.VendorId,adapter_desc.DeviceId);
+            }
             let output: IDXGIOutput1 = adapter.EnumOutputs(0)?.cast()?;
             let output_desc = output.GetDesc()?;
             let rect = output_desc.DesktopCoordinates;
@@ -503,7 +601,7 @@ impl Capture {
                 &attributes,
                 &media_type(video, &MFVideoFormat_NV12)?,
             )?;
-            let encoder = Encoder::create(video, &manager)?;
+            let encoder = Encoder::create(video, &manager, adapter_desc.AdapterLuid)?;
             Ok(Self {
                 encoder,
                 duplication,
@@ -651,6 +749,46 @@ impl Capture {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn encoder_binding_preserves_full_luid_and_zero_b_frame_profile_policy() {
+        unsafe {
+            let _runtime = Runtime::start().unwrap();
+            for luid in [
+                LUID::default(),
+                LUID {
+                    LowPart: 0x98765432,
+                    HighPart: -1234567,
+                },
+            ] {
+                let attributes = adapter_attributes(luid).unwrap();
+                let mut bytes = [0; 8];
+                attributes
+                    .GetBlob(&MFT_ENUM_ADAPTER_LUID, &mut bytes, None)
+                    .unwrap();
+                assert_eq!(
+                    u32::from_le_bytes(bytes[..4].try_into().unwrap()),
+                    luid.LowPart
+                );
+                assert_eq!(
+                    i32::from_le_bytes(bytes[4..].try_into().unwrap()),
+                    luid.HighPart
+                );
+                assert_eq!(attributes.GetCount().unwrap(), 1);
+            }
+            assert!(variant_is_zero_uint(&uint(0)));
+            assert!(!variant_is_zero_uint(&uint(1)));
+            assert!(!variant_is_zero_uint(&boolean(false)));
+            assert!(!variant_is_zero_uint(&VARIANT::default()));
+        }
+        assert_eq!(
+            profile_for_zero_b_frames(true),
+            eAVEncH264VProfile_High.0 as u32
+        );
+        assert_eq!(
+            profile_for_zero_b_frames(false),
+            eAVEncH264VProfile_Base.0 as u32
+        );
+    }
     #[test]
     fn documented_media_types_variants_and_compressed_output_buffers() {
         unsafe {

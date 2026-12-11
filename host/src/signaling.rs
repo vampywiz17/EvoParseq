@@ -180,6 +180,7 @@ pub struct Mailbox {
         >,
     >,
     seen: VecDeque<(String, u64)>,
+    relay_indices: Vec<usize>,
 }
 impl Mailbox {
     pub async fn connect(keys: Keys, peer: PublicKey, relays: &[String]) -> Result<Self> {
@@ -199,8 +200,10 @@ impl Mailbox {
         );
         let mut sinks = Vec::new();
         let mut streams = SelectAll::new();
+        let mut relay_indices = Vec::new();
         let request=serde_json::json!(["REQ","evoparseq",{"kinds":[1059],"#p":[keys.public_key().to_hex()],"limit":16}]).to_string();
-        for relay in relays {
+        for (relay_index, relay) in relays.iter().enumerate() {
+            log::info!(target:crate::diagnostics::TARGET,"relay={relay_index} websocket_connect=started");
             let url = url::Url::parse(relay)?;
             ensure!(
                 url.scheme() == "wss" && url.username().is_empty() && url.password().is_none(),
@@ -223,12 +226,17 @@ impl Mailbox {
                     .await,
                     Ok(Ok(()))
                 ) {
+                    log::warn!(target:crate::diagnostics::TARGET,"relay={relay_index} subscription_write=failed");
                     continue;
                 }
                 let index = sinks.len();
                 let (sink, stream) = socket.split();
                 sinks.push(sink);
+                relay_indices.push(relay_index);
                 streams.push(stream.map(move |item| (index, item)).boxed());
+                log::info!(target:crate::diagnostics::TARGET,"relay={relay_index} websocket_connect=completed subscription_write=completed");
+            } else {
+                log::warn!(target:crate::diagnostics::TARGET,"relay={relay_index} websocket_connect=failed");
             }
         }
         ensure!(
@@ -241,18 +249,20 @@ impl Mailbox {
             sinks,
             streams,
             seen: VecDeque::new(),
+            relay_indices,
         })
     }
     pub async fn send(&mut self, signal: &Signal) -> Result<()> {
         let event = seal(&self.keys, self.peer, signal)?;
         let message = Message::Text(serde_json::json!(["EVENT", event]).to_string().into());
         let mut sent = false;
-        for sink in &mut self.sinks {
+        for (index, sink) in self.sinks.iter_mut().enumerate() {
             if matches!(
                 tokio::time::timeout(Duration::from_secs(3), sink.send(message.clone())).await,
                 Ok(Ok(()))
             ) {
                 sent = true;
+                log::info!(target:crate::diagnostics::TARGET,"relay={} publication_socket_write=completed",self.relay_indices[index]);
             }
         }
         ensure!(sent, "all Nostr relay writes failed");
@@ -288,6 +298,7 @@ impl Mailbox {
                 let Some(parts) = value.as_array() else {
                     continue;
                 };
+                crate::diagnostics::relay_control(self.relay_indices[index], parts);
                 if parts.len() != 3 || parts[0] != "EVENT" || parts[1] != "evoparseq" {
                     continue;
                 }
@@ -296,6 +307,7 @@ impl Mailbox {
                 };
                 let now = unix_seconds()?;
                 let Ok(signal) = unseal(&self.keys, self.peer, &event, now) else {
+                    log::warn!(target:crate::diagnostics::TARGET,"relay={} envelope_not_accepted reason_class=unclassified",self.relay_indices[index]);
                     continue;
                 };
                 if session.is_some_and(|s| s != signal.session) {
