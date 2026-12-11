@@ -238,6 +238,9 @@ the old inbox. Catalogue/probe work runs in an owned background task while the
 live receiver keeps draining requests. Only that receiver persists the cache;
 handoff preserves replay guards, early signals and outstanding publication tasks.
 Catalogue churn retains actual live inbox candidates even when monitors omit them.
+An unchanged, currently advertised pool keeps its existing sockets and ping state;
+background policy results do not trigger a replacement or repeat advertisement.
+Heartbeat writes run concurrently within the existing one-second write bound.
 A signaling outage does not stop established DTLS video. During a bounded
 per-session offer/answer wait, no new maintenance round starts, but a round
 already advertising its replacement inbox is consumed without losing replies.

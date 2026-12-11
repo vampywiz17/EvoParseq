@@ -765,6 +765,16 @@ impl AutoMailbox {
             !selected.is_empty(),
             "no public anonymous Nostr inbox is reachable"
         );
+        // A policy-only worker must not pretend to own the live sockets. Keep
+        // those sockets when membership and the signed advertisement are current.
+        if !self.persist
+            && self.mailbox.sinks.is_empty()
+            && selected == self.retained_urls
+            && selected == self.advertised
+            && unix_seconds()?.saturating_sub(self.cache.published_at) < 3600
+        {
+            return Ok(());
+        }
         if selected == self.active_urls() {
             if selected != self.advertised
                 || unix_seconds()?.saturating_sub(self.cache.published_at) >= 3600
@@ -872,25 +882,48 @@ impl AutoMailbox {
         let replacement = self.replace().await;
         // Ping after slow discovery work; the receive loop drains Pong replies
         // before the next deadline, rather than charging probe time to peers.
-        for index in 0..self.mailbox.sinks.len() {
-            if self.mailbox.live[index] && self.mailbox.pings[index].is_none() {
-                let nonce = session_id()?.into_bytes();
-                if matches!(
-                    tokio::time::timeout(
-                        Duration::from_secs(1),
-                        self.mailbox.sinks[index].send(Message::Ping(nonce.clone().into()))
-                    )
-                    .await,
-                    Ok(Ok(()))
-                ) {
-                    self.mailbox.pings[index] = Some((nonce, Instant::now()));
-                } else {
-                    self.mailbox.live[index] = false;
-                }
-            }
-        }
+        self.ping_live().await?;
         self.next_tick = Instant::now() + HEALTH_INTERVAL;
         replacement
+    }
+    async fn ping_live(&mut self) -> Result<()> {
+        let nonces = self
+            .mailbox
+            .live
+            .iter()
+            .zip(&self.mailbox.pings)
+            .map(|(live, ping)| {
+                if *live && ping.is_none() {
+                    session_id().map(|id| Some(id.into_bytes()))
+                } else {
+                    Ok(None)
+                }
+            })
+            .collect::<Result<Vec<_>>>()?;
+        // Bound total heartbeat write time to one second, rather than one
+        // second per relay. This is separate from catalogue/probe work.
+        let mut sends = Vec::new();
+        for (index, (sink, nonce)) in self.mailbox.sinks.iter_mut().zip(nonces).enumerate() {
+            if let Some(nonce) = nonce {
+                sends.push(async move {
+                    let result = tokio::time::timeout(
+                        Duration::from_secs(1),
+                        sink.send(Message::Ping(nonce.clone().into())),
+                    )
+                    .await;
+                    (index, nonce, matches!(result, Ok(Ok(()))))
+                });
+            }
+        }
+        let results: Vec<_> = stream::iter(sends).buffer_unordered(TARGET).collect().await;
+        for (index, nonce, sent) in results {
+            if sent {
+                self.mailbox.pings[index] = Some((nonce, Instant::now()));
+            } else {
+                self.mailbox.live[index] = false;
+            }
+        }
+        Ok(())
     }
     async fn recipient(&mut self) -> Result<Vec<String>> {
         let peer = self.mailbox.peer;
@@ -1142,6 +1175,7 @@ impl AutoMailbox {
                 },
                 _=tokio::time::sleep_until(self.next_tick.into()),if session.is_none()=>{
                     self.schedule_refresh();
+                    self.ping_live().await?;
                 }
             }
         }
@@ -1166,7 +1200,7 @@ impl AutoMailbox {
             cooldown: self.cooldown.clone(),
             next_tick: self.next_tick,
             next_catalogue: self.next_catalogue,
-            advertised: Vec::new(),
+            advertised: self.advertised.clone(),
             publications: JoinSet::new(),
             pending: VecDeque::new(),
             refreshes: JoinSet::new(),
@@ -1201,13 +1235,18 @@ impl AutoMailbox {
                 work.cache.peer = Some(peer);
             }
         }
-        self.mailbox = work.mailbox;
-        self.urls = work.urls;
+        if !work.mailbox.sinks.is_empty() {
+            self.mailbox = work.mailbox;
+            self.urls = work.urls;
+            self.advertised = work.advertised;
+        } else {
+            // Policy-only refresh: retain the original socket/ping/replay state.
+            self.mailbox.seen = work.mailbox.seen;
+        }
         self.cache = work.cache;
         self.healthy = work.healthy;
         self.cooldown = work.cooldown;
         self.next_catalogue = work.next_catalogue;
-        self.advertised = work.advertised;
         if !work.publications.is_empty() {
             // Preserve owned fanout until it completes; no fabricated ACK/result
             // is injected into the live publication demultiplexer.

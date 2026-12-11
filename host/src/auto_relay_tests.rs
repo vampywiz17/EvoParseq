@@ -17,6 +17,43 @@ struct Store {
     probe_delay: Duration,
 }
 #[tokio::test]
+async fn unchanged_background_pool_preserves_sockets_ping_and_announcement() {
+    let f = Fixture::new(3).await;
+    let mut inbox = f
+        .inbox(Keys::generate(), Keys::generate().public_key(), "unchanged")
+        .await;
+    inbox.next_catalogue = Instant::now() + Duration::from_secs(900);
+    let before: Vec<_> = f
+        .stores
+        .iter()
+        .map(|store| {
+            let store = store.lock().unwrap();
+            (store.connections, store.events.len())
+        })
+        .collect();
+    let stamp = inbox.cache.published_at;
+    inbox.schedule_refresh();
+    inbox.ping_live().await.unwrap();
+    assert!(inbox.mailbox.pings.iter().all(Option::is_some));
+    let work = inbox
+        .refreshes
+        .join_next()
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(work.mailbox.sinks.is_empty());
+    inbox.apply_refresh(work).await;
+    assert_eq!(inbox.cache.published_at, stamp);
+    assert!(inbox.mailbox.pings.iter().all(Option::is_some));
+    for (store, before) in f.stores.iter().zip(before) {
+        let store = store.lock().unwrap();
+        assert_eq!((store.connections, store.events.len()), before);
+    }
+}
+
+#[tokio::test]
 async fn stale_signed_instance_recovers_once_without_extending_the_offer_deadline() {
     let f = Fixture::new(3).await;
     let host = Keys::generate();
@@ -83,7 +120,10 @@ async fn background_discovery_preserves_live_non_anchor_during_catalogue_churn()
         .unwrap();
     assert!(work.cache.candidates.contains(&f.urls[3]));
     assert!(work.healthy.contains_key(&f.urls[3]));
-    assert!(work.active_urls().contains(&f.urls[3]));
+    assert!(
+        work.active_urls().is_empty(),
+        "unchanged live pool must not be reopened"
+    );
     assert!(inbox.active_urls().contains(&f.urls[3]));
     inbox.apply_refresh(work).await;
     assert!(inbox.retained_urls.is_empty());
