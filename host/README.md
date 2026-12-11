@@ -270,7 +270,9 @@ offer. Its maximum lifetime and ICE/DTLS deadlines are unchanged. External
 relay reachability, TURN allocation and GPU setup can still delay the first image.
 When recipient relays do not overlap the local inbox, the first eligible ACK also
 retains its publication socket for reuse; slower fanout completions cannot replace
-that socket. There is at most one such cached socket per mailbox. Reuse requires
+that socket. There is at most one such cached socket per mailbox.
+Completed fanout is also collected during idle and offer waits, releasing losing
+sockets without waiting for another send. Reuse requires
 an exact current destination match and a last-use age below 15 seconds. A closed
 cached connection can reconnect and resend the same event within the existing
 eight-second publication budget; a negative ACK is not retried. All ACKs still

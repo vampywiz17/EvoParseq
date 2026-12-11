@@ -21,6 +21,40 @@ struct Store {
     deny_peer_lists: bool,
 }
 #[tokio::test]
+async fn completed_sender_fanout_is_collected_while_waiting_for_a_signal() {
+    let f = Fixture::new(4).await;
+    let a = Keys::generate();
+    let b = Keys::generate();
+    let mut am = f.inbox(a.clone(), b.public_key(), "collect-idle").await;
+    am.cache.peer = Some(policy::announce(&b, &f.urls[2..], unix_seconds().unwrap() + 5).unwrap());
+    am.peer_observed = true;
+    f.stores[2].lock().unwrap().ack_delay = Duration::from_millis(200);
+    am.send(&Signal::new(session_id().unwrap(), Body::Reject).unwrap())
+        .await
+        .unwrap();
+    assert!(!am.publications.is_empty());
+    let signal = Signal::new(session_id().unwrap(), Body::Unavailable).unwrap();
+    let event = seal(&b, a.public_key(), &signal).unwrap();
+    let (_, reply) = tokio::time::timeout(Duration::from_secs(1), async {
+        tokio::join!(
+            async {
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                f.buses[0].send(event).unwrap();
+            },
+            am.receive(Some(&signal.session))
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(reply.unwrap().session, signal.session);
+    assert!(
+        am.publications.is_empty(),
+        "idle receiver retained completed sockets instead of releasing losing fanout"
+    );
+    assert_eq!(am.outbound.as_ref().unwrap().0, f.urls[3]);
+}
+
+#[tokio::test]
 async fn non_anchor_only_inbox_refreshes_a_peer_list_after_remote_pool_rotation() {
     let f = Fixture::new(4).await;
     let a = Keys::generate();

@@ -1371,6 +1371,9 @@ impl AutoMailbox {
                         _=>log::warn!(target:crate::diagnostics::TARGET,"automatic_relays=degraded"),
                     }
                 },
+                result=self.publications.join_next(),if !self.publications.is_empty()=>{
+                    if let Some(result)=result {self.record_publication(result);}
+                },
                 _=tokio::time::sleep_until(self.next_tick.into()),if session.is_none()=>{
                     self.schedule_refresh();
                     self.ping_live().await?;
