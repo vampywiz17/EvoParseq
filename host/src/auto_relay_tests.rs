@@ -14,6 +14,374 @@ struct Store {
     ack_delay: Duration,
     early_replies: Vec<Event>,
     connections: usize,
+    probe_delay: Duration,
+}
+#[tokio::test]
+async fn stale_signed_instance_recovers_once_without_extending_the_offer_deadline() {
+    let f = Fixture::new(3).await;
+    let host = Keys::generate();
+    let client = Keys::generate();
+    let mut hm = Inbox::Automatic(Box::new(
+        f.inbox(host.clone(), client.public_key(), "challenge-host")
+            .await,
+    ));
+    let mut cm = Inbox::Automatic(Box::new(
+        f.inbox(client, host.public_key(), "challenge-client").await,
+    ));
+    let id = session_id().unwrap();
+    cm.send(
+        &Signal::new(
+            id.clone(),
+            Body::Connect {
+                host_instance: session_id().unwrap(),
+                route: 0,
+                video: crate::config::Video::default(),
+            },
+        )
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    let ((), reply) = tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::try_join!(
+            async {
+                let request = crate::session::await_request(&mut hm).await?;
+                assert_eq!(request.session, id);
+                assert!(request.targets_host(hm.instance()?));
+                hm.send(&Signal::new(id.clone(), Body::Unavailable)?).await
+            },
+            cm.offer(&id, 0, crate::config::Video::default())
+        )
+    })
+    .await
+    .expect("stale signed metadata caused a full offer timeout")
+    .unwrap();
+    assert!(matches!(reply.body, Body::Unavailable));
+}
+
+#[tokio::test]
+async fn background_discovery_preserves_live_non_anchor_during_catalogue_churn() {
+    let f = Fixture::new(4).await;
+    let mut inbox = f
+        .inbox(Keys::generate(), Keys::generate().public_key(), "retained")
+        .await;
+    inbox.measure(vec![f.urls[3].clone()]).await;
+    inbox.replace_with(BTreeMap::new()).await.unwrap();
+    assert!(inbox.active_urls().contains(&f.urls[3]));
+    for i in 0..MAX_CANDIDATES {
+        f.monitor(2, &format!("wss://fresh-{i}.example/"));
+    }
+    inbox.next_catalogue = Instant::now();
+    inbox.schedule_refresh();
+    let work = inbox
+        .refreshes
+        .join_next()
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(work.cache.candidates.contains(&f.urls[3]));
+    assert!(work.healthy.contains_key(&f.urls[3]));
+    assert!(work.active_urls().contains(&f.urls[3]));
+    assert!(inbox.active_urls().contains(&f.urls[3]));
+    inbox.apply_refresh(work).await;
+    assert!(inbox.retained_urls.is_empty());
+    assert!(inbox.active_urls().contains(&f.urls[3]));
+}
+
+#[tokio::test]
+async fn completed_refresh_preserves_replay_guard_revocation_and_reads_the_new_pool() {
+    let f = Fixture::new(4).await;
+    let host = Keys::generate();
+    let client = Keys::generate();
+    let mut hm = f.inbox(host.clone(), client.public_key(), "handoff").await;
+    let instance = hm.mailbox.instance.clone();
+    let old = Signal::new(session_id().unwrap(), Body::Reject).unwrap();
+    let wrapped = seal(&client, host.public_key(), &old).unwrap();
+    publish(&f.network, &f.urls[0], &wrapped).await.unwrap();
+    assert_eq!(hm.receive(None).await.unwrap().session, old.session);
+    publish(&f.network, &f.urls[3], &wrapped).await.unwrap();
+    for store in &f.stores[..2] {
+        store.lock().unwrap().closed = true;
+    }
+    f.stores[1].lock().unwrap().ack_delay = Duration::from_secs(3);
+    f.monitor(2, &f.urls[3]);
+    hm.schedule_refresh();
+    let mut work = hm
+        .refreshes
+        .join_next()
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(work.urls.contains(&f.urls[3]));
+    let delayed = seal(
+        &host,
+        client.public_key(),
+        &Signal::new(session_id().unwrap(), Body::Reject).unwrap(),
+    )
+    .unwrap();
+    let network = f.network.clone();
+    let relay = f.urls[1].clone();
+    work.publications.spawn(async move {
+        let result = publish(&network, &relay, &delayed).await;
+        (delayed.id, true, result)
+    });
+    let empty = EventBuilder::new(Kind::RelayList, "")
+        .custom_created_at(Timestamp::from(unix_seconds().unwrap() + 5))
+        .finalize(&client)
+        .unwrap();
+    hm.cache.peer = Some(empty.clone());
+    hm.refreshes.spawn(async move { Ok(Some(work)) });
+    let fresh = Signal::new(old.session.clone(), Body::Unavailable).unwrap();
+    publish(
+        &f.network,
+        &f.urls[3],
+        &seal(&client, host.public_key(), &fresh).unwrap(),
+    )
+    .await
+    .unwrap();
+    let received = tokio::time::timeout(Duration::from_secs(1), hm.receive(Some(&fresh.session)))
+        .await
+        .expect("new inbox was advertised but not drained")
+        .unwrap();
+    assert_eq!(received.session, fresh.session);
+    assert!(
+        matches!(received.body, Body::Unavailable),
+        "a previously received message must not be replayed after handoff"
+    );
+    assert_eq!(hm.mailbox.instance, instance);
+    assert_eq!(hm.cache.peer.as_ref().unwrap().id, empty.id);
+    assert!(
+        !hm.refreshes.is_empty(),
+        "remaining fanout must remain owned without blocking receive"
+    );
+}
+#[tokio::test]
+async fn idle_catalogue_refresh_cannot_block_a_new_authenticated_request() {
+    let f = Fixture::new(3).await;
+    let host = Keys::generate();
+    let client = Keys::generate();
+    let mut hm = f
+        .inbox(host.clone(), client.public_key(), "idle-host")
+        .await;
+    let mut cm = Inbox::Automatic(Box::new(
+        f.inbox(client, host.public_key(), "idle-client").await,
+    ));
+    hm.next_tick = Instant::now();
+    f.stores[2].lock().unwrap().stall_catalogue = true;
+    let mut hm = Inbox::Automatic(Box::new(hm));
+    let id = session_id().unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(1), async {
+        tokio::try_join!(crate::session::await_request(&mut hm), async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            cm.request(&id, 0, crate::config::Video::default()).await
+        })
+    })
+    .await
+    .expect("idle maintenance held up a newly arriving connection")
+    .unwrap();
+    assert_eq!(result.0.session, id);
+}
+#[tokio::test]
+async fn whole_startup_deadline_includes_probe_and_advertisement() {
+    let f = Fixture::new(3).await;
+    {
+        let mut store = f.stores[0].lock().unwrap();
+        store.probe_delay = Duration::from_millis(6500);
+        store.ack_delay = Duration::from_secs(1);
+    }
+    f.stores[2].lock().unwrap().stall_catalogue = true;
+    let result = tokio::time::timeout(
+        Duration::from_millis(9500),
+        AutoMailbox::start(
+            Keys::generate(),
+            Keys::generate().public_key(),
+            &f.cache("deadline"),
+            f.network.clone(),
+            vec![f.urls[0].clone()],
+            vec![f.urls[2].clone()],
+        ),
+    )
+    .await
+    .expect("per-stage waits escaped the overall startup deadline");
+    let error = match result {
+        Err(error) => error,
+        Ok(_) => panic!("probe plus advertisement exceeded the overall deadline"),
+    };
+    assert!(error.is::<tokio::time::error::Elapsed>());
+}
+
+#[tokio::test]
+async fn cached_verified_relay_can_win_while_bootstrap_probes_are_slow() {
+    let f = Fixture::new(4).await;
+    for store in &f.stores[..2] {
+        store.lock().unwrap().probe_delay = Duration::from_secs(3);
+    }
+    let path = f.cache("cached-first");
+    Cache {
+        version: 1,
+        candidates: vec![f.urls[3].clone()],
+        ..Default::default()
+    }
+    .write(&path)
+    .await
+    .unwrap();
+    let mailbox = tokio::time::timeout(
+        Duration::from_secs(1),
+        AutoMailbox::start(
+            Keys::generate(),
+            Keys::generate().public_key(),
+            &path,
+            f.network.clone(),
+            f.urls[..2].to_vec(),
+            vec![f.urls[2].clone()],
+        ),
+    )
+    .await
+    .expect("cached working socket must not await bootstrap probe timeouts")
+    .unwrap();
+    assert_eq!(mailbox.active_urls(), vec![f.urls[3].clone()]);
+}
+#[tokio::test]
+async fn fresh_catalogue_candidate_can_win_before_all_known_probes_timeout() {
+    let f = Fixture::new(4).await;
+    for store in &f.stores[..2] {
+        store.lock().unwrap().probe_delay = Duration::from_secs(3);
+    }
+    f.monitor(2, &f.urls[3]);
+    let mailbox = tokio::time::timeout(
+        Duration::from_secs(1),
+        AutoMailbox::start(
+            Keys::generate(),
+            Keys::generate().public_key(),
+            &f.cache("catalogue-first"),
+            f.network.clone(),
+            f.urls[..2].to_vec(),
+            vec![f.urls[2].clone()],
+        ),
+    )
+    .await
+    .expect("new catalogue candidates must not wait behind stalled bootstrap probes")
+    .unwrap();
+    assert_eq!(mailbox.active_urls(), vec![f.urls[3].clone()]);
+}
+
+#[tokio::test]
+async fn restarted_host_ignores_stored_connect_but_accepts_new_instance_bound_request() {
+    let f = Fixture::new(3).await;
+    let client = Keys::generate();
+    let host = Keys::generate();
+    let old = f
+        .inbox(host.clone(), client.public_key(), "epoch-host")
+        .await;
+    let old_instance = old.mailbox.instance.clone().unwrap();
+    let mut client = Inbox::Automatic(Box::new(
+        f.inbox(client, host.public_key(), "epoch-client").await,
+    ));
+    let old_id = session_id().unwrap();
+    client
+        .request(&old_id, 0, crate::config::Video::default())
+        .await
+        .unwrap();
+    drop(old);
+    let mut restarted = Inbox::Automatic(Box::new(
+        f.inbox(
+            host,
+            match &client {
+                Inbox::Automatic(mailbox) => mailbox.mailbox.keys.public_key(),
+                _ => unreachable!(),
+            },
+            "epoch-host",
+        )
+        .await,
+    ));
+    let new_instance = restarted.instance().unwrap().to_string();
+    assert_ne!(old_instance, new_instance);
+    let fresh_id = session_id().unwrap();
+    let (request, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::try_join!(
+            crate::session::await_request(&mut restarted),
+            client.request(&fresh_id, 0, crate::config::Video::default())
+        )
+    })
+    .await
+    .expect("historical request blocked the current attempt")
+    .unwrap();
+    assert_eq!(request.session, fresh_id);
+    assert!(request.targets_host(&new_instance));
+    assert!(!request.targets_host(&old_instance));
+}
+
+#[tokio::test]
+async fn manual_inbox_uses_authenticated_challenge_before_connecting() {
+    let f = Fixture::new(3).await;
+    let client_keys = Keys::generate();
+    let host_keys = Keys::generate();
+    let mut client = Mailbox::empty(client_keys.clone(), host_keys.public_key(), false);
+    client.instance = Some(session_id().unwrap());
+    let mut host = Mailbox::empty(host_keys, client_keys.public_key(), false);
+    host.instance = Some(session_id().unwrap());
+    assert!(
+        client
+            .attach(0, f.network.open(&f.urls[0]).await.unwrap())
+            .await
+    );
+    assert!(
+        host.attach(0, f.network.open(&f.urls[0]).await.unwrap())
+            .await
+    );
+    let mut client = Inbox::Manual(Box::new(client));
+    let mut host = Inbox::Manual(Box::new(host));
+    let instance = host.instance().unwrap().to_string();
+    let id = session_id().unwrap();
+    let (accepted, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::try_join!(
+            crate::session::await_request(&mut host),
+            client.request(&id, 0, crate::config::Video::default())
+        )
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(accepted.session, id);
+    assert!(accepted.targets_host(&instance));
+    host.send(&Signal::new(id.clone(), Body::Unavailable).unwrap())
+        .await
+        .unwrap();
+    assert!(matches!(
+        client
+            .offer(&id, 0, crate::config::Video::default())
+            .await
+            .unwrap()
+            .body,
+        Body::Unavailable
+    ));
+}
+
+#[tokio::test]
+async fn first_verified_anchor_does_not_wait_for_a_slow_anchor_or_catalogue() {
+    let f = Fixture::new(4).await;
+    f.stores[1].lock().unwrap().probe_delay = Duration::from_secs(3);
+    f.stores[2].lock().unwrap().stall_catalogue = true;
+    let result = tokio::time::timeout(
+        Duration::from_secs(1),
+        AutoMailbox::start(
+            Keys::generate(),
+            Keys::generate().public_key(),
+            &f.cache("first-ready"),
+            f.network.clone(),
+            f.urls[..2].to_vec(),
+            vec![f.urls[2].clone()],
+        ),
+    )
+    .await;
+    let mailbox = result
+        .expect("a verified anchor must advance startup without waiting for other probes")
+        .unwrap();
+    assert_eq!(mailbox.active_urls(), vec![f.urls[0].clone()]);
 }
 
 #[tokio::test]
@@ -25,26 +393,33 @@ async fn authenticated_trickle_drivers_exchange_end_of_candidates_and_preserve_d
         transport::Endpoint,
     };
     let f = Fixture::new(3).await;
+    f.stores[1].lock().unwrap().probe_delay = Duration::from_secs(3);
+    f.stores[2].lock().unwrap().stall_catalogue = true;
+    tokio::time::timeout(Duration::from_secs(3),async {
     let a = Keys::generate();
     let b = Keys::generate();
-    let mut am = Inbox::Automatic(Box::new(
-        f.inbox(a.clone(), b.public_key(), "trickle-a").await,
-    ));
-    let mut bm = Inbox::Automatic(Box::new(f.inbox(b, a.public_key(), "trickle-b").await));
+    let ap=f.cache("trickle-a");let bp=f.cache("trickle-b");
+    let (am,bm)=tokio::try_join!(AutoMailbox::start(a.clone(),b.public_key(),&ap,f.network.clone(),f.urls[..2].to_vec(),vec![f.urls[2].clone()]),AutoMailbox::start(b,a.public_key(),&bp,f.network.clone(),f.urls[..2].to_vec(),vec![f.urls[2].clone()])).unwrap();
+    let mut am=Inbox::Automatic(Box::new(am));let mut bm=Inbox::Automatic(Box::new(bm));
     let id = session_id().unwrap();
+    let (request,())=tokio::try_join!(crate::session::await_request(&mut bm),am.request(&id,0,crate::config::Video::default())).unwrap();assert_eq!(request.session,id);
     let a = Endpoint::new(Attempt::Direct, None, true).await.unwrap();
     let b = Endpoint::new(Attempt::Direct, None, true).await.unwrap();
     let mut ag = a.start_gathering().unwrap();
     let mut bg = b.start_gathering().unwrap();
     let ad = ag.initial(&a).await.unwrap();
     let bd = bg.initial(&b).await.unwrap();
+    bm.send(&Signal::new(id.clone(),Body::Offer{description:bd.clone(),turn:None}).unwrap()).await.unwrap();
+    assert!(matches!(am.offer(&id,0,crate::config::Video::default()).await.unwrap().body,Body::Offer{..}));
     // Exercise candidate snapshots arriving before the Answer on real encrypted
     // NIP-59 messages, then the production driver and real ICE/DTLS below.
     let early = Snapshot {
-        candidates: bd.candidates.clone(),
+        candidates: ad.candidates.clone(),
         complete: false,
     };
-    bm.send(
+    // A liveness query sent while the offer was in flight is harmless.
+    am.send(&Signal::new(id.clone(), Body::Discover).unwrap()).await.unwrap();
+    am.send(
         &Signal::new(
             id.clone(),
             Body::Candidates {
@@ -55,21 +430,21 @@ async fn authenticated_trickle_drivers_exchange_end_of_candidates_and_preserve_d
     )
     .await
     .unwrap();
-    bm.send(
+    am.send(
         &Signal::new(
             id.clone(),
             Body::Answer {
-                description: bd.clone(),
+                description: ad.clone(),
             },
         )
         .unwrap(),
     )
     .await
     .unwrap();
-    let (answer, pending) = answer(&mut am, &id).await.unwrap();
+    let (answer, pending) = answer(&mut bm, &id).await.unwrap();
     assert_eq!(pending, Some(early));
-    a.prepare_remote(&answer).unwrap();
-    b.prepare_remote(&ad).unwrap();
+    a.prepare_remote(&bd).unwrap();
+    b.prepare_remote(&answer).unwrap();
     let left = Driver {
         endpoint: &a,
         mailbox: &mut am,
@@ -115,6 +490,7 @@ async fn authenticated_trickle_drivers_exchange_end_of_candidates_and_preserve_d
     let _ = bc.close().await;
     a.close().await;
     b.close().await;
+    }).await.expect("cold relay discovery through first authenticated encoded bytes exceeded three seconds");
 }
 
 #[tokio::test]
@@ -183,7 +559,7 @@ async fn cached_standbys_do_not_delay_a_reachable_bootstrap_and_are_expanded_lat
     .await
     .expect("cached standby probe held up reachable shared inboxes")
     .unwrap();
-    assert_eq!(am.active_urls().len(), 2);
+    assert_eq!(am.active_urls().len(), 1);
     assert!(
         am.healthy.values().all(|(_, stamp)| stamp.is_none()),
         "startup samples require background measurement without backdating Instant"
@@ -299,7 +675,7 @@ impl Fixture {
                                     if accepted {store.lock().unwrap().events.push(event.clone());}
                                     let replies=std::mem::take(&mut store.lock().unwrap().early_replies);
                                     for reply in replies {if socket.send(Message::Text(json!(["EVENT","evoparseq",reply]).to_string().into())).await.is_err(){return}}
-                                    let delay=store.lock().unwrap().ack_delay;
+                                    let delay={let state=store.lock().unwrap();state.ack_delay+if subscriptions.contains_key("evoparseq-probe"){state.probe_delay}else{Duration::ZERO}};
                                     tokio::time::sleep(delay).await;
                                     if socket.send(Message::Text(json!(["OK",event.id.to_hex(),accepted,""]).to_string().into())).await.is_err(){return}
                                     if accepted {let _=bus.send(event);}
@@ -358,6 +734,8 @@ impl Fixture {
         .unwrap();
         // Establish deterministic stored metadata before a test injects faults
         // into later publications. Production start still advances on one ACK.
+        inbox.measure(self.urls[..2].to_vec()).await;
+        inbox.replace().await.unwrap();
         while inbox.publications.join_next().await.is_some() {}
         inbox
     }

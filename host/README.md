@@ -56,7 +56,7 @@ windows, explicit frame generations and avoiding indefinite video retransmission
 See [the project's provenance record](../docs/NATIVE_REFERENCES.md).
 
 Video datagrams retain major version 1. Capability negotiation is now 1.2,
-with Trickle ICE required; encrypted signaling uses schema version 2. A matching
+with Trickle ICE required; encrypted signaling uses schema version 3. A matching
 new host and client are required. Initial candidates start ICE immediately;
 ordered cumulative updates and end-of-candidates travel over authenticated
 Nostr messages while gathering continues. Duplicate/reordered updates are
@@ -199,10 +199,15 @@ inbox targets ten relays: reachable shared bootstrap relays take priority, and
 the remaining slots use the lowest locally measured median of three WebSocket
 Ping/Pong round trips among at most 64 candidates. Ten is a target, not a
 guarantee of availability or a claim of the globally lowest latency.
-Cold startup probes bootstrap relays with one Ping/Pong sample, retains their
-verified WebSockets and defers standby catalogue expansion. Background health
-measurement then uses the three-sample median. This avoids probing ten cached
-standbys or reopening the primary TLS connection on the first-image path.
+Cold startup races bootstrap and up to ten cached candidates, with one
+Ping/Pong sample plus anonymous gift-wrap ACK/readback per candidate. The first
+verified socket advances immediately. After a 250 ms startup hedge, catalogues
+also supply candidates without waiting for known probes to time out. At most
+17 probes and three catalogue tasks are in flight; dropping the startup task
+set cancels losing work. A single eight-second deadline includes the signed
+advertisement, preventing a sequence of eight-second batches from holding up
+startup for over a minute. This does not guarantee success on an unreachable
+network. Background maintenance expands the inbox and uses three-sample medians.
 
 Signed NIP-66 reports from `wss://relay.nostr.watch/`, `wss://relaypag.es/` and
 `wss://monitorlizard.nostr1.com/` provide candidate addresses; their monitor-side
@@ -229,16 +234,25 @@ Maintenance checks live WebSocket Ping/Pong and closed subscriptions every
 15 seconds, probes at most four candidates per round, retries failures after
 a bounded cooldown, and refreshes catalogue/measurements every 15 minutes.
 It opens replacement subscriptions before publishing their list and dropping
-the old inbox. A signaling outage does not stop established DTLS video.
-During a bounded per-session offer/answer wait, existing subscriptions are
-drained immediately and pool maintenance is deferred until idle or authenticated
-operation. Publication advances after the first matching successful ACK from
+the old inbox. Catalogue/probe work runs in an owned background task while the
+live receiver keeps draining requests. Only that receiver persists the cache;
+handoff preserves replay guards, early signals and outstanding publication tasks.
+Catalogue churn retains actual live inbox candidates even when monitors omit them.
+A signaling outage does not stop established DTLS video. During a bounded
+per-session offer/answer wait, no new maintenance round starts, but a round
+already advertising its replacement inbox is consumed without losing replies.
+Publication advances after the first matching successful ACK from
 an eligible destination (a bootstrap for inbox advertisements). Other attempts
 continue as owned async tasks on the existing runtime, within their unchanged
 eight-second I/O window; at most 26 tasks/completion records are retained.
 Mailbox teardown cancels them. A late ACK for an older event cannot validate a
 new event. Signed peer-list queries and the primary publication ACK reuse the
-inbox WebSockets. At most eight authenticated early signals are buffered; ACKs
+inbox WebSockets. Established bootstrap subscriptions are queried rather than
+reopening absent/slow anchors for every message. When no bootstrap socket is
+available, the first valid signed lookup response advances discovery. The newest
+signed list actually observed is retained; globally newest metadata cannot be
+guaranteed across unreachable or unsynchronized relays. A newer signed empty
+list still revokes a cached list. At most eight authenticated early signals are buffered; ACKs
 remain correlated to the exact event and relay slot. ICE/STUN gathering runs
 alongside connection establishment rather than holding up the first candidate
 offer. Its maximum lifetime and ICE/DTLS deadlines are unchanged. External
@@ -247,6 +261,22 @@ Discovery uses async control-plane I/O, no capture-thread logging or extra
 media buffers/threads. A bounded public cache beside the identity file
 (`identity.dpapi.evoparseq-relays.json`) retains candidate URLs and the signed
 peer list; it contains no secret keys or ICE/TURN credentials.
+
+Signaling v3 binds `Connect` to a random host instance ID generated on each
+mailbox/serve start. An application-specific `evoparseq-instance` tag in the
+signed NIP-65 list provides it on the automatic path, without an extra handshake
+round trip. This is EvoParseq metadata, not a standardized NIP-65 authentication
+field. The pinned peer signature remains the authorization boundary. Historical
+requests carrying an earlier instance ID are ignored before opening ICE or
+waiting for an answer, even when their 60-second lifetime has not expired.
+Manual relay configurations obtain the instance through encrypted
+`Discover`/`Challenge` messages before sending `Connect`. If an automatic offer
+has not arrived after 750 ms, the client makes that same authenticated liveness
+exchange once and can correct a stale instance within the original 30-second
+offer budget. A query crossing an already valid offer does not abort answer
+handling. Ordinary fast offers incur no extra round trip. No persistent secret
+or replay-cache file is added. A shortened SHA-256 attempt token (`trace`) lets
+host/client setup logs be correlated without exposing the actual session ID.
 
 The inbox list is public. ICE/TURN credentials and session messages remain
 NIP-44/NIP-59 encrypted; video remains on DTLS, outside Nostr. Relay operators

@@ -1,4 +1,4 @@
-//! Full Trickle ICE on authenticated EvoParseq signaling v2. Complete ordered
+//! Full Trickle ICE on authenticated EvoParseq signaling v3. Complete ordered
 //! snapshots tolerate Nostr duplication/reordering without repeating ICE adds.
 use crate::{
     candidate_exchange::{Remote, Snapshot},
@@ -72,6 +72,9 @@ pub(crate) async fn answer(
                         pending = Some(snapshot);
                     }
                 }
+                // The client may have sent its one liveness query while a
+                // valid offer was still in flight. It must not abort ICE setup.
+                Body::Discover => {}
                 _ => bail!("expected authenticated answer"),
             }
         }

@@ -71,6 +71,7 @@ impl Description {
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Body {
     Connect {
+        host_instance: String,
         route: u8,
         video: Video,
     },
@@ -86,6 +87,10 @@ pub enum Body {
     Candidates {
         snapshot: crate::candidate_exchange::Snapshot,
     },
+    Discover,
+    Challenge {
+        host_instance: String,
+    },
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -100,7 +105,7 @@ impl Signal {
     pub fn new(session: String, body: Body) -> Result<Self> {
         Ok(Self {
             protocol: "evoparseq".into(),
-            version: 2,
+            version: 3,
             session,
             expires: unix_seconds()?.saturating_add(60),
             body,
@@ -108,7 +113,7 @@ impl Signal {
     }
     pub fn validate(&self, now: u64) -> Result<()> {
         ensure!(
-            self.protocol == "evoparseq" && self.version == 2,
+            self.protocol == "evoparseq" && self.version == 3,
             "foreign signaling protocol"
         );
         ensure!(
@@ -120,7 +125,12 @@ impl Signal {
             "expired or future signaling"
         );
         match &self.body {
-            Body::Connect { route, video } => {
+            Body::Connect {
+                host_instance,
+                route,
+                video,
+            } => {
+                validate_instance(host_instance)?;
                 ensure!(*route <= 3, "unknown route");
                 video.validate()?;
             }
@@ -133,12 +143,19 @@ impl Signal {
             Body::Answer { description } => description.validate()?,
             Body::Reject | Body::Unavailable => {}
             Body::Candidates { snapshot } => snapshot.validate()?,
+            Body::Discover => {}
+            Body::Challenge { host_instance } => validate_instance(host_instance)?,
         }
         Ok(())
     }
+    pub(crate) fn targets_host(&self, instance: &str) -> bool {
+        matches!(&self.body,Body::Connect{host_instance,..} if host_instance==instance)
+    }
     fn replay_key(&self) -> String {
         let kind = match self.body {
-            Body::Connect { .. } => 0,
+            Body::Connect {
+                ref host_instance, ..
+            } => return format!("{}:0:{host_instance}", self.session),
             Body::Offer { .. } => 1,
             Body::Answer { .. } => 2,
             Body::Reject => 3,
@@ -151,9 +168,18 @@ impl Signal {
                     snapshot.complete
                 )
             }
+            Body::Discover => 6,
+            Body::Challenge { .. } => 7,
         };
         format!("{}:{kind}", self.session)
     }
+}
+pub(crate) fn validate_instance(instance: &str) -> Result<()> {
+    ensure!(
+        instance.len() == 32 && instance.bytes().all(|byte| byte.is_ascii_hexdigit()),
+        "invalid host instance"
+    );
+    Ok(())
 }
 pub fn seal(keys: &Keys, peer: PublicKey, signal: &Signal) -> Result<Event> {
     signal.validate(unix_seconds()?)?;
@@ -188,6 +214,7 @@ enum Received {
     RelayControl(usize, Vec<serde_json::Value>),
 }
 pub struct Mailbox {
+    instance: Option<String>,
     keys: Keys,
     peer: PublicKey,
     sinks: Vec<SplitSink<Socket, Message>>,
@@ -223,6 +250,7 @@ impl Mailbox {
             "configure two to four independent Nostr relays"
         );
         let mut mailbox = Self::empty(keys, peer, false);
+        mailbox.instance = Some(session_id()?);
         for (relay_index, relay) in relays.iter().enumerate() {
             log::info!(target:crate::diagnostics::TARGET,"relay={relay_index} websocket_connect=started");
             let url = url::Url::parse(relay)?;
@@ -252,6 +280,7 @@ impl Mailbox {
     }
     fn empty(keys: Keys, peer: PublicKey, public_only: bool) -> Self {
         Self {
+            instance: None,
             keys,
             peer,
             sinks: Vec::new(),
@@ -548,6 +577,7 @@ mod tests {
         let s = Signal::new(
             session_id().unwrap(),
             Body::Connect {
+                host_instance: session_id().unwrap(),
                 route: 0,
                 video: Video::default(),
             },
@@ -567,7 +597,7 @@ mod tests {
                 ..s.clone()
             },
             Signal {
-                version: 3,
+                version: 4,
                 ..s.clone()
             },
             Signal {
@@ -576,6 +606,7 @@ mod tests {
             },
             Signal {
                 body: Body::Connect {
+                    host_instance: session_id().unwrap(),
                     route: 4,
                     video: Video::default(),
                 },

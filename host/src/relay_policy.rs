@@ -111,19 +111,53 @@ pub(crate) fn inbox_list(event: &Event, author: PublicKey, now: u64) -> Result<V
     Ok(urls)
 }
 
+// Test fixture for ordinary third-party NIP-65 lists without our optional tag.
+#[cfg(test)]
 pub(crate) fn announce(keys: &Keys, urls: &[String], now: u64) -> Result<Event> {
+    announcement(keys, urls, now, None)
+}
+pub(crate) fn announce_instance(
+    keys: &Keys,
+    urls: &[String],
+    now: u64,
+    instance: &str,
+) -> Result<Event> {
+    crate::signaling::validate_instance(instance)?;
+    announcement(keys, urls, now, Some(instance))
+}
+fn announcement(keys: &Keys, urls: &[String], now: u64, instance: Option<&str>) -> Result<Event> {
     ensure!(
         !urls.is_empty() && urls.len() <= TARGET,
         "invalid inbox relay count"
     );
-    let tags = urls
+    let mut tags = urls
         .iter()
         .map(|raw| relay_url(raw).map(|url| Tag::custom("r", [url])))
         .collect::<Result<Vec<_>>>()?;
+    if let Some(instance) = instance {
+        tags.push(Tag::custom("evoparseq-instance", [instance]));
+    }
     Ok(EventBuilder::new(Kind::RelayList, "")
         .tags(tags)
         .custom_created_at(Timestamp::from(now))
         .finalize(keys)?)
+}
+pub(crate) fn host_instance(event: &Event, peer: PublicKey, now: u64) -> Result<String> {
+    inbox_list(event, peer, now)?;
+    let mut instances = event
+        .tags
+        .iter()
+        .map(Tag::as_slice)
+        .filter(|tag| tag.first().is_some_and(|name| name == "evoparseq-instance"));
+    let tag = instances
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("peer does not advertise an EvoParseq host instance"))?;
+    ensure!(
+        tag.len() == 2 && instances.next().is_none(),
+        "invalid host instance advertisement"
+    );
+    crate::signaling::validate_instance(&tag[1])?;
+    Ok(tag[1].clone())
 }
 
 pub(crate) fn monitor_candidate(event: &Event, now: u64) -> Result<String> {
@@ -181,6 +215,44 @@ pub(crate) fn ranked_pool(healthy: &[(String, u64)], anchors: &[String]) -> Vec<
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn signed_host_instance_tag_requires_pinned_author_one_valid_nonce_and_valid_envelope() {
+        let keys = Keys::generate();
+        let now = crate::signaling::unix_seconds().unwrap();
+        let instance = crate::signaling::session_id().unwrap();
+        let urls = vec!["wss://one.example/".into()];
+        let event = announce_instance(&keys, &urls, now, &instance).unwrap();
+        assert_eq!(
+            host_instance(&event, keys.public_key(), now).unwrap(),
+            instance
+        );
+        assert!(host_instance(&event, Keys::generate().public_key(), now).is_err());
+        assert!(host_instance(
+            &announce(&keys, &urls, now).unwrap(),
+            keys.public_key(),
+            now
+        )
+        .is_err());
+        for tags in [
+            vec![Tag::custom("evoparseq-instance", ["bad"])],
+            vec![
+                Tag::custom("evoparseq-instance", [instance.as_str()]),
+                Tag::custom("evoparseq-instance", [instance.as_str()]),
+            ],
+            vec![Tag::custom(
+                "evoparseq-instance",
+                [instance.as_str(), "extra"],
+            )],
+        ] {
+            let event = EventBuilder::new(Kind::RelayList, "")
+                .tags(tags)
+                .finalize(&keys)
+                .unwrap();
+            assert!(host_instance(&event, keys.public_key(), now).is_err());
+        }
+        assert!(announce_instance(&keys, &urls, now, "").is_err());
+        assert!(crate::signaling::validate_instance(&"z".repeat(32)).is_err());
+    }
     #[test]
     fn public_urls_exclude_credentials_private_targets_and_dns_search_names() {
         for raw in [

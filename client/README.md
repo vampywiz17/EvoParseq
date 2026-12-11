@@ -58,9 +58,32 @@ Startup reuses the Nostr probe/inbox sockets for subscriptions, signed relay-lis
 lookups and primary publication ACKs. At most eight authenticated early messages
 are retained. Full Trickle ICE starts connectivity checks with initial candidates
 and continues gathering during connection/video; a slow STUN response no longer
-forces LAN setup to wait for complete gathering. Signaling v2 and the required
+forces LAN setup to wait for complete gathering. Signaling v3 and the required
 Trickle capability require a matching new host/client build. Older experimental
 builds are intentionally incompatible.
+
+Startup advances on the first anonymously verified relay. Cached candidates
+race bootstrap probes; a 250 ms startup hedge also starts catalogue discovery
+if no socket has won yet. Discovery candidates have reserved probe capacity,
+so stalled known relays cannot occupy every slot. The whole startup, including
+the signed inbox announcement, has one eight-second deadline; this is a failure
+bound, not a promise of an image within eight seconds. Remaining pool expansion
+is background work, targeting ten healthy relays.
+Catalogue refresh never holds the live request receiver. Replacement handoff
+retains replay protection, early replies and owned publication work.
+
+Every host start has a fresh random instance ID. Its signed NIP-65 list carries
+an application-specific `evoparseq-instance` tag alongside the standard relay
+tags. The client includes that value inside its encrypted connection request.
+A request for an earlier host instance is ignored before ICE or offer waiting
+starts. The pinned peer key and signature remain mandatory; the public instance
+ID grants no access. Explicit manual-relay mode uses an authenticated encrypted
+discovery/challenge exchange instead. Both peers must be updated together.
+An automatic offer still missing after 750 ms triggers one such liveness exchange
+to repair stale signed instance metadata, within the original 30-second offer
+budget. The normal fast path adds no handshake round trip.
+Diagnostics include a shortened hash of the attempt ID as `trace` to correlate
+the two logs without logging public keys, ICE/TURN credentials or payloads.
 
 Build with Rust 1.98.1 and the Windows SDK:
 

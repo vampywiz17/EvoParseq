@@ -105,16 +105,11 @@ pub async fn receive_into(
     let mut plan = Plan::new(settings.mode()?, true)?;
     while let Some(attempt) = plan.current() {
         let id = session_id()?;
+        log::info!(target:crate::diagnostics::TARGET,"connect_request=started trace={}",crate::diagnostics::trace(&id));
         let offer = tokio::select! {result=&mut stop=>return result,result=async {step("nostr_connect_request",mailbox
-            .send(&Signal::new(
-                id.clone(),
-                Body::Connect {
-                    route: route_id(attempt),
-                    video: settings.video,
-                },
-            )?))
+            .request(&id,route_id(attempt),settings.video))
             .await?;
-        step("nostr_offer_wait",mailbox.receive(Some(&id))).await}=>result?};
+        step("nostr_offer_wait",mailbox.offer(&id,route_id(attempt),settings.video)).await}=>result?};
         if matches!(offer.body, Body::Unavailable) {
             log::warn!(target:crate::diagnostics::TARGET,"host_reported_route_unavailable=true");
             plan.failed(Failure::Unreachable);
@@ -159,14 +154,41 @@ pub async fn receive_into(
     }
     bail!("no permitted route established an authenticated session")
 }
+/// No ICE resources or offer wait are created until the request targets this
+/// process instance. Historical gift wraps remain encrypted but harmless.
+pub(crate) async fn await_request(mailbox: &mut Inbox) -> Result<Signal> {
+    let instance = mailbox.instance()?.to_string();
+    loop {
+        let request = mailbox.receive(None).await?;
+        if matches!(request.body, Body::Discover) {
+            mailbox
+                .send(&Signal::new(
+                    request.session,
+                    Body::Challenge {
+                        host_instance: instance.clone(),
+                    },
+                )?)
+                .await?;
+            continue;
+        }
+        if request.targets_host(&instance) {
+            log::info!(target:crate::diagnostics::TARGET,"connect_request=accepted trace={}",crate::diagnostics::trace(&request.session));
+            return Ok(request);
+        }
+        if matches!(request.body, Body::Connect { .. }) {
+            log::info!(target:crate::diagnostics::TARGET,"connect_request=ignored reason=stale_host_instance trace={}",crate::diagnostics::trace(&request.session));
+        }
+    }
+}
 pub async fn serve(settings: &Settings) -> Result<()> {
     let mut mailbox = mailbox(settings).await?;
     let mode = settings.mode()?;
     loop {
-        let request = tokio::select! {result=mailbox.receive(None)=>result?,_=tokio::signal::ctrl_c()=>return Ok(())};
+        let request = tokio::select! {result=await_request(&mut mailbox)=>result?,_=tokio::signal::ctrl_c()=>return Ok(())};
         let Body::Connect {
             route: requested,
             video,
+            ..
         } = request.body
         else {
             continue;

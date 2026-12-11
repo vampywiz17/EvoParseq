@@ -28,6 +28,10 @@ const IO_TIMEOUT: Duration = Duration::from_secs(8);
 const HEALTH_INTERVAL: Duration = Duration::from_secs(15);
 const CACHE_LIMIT: usize = 128 * 1024;
 const MAX_PUBLICATIONS: usize = 2 * (TARGET + BOOTSTRAPS.len());
+enum StartupResult {
+    Probe(String, Result<(u64, Box<Socket>)>),
+    Catalogue(Result<Vec<String>>),
+}
 
 #[cfg(test)]
 #[path = "auto_relay_tests.rs"]
@@ -38,6 +42,66 @@ pub(crate) enum Inbox {
     Automatic(Box<AutoMailbox>),
 }
 impl Inbox {
+    pub(crate) fn instance(&self) -> Result<&str> {
+        let mailbox = match self {
+            Self::Manual(mailbox) => mailbox,
+            Self::Automatic(mailbox) => &mailbox.mailbox,
+        };
+        mailbox
+            .instance
+            .as_deref()
+            .context("missing local instance")
+    }
+    pub(crate) async fn request(
+        &mut self,
+        id: &str,
+        route: u8,
+        video: crate::config::Video,
+    ) -> Result<()> {
+        match self {
+            Self::Automatic(mailbox) => {
+                let destinations = mailbox.recipient().await?;
+                let peer = mailbox
+                    .cache
+                    .peer
+                    .as_ref()
+                    .context("missing signed peer metadata")?;
+                let instance = policy::host_instance(peer, mailbox.mailbox.peer, unix_seconds()?)?;
+                mailbox
+                    .send_to(
+                        destinations,
+                        &Signal::new(
+                            id.into(),
+                            Body::Connect {
+                                host_instance: instance,
+                                route,
+                                video,
+                            },
+                        )?,
+                    )
+                    .await
+            }
+            Self::Manual(mailbox) => {
+                mailbox
+                    .send(&Signal::new(id.into(), Body::Discover)?)
+                    .await?;
+                let response = mailbox.receive(Some(id)).await?;
+                let Body::Challenge { host_instance } = response.body else {
+                    bail!("expected authenticated host challenge")
+                };
+                mailbox
+                    .send(&Signal::new(
+                        id.into(),
+                        Body::Connect {
+                            host_instance,
+                            route,
+                            video,
+                        },
+                    )?)
+                    .await
+            }
+        }
+    }
     pub(crate) async fn open(
         keys: Keys,
         peer: PublicKey,
@@ -52,6 +116,45 @@ impl Inbox {
                 AutoMailbox::connect(keys, peer, cache).await?,
             ))),
         }
+    }
+    pub(crate) async fn offer(
+        &mut self,
+        id: &str,
+        route: u8,
+        video: crate::config::Video,
+    ) -> Result<Signal> {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let first = if matches!(self, Self::Automatic(_)) {
+                match tokio::time::timeout(Duration::from_millis(750), self.receive(Some(id))).await
+                {
+                    Ok(result) => result?,
+                    Err(_) => {
+                        // A reachable bootstrap can still hold an older signed
+                        // instance. One authenticated liveness exchange repairs
+                        // that case without slowing the normal offer path.
+                        self.send(&Signal::new(id.into(), Body::Discover)?).await?;
+                        self.receive(Some(id)).await?
+                    }
+                }
+            } else {
+                self.receive(Some(id)).await?
+            };
+            if let Body::Challenge { host_instance } = first.body {
+                self.send(&Signal::new(
+                    id.into(),
+                    Body::Connect {
+                        host_instance,
+                        route,
+                        video,
+                    },
+                )?)
+                .await?;
+                self.receive(Some(id)).await
+            } else {
+                Ok(first)
+            }
+        })
+        .await?
     }
     pub(crate) async fn send(&mut self, signal: &Signal) -> Result<()> {
         match self {
@@ -304,7 +407,7 @@ async fn probe_connected(
     }).await?
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Cache {
     version: u8,
@@ -389,6 +492,10 @@ pub(crate) struct AutoMailbox {
     advertised: Vec<String>,
     publications: JoinSet<(EventId, bool, Result<()>)>,
     pending: VecDeque<Box<Signal>>,
+    refreshes: JoinSet<Result<Option<Box<AutoMailbox>>>>,
+    persist: bool,
+    // Discovery policy only: sockets remain owned by the live receiver.
+    retained_urls: Vec<String>,
 }
 
 impl AutoMailbox {
@@ -427,43 +534,94 @@ impl AutoMailbox {
             advertised: Vec::new(),
             publications: JoinSet::new(),
             pending: VecDeque::new(),
+            refreshes: JoinSet::new(),
+            persist: true,
+            retained_urls: Vec::new(),
         };
-        // Establish shared discovery first. Catalogue expansion runs while idle
-        // or during a session, outside capture/encode/presentation threads.
-        let network = &this.network;
-        let results: Vec<_> = stream::iter(
-            this.anchors
-                .iter()
-                .map(|url| async move { (url.clone(), probe_connected(network, url, 1).await) }),
-        )
-        .buffer_unordered(3)
-        .collect()
-        .await;
-        let mut ready = BTreeMap::new();
-        for (url, result) in results {
-            match result {
-                Ok((rtt, socket)) => {
-                    this.healthy.insert(url.clone(), (rtt, None));
-                    ready.insert(url, socket);
-                }
-                Err(_) => {
-                    this.cooldown
-                        .insert(url, Instant::now() + Duration::from_secs(60));
-                }
-            }
-        }
-        if this.healthy.is_empty() {
-            this.measure(this.cache.candidates.iter().take(TARGET).cloned().collect())
-                .await;
-        }
-        if this.healthy.is_empty() {
-            this.discover().await;
-            let urls = this.cache.candidates.clone();
-            this.measure(urls).await;
-        }
-        this.replace_with(ready).await?;
+        this.mailbox.instance = Some(session_id()?);
+        // One deadline for the entire cold start, including catalogue fallback.
+        // A verified socket advances immediately; dropping the probe stream
+        // cancels losing work. Pool expansion remains on the existing runtime.
+        tokio::time::timeout(IO_TIMEOUT, this.initialize())
+            .await
+            .context("automatic relay startup deadline elapsed")??;
         this.next_tick = Instant::now() + HEALTH_INTERVAL;
         Ok(this)
+    }
+    async fn initialize(&mut self) -> Result<()> {
+        // Reserve slots for newly discovered candidates even if every cached
+        // socket is slow. Tasks are scoped to this start; no media thread/timer.
+        const PROBES: usize = TARGET + BOOTSTRAPS.len() + 4;
+        let mut tasks = JoinSet::new();
+        let mut seen = std::collections::BTreeSet::new();
+        let mut pending = VecDeque::new();
+        let mut probing = 0usize;
+        for url in self
+            .anchors
+            .iter()
+            .chain(self.cache.candidates.iter().take(TARGET))
+        {
+            if seen.insert(url.clone()) {
+                pending.push_back(url.clone());
+            }
+        }
+        for feed in &self.feeds {
+            let feed = feed.clone();
+            let network = self.network.clone();
+            tasks.spawn(async move {
+                // A short startup-only hedge avoids catalogue I/O on the usual
+                // fast path, without serializing discovery behind failed probes.
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                StartupResult::Catalogue(catalogue(&network, &feed).await)
+            });
+        }
+        loop {
+            while probing < PROBES {
+                let Some(url) = pending.pop_front() else {
+                    break;
+                };
+                let network = self.network.clone();
+                probing += 1;
+                tasks.spawn(async move {
+                    let result = probe_connected(&network, &url, 1).await;
+                    StartupResult::Probe(url, result.map(|(rtt, socket)| (rtt, Box::new(socket))))
+                });
+            }
+            let Some(result) = tasks.join_next().await else {
+                bail!("no public anonymous Nostr inbox is reachable")
+            };
+            match result {
+                Ok(StartupResult::Probe(url, Ok((rtt, socket)))) => {
+                    self.healthy.insert(url.clone(), (rtt, None));
+                    self.cooldown.remove(&url);
+                    // Do not keep losing probe/catalogue tasks alive while the
+                    // signed announcement is published over the winning socket.
+                    drop(tasks);
+                    return self.replace_with(BTreeMap::from([(url, *socket)])).await;
+                }
+                Ok(StartupResult::Probe(url, Err(_))) => {
+                    probing -= 1;
+                    self.cooldown
+                        .insert(url, Instant::now() + Duration::from_secs(60));
+                }
+                Ok(StartupResult::Catalogue(Ok(urls))) => {
+                    for url in urls {
+                        if seen.len() >= MAX_CANDIDATES + self.anchors.len() {
+                            break;
+                        }
+                        if seen.insert(url.clone()) {
+                            pending.push_back(url.clone());
+                            if !self.anchors.contains(&url) && !self.cache.candidates.contains(&url)
+                            {
+                                self.cache.candidates.insert(0, url);
+                                self.cache.candidates.truncate(MAX_CANDIDATES);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
     }
     async fn measure(&mut self, urls: Vec<String>) {
         let now = Instant::now();
@@ -476,10 +634,13 @@ impl AutoMailbox {
             })
             .take(MAX_CANDIDATES)
             .collect();
-        let network = &self.network;
-        let results: Vec<_> = stream::iter(urls.into_iter().map(|url| async move {
-            let result = probe(network, &url).await;
-            (url, result)
+        let network = self.network.clone();
+        let results: Vec<_> = stream::iter(urls.into_iter().map(|url| {
+            let network = network.clone();
+            async move {
+                let result = probe(&network, &url).await;
+                (url, result)
+            }
         }))
         .buffer_unordered(4)
         .collect()
@@ -500,17 +661,23 @@ impl AutoMailbox {
         }
     }
     async fn discover(&mut self) {
-        let results: Vec<_> =
-            stream::iter(self.feeds.iter().map(|url| catalogue(&self.network, url)))
-                .buffer_unordered(3)
-                .collect()
-                .await;
+        let network = self.network.clone();
+        let results: Vec<_> = stream::iter(self.feeds.clone().into_iter().map(|url| {
+            let network = network.clone();
+            async move { catalogue(&network, &url).await }
+        }))
+        .buffer_unordered(3)
+        .collect()
+        .await;
         let previous = std::mem::take(&mut self.cache.candidates);
         self.cache.candidates = self
             .active_urls()
             .into_iter()
+            .chain(self.retained_urls.iter().cloned())
             .filter(|url| !self.anchors.contains(url))
             .collect();
+        self.cache.candidates.sort();
+        self.cache.candidates.dedup();
         for urls in results
             .into_iter()
             .flatten()
@@ -543,6 +710,9 @@ impl AutoMailbox {
     }
     async fn save(&mut self) {
         self.cache.version = 1;
+        if !self.persist {
+            return;
+        }
         if self.cache.write(&self.cache_path).await.is_err() {
             log::warn!(target:crate::diagnostics::TARGET,"relay_cache_write=failed");
         }
@@ -554,7 +724,12 @@ impl AutoMailbox {
             stamp <= now.saturating_add(300),
             "relay advertisement clock exceeds permitted skew"
         );
-        let event = policy::announce(&self.mailbox.keys, urls, stamp)?;
+        let instance = self
+            .mailbox
+            .instance
+            .as_deref()
+            .context("missing local instance")?;
+        let event = policy::announce_instance(&self.mailbox.keys, urls, stamp, instance)?;
         let mut destinations = self.anchors.clone();
         for url in urls {
             if !destinations.contains(url) {
@@ -599,6 +774,7 @@ impl AutoMailbox {
             return Ok(());
         }
         let mut next = Mailbox::empty(self.mailbox.keys.clone(), self.mailbox.peer, true);
+        next.instance = self.mailbox.instance.clone();
         let network = &self.network;
         let inputs: Vec<_> = selected
             .iter()
@@ -658,9 +834,7 @@ impl AutoMailbox {
         log::info!(target:crate::diagnostics::TARGET,"automatic_inbox_relays={} target={TARGET}",actual.len());
         Ok(())
     }
-    async fn tick(&mut self) -> Result<()> {
-        while self.publications.try_join_next().is_some() {}
-        let now = Instant::now();
+    fn expire_relays(&mut self, now: Instant) {
         for index in 0..self.mailbox.sinks.len() {
             if self.mailbox.pings[index]
                 .as_ref()
@@ -676,6 +850,11 @@ impl AutoMailbox {
                     .or_insert(now + Duration::from_secs(60));
             }
         }
+    }
+    async fn tick(&mut self) -> Result<()> {
+        while self.publications.try_join_next().is_some() {}
+        let now = Instant::now();
+        self.expire_relays(now);
         if now >= self.next_catalogue {
             self.discover().await;
         }
@@ -718,6 +897,14 @@ impl AutoMailbox {
         let query = format!("evoparseq-list-{}", session_id()?);
         let mut waiting = std::collections::BTreeSet::new();
         let mut lookups = JoinSet::new();
+        let has_anchor = self
+            .mailbox
+            .relay_indices
+            .iter()
+            .enumerate()
+            .any(|(slot, index)| {
+                self.mailbox.live[slot] && self.anchors.contains(&self.urls[*index])
+            });
         for url in &self.anchors {
             let slot = self
                 .mailbox
@@ -740,6 +927,11 @@ impl AutoMailbox {
                     continue;
                 }
                 self.mailbox.live[slot] = false;
+            }
+            // A healthy established bootstrap supplies current signed metadata.
+            // Do not reopen absent/slow anchors on every signaling message.
+            if has_anchor {
+                continue;
             }
             let network = self.network.clone();
             let url = url.clone();
@@ -764,7 +956,7 @@ impl AutoMailbox {
                     Err(_)=>{waiting.clear();},
                     _=>{},
                 },
-                result=lookups.join_next(),if !lookups.is_empty()=>{if let Some(Ok(Ok(Some(event))))=result {if newer_event(&event,latest.as_ref()){latest=Some(event);}}},
+                result=lookups.join_next(),if !lookups.is_empty()=>{if let Some(Ok(Ok(Some(event))))=result {if newer_event(&event,latest.as_ref()){latest=Some(event);}break;}},
                 _=tokio::time::sleep_until(deadline)=>break,
             }
         }
@@ -801,6 +993,9 @@ impl AutoMailbox {
     }
     async fn send(&mut self, signal: &Signal) -> Result<()> {
         let destinations = self.recipient().await?;
+        self.send_to(destinations, signal).await
+    }
+    async fn send_to(&mut self, destinations: Vec<String>, signal: &Signal) -> Result<()> {
         let event = seal(&self.mailbox.keys, self.mailbox.peer, signal)?;
         self.publish_event(
             destinations.into_iter().map(|url| (url, true)).collect(),
@@ -922,7 +1117,7 @@ impl AutoMailbox {
             // can otherwise consume the peer's independent ICE startup budget
             // while its answer is already queued. Resume maintenance while
             // idle or after authentication; keep transport deadlines intact.
-            self.mailbox.receive(session).await
+            tokio::time::timeout(Duration::from_secs(30), self.receive_loop(session)).await?
         } else {
             self.receive_loop(None).await
         }
@@ -932,22 +1127,97 @@ impl AutoMailbox {
             if let Some(signal) = self.take_pending(session)? {
                 return Ok(signal);
             }
-            // SelectAll is immediately ready when empty. Wait before retrying
-            // a total outage; do not let that readiness reset the backoff.
-            if self.mailbox.streams.is_empty() {
-                tokio::time::sleep_until(self.next_tick.into()).await;
-                if self.tick().await.is_err() {
-                    self.next_tick = Instant::now() + HEALTH_INTERVAL;
-                }
-                continue;
+            let has_streams = !self.mailbox.streams.is_empty();
+            if session.is_some() && !has_streams && self.refreshes.is_empty() {
+                bail!("all Nostr inbox sockets closed");
             }
             tokio::select! {
-                result=self.mailbox.receive_inner(session)=>match result {Ok(signal)=>return Ok(signal),Err(_)=>{self.mailbox.live.fill(false);self.next_tick=Instant::now();}},
-                _=tokio::time::sleep_until(self.next_tick.into())=>{
-                    if self.tick().await.is_err(){log::warn!(target:crate::diagnostics::TARGET,"automatic_relays=degraded");self.next_tick=Instant::now()+HEALTH_INTERVAL;}
+                result=self.mailbox.receive_inner(session),if has_streams=>match result {Ok(signal)=>return Ok(signal),Err(_)=>{self.mailbox.live.fill(false);self.next_tick=Instant::now();}},
+                result=self.refreshes.join_next(),if !self.refreshes.is_empty()=>{
+                    match result {
+                        Some(Ok(Ok(Some(work))))=>self.apply_refresh(work).await,
+                        Some(Ok(Ok(None)))=>{},
+                        _=>log::warn!(target:crate::diagnostics::TARGET,"automatic_relays=degraded"),
+                    }
+                },
+                _=tokio::time::sleep_until(self.next_tick.into()),if session.is_none()=>{
+                    self.schedule_refresh();
                 }
             }
         }
+    }
+    fn schedule_refresh(&mut self) {
+        self.next_tick = Instant::now() + HEALTH_INTERVAL;
+        if !self.refreshes.is_empty() {
+            return;
+        }
+        self.expire_relays(Instant::now());
+        let mut mailbox = Mailbox::empty(self.mailbox.keys.clone(), self.mailbox.peer, true);
+        mailbox.instance = self.mailbox.instance.clone();
+        let mut work = Box::new(Self {
+            mailbox,
+            urls: Vec::new(),
+            anchors: self.anchors.clone(),
+            feeds: self.feeds.clone(),
+            network: self.network.clone(),
+            cache: self.cache.clone(),
+            cache_path: self.cache_path.clone(),
+            healthy: self.healthy.clone(),
+            cooldown: self.cooldown.clone(),
+            next_tick: self.next_tick,
+            next_catalogue: self.next_catalogue,
+            advertised: Vec::new(),
+            publications: JoinSet::new(),
+            pending: VecDeque::new(),
+            refreshes: JoinSet::new(),
+            persist: false,
+            retained_urls: self.active_urls(),
+        });
+        // Owned work opens replacement subscriptions before advertising them.
+        // It never owns/blocks the currently active receiver or writes its cache.
+        self.refreshes.spawn(async move {
+            work.tick().await?;
+            Ok(Some(work))
+        });
+    }
+    async fn apply_refresh(&mut self, mut work: Box<Self>) {
+        // Keep all fresh replay guards and early messages through make-before-
+        // break. Old messages already seen by the live receiver are not replayed.
+        let mut seen = std::mem::take(&mut self.mailbox.seen);
+        for signal in work.pending.drain(..) {
+            let key = signal.replay_key();
+            if !seen.iter().any(|(old, _)| *old == key) {
+                self.buffer_signal(signal);
+            }
+        }
+        for entry in std::mem::take(&mut work.mailbox.seen) {
+            if seen.len() < 128 && !seen.iter().any(|(key, _)| *key == entry.0) {
+                seen.push_back(entry);
+            }
+        }
+        work.mailbox.seen = seen;
+        if let Some(peer) = self.cache.peer.take() {
+            if newer_event(&peer, work.cache.peer.as_ref()) {
+                work.cache.peer = Some(peer);
+            }
+        }
+        self.mailbox = work.mailbox;
+        self.urls = work.urls;
+        self.cache = work.cache;
+        self.healthy = work.healthy;
+        self.cooldown = work.cooldown;
+        self.next_catalogue = work.next_catalogue;
+        self.advertised = work.advertised;
+        if !work.publications.is_empty() {
+            // Preserve owned fanout until it completes; no fabricated ACK/result
+            // is injected into the live publication demultiplexer.
+            let mut publications = work.publications;
+            self.refreshes.spawn(async move {
+                while publications.join_next().await.is_some() {}
+                Ok(None)
+            });
+        }
+        self.save().await;
     }
     fn buffer_signal(&mut self, signal: Box<Signal>) {
         if let Body::Candidates { snapshot: new } = &signal.body {
