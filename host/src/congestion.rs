@@ -330,7 +330,7 @@ mod tests {
         }
         assert_eq!(c.pending.len(), 526);
         c.feedback(report(529), 23_000_000).unwrap();
-        assert!(c.bitrate() >= before); // packets outside every report are unknown
+        assert!(c.bitrate() <= before); // the RTT-inflation signal still applies
         assert!(Controller::new(0, 0).is_err());
         assert!(Controller::new(200_000_001, 0).is_err());
     }
