@@ -77,6 +77,8 @@ jobs:
           cargo llvm-cov --locked --manifest-path host/Cargo.toml --target x86_64-pc-windows-msvc --lcov --output-path coverage/experimental-host-raw.info -- --test-threads=1
           if ($LASTEXITCODE -ne 0) { throw 'Experimental host coverage failed' }
           if ($LASTEXITCODE -ne 0) { throw 'Instrumented experimental host tests failed' }
+          cargo llvm-cov --locked --manifest-path client/Cargo.toml --target x86_64-pc-windows-msvc --lcov --output-path coverage/client-raw.info -- --test-threads=1
+          if ($LASTEXITCODE -ne 0) { throw 'EvoParseq client measured coverage failed' }
           # The package must contain the normal executable, never an instrumented build.
           cargo clean --manifest-path src-native/Cargo.toml --release -p libopus_sys
           if ($LASTEXITCODE -ne 0) { throw 'Release Opus cache reset failed' }
@@ -162,6 +164,7 @@ jobs:
           normalize_lcov('coverage/rust-raw.info', 'coverage/rust.info', 'src-native/src/')
           normalize_lcov('coverage/host-interop-raw.info', 'coverage/host-interop.info', 'src-native/crates/host-interop/src/')
           normalize_lcov('coverage/experimental-host-raw.info', 'coverage/experimental-host.info', 'host/src/')
+          normalize_lcov('coverage/client-raw.info', 'coverage/client.info', 'client/src/')
           normalize_lcov('coverage/dtls-raw.info', 'coverage/dtls.info', 'src-native/vendor/dtls-0.13.0/src/')
           '@ | python -
           if ($LASTEXITCODE -ne 0) { throw 'Measured coverage conversion failed' }
@@ -409,7 +412,7 @@ jobs:
             -Dsonar.qualitygate.wait=true
             -Dsonar.qualitygate.timeout=600
             -Dsonar.coverageReportPaths=coverage/powershell.xml
-            -Dsonar.rust.lcov.reportPaths=coverage/rust.info,coverage/host-interop.info,coverage/experimental-host.info,coverage/dtls.info,coverage/linux.info,coverage/lowlat-Windows.info,coverage/lowlat-Linux.info
+            -Dsonar.rust.lcov.reportPaths=coverage/client.info,coverage/rust.info,coverage/host-interop.info,coverage/experimental-host.info,coverage/dtls.info,coverage/linux.info,coverage/lowlat-Windows.info,coverage/lowlat-Linux.info
             -Dsonar.python.coverage.reportPaths=coverage/python.xml
             -Dsonar.tests=ci-tests,linux/tests
             -Dsonar.exclusions=ci-tests/**,linux/tests/**,coverage/**

@@ -91,6 +91,9 @@ pub struct Window {
 }
 
 impl Window {
+    pub fn uses_reference_recovery_queue(&self) -> bool {
+        self.session.phaze.load(Ordering::Acquire)
+    }
     unsafe fn route_shortcut(&self, message: &MSG) -> bool {
         use crate::input::{Shortcut, ShortcutRoute};
         let Some(key) =

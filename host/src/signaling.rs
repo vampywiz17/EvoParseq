@@ -83,6 +83,9 @@ pub enum Body {
     },
     Reject,
     Unavailable,
+    Candidates {
+        snapshot: crate::candidate_exchange::Snapshot,
+    },
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -97,7 +100,7 @@ impl Signal {
     pub fn new(session: String, body: Body) -> Result<Self> {
         Ok(Self {
             protocol: "evoparseq".into(),
-            version: 1,
+            version: 2,
             session,
             expires: unix_seconds()?.saturating_add(60),
             body,
@@ -105,7 +108,7 @@ impl Signal {
     }
     pub fn validate(&self, now: u64) -> Result<()> {
         ensure!(
-            self.protocol == "evoparseq" && self.version == 1,
+            self.protocol == "evoparseq" && self.version == 2,
             "foreign signaling protocol"
         );
         ensure!(
@@ -129,6 +132,7 @@ impl Signal {
             }
             Body::Answer { description } => description.validate()?,
             Body::Reject | Body::Unavailable => {}
+            Body::Candidates { snapshot } => snapshot.validate()?,
         }
         Ok(())
     }
@@ -139,6 +143,14 @@ impl Signal {
             Body::Answer { .. } => 2,
             Body::Reject => 3,
             Body::Unavailable => 4,
+            Body::Candidates { ref snapshot } => {
+                return format!(
+                    "{}:5:{}:{}",
+                    self.session,
+                    snapshot.candidates.len(),
+                    snapshot.complete
+                )
+            }
         };
         format!("{}:{kind}", self.session)
     }
@@ -170,6 +182,11 @@ pub fn unseal(keys: &Keys, peer: PublicKey, event: &Event, now: u64) -> Result<S
 }
 
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+enum Received {
+    Signal(Box<Signal>),
+    Acknowledged(bool),
+    RelayControl(usize, Vec<serde_json::Value>),
+}
 pub struct Mailbox {
     keys: Keys,
     peer: PublicKey,
@@ -294,6 +311,17 @@ impl Mailbox {
         }
     }
     async fn receive_inner(&mut self, session: Option<&str>) -> Result<Signal> {
+        match self.receive_item(session, None, None).await? {
+            Received::Signal(signal) => Ok(*signal),
+            _ => bail!("unexpected relay control response"),
+        }
+    }
+    async fn receive_item(
+        &mut self,
+        session: Option<&str>,
+        ack: Option<(usize, EventId)>,
+        query: Option<&str>,
+    ) -> Result<Received> {
         loop {
             for _ in 0..128 {
                 let Some((index, message)) = self.streams.next().await else {
@@ -331,6 +359,18 @@ impl Mailbox {
                     continue;
                 };
                 crate::diagnostics::relay_control(self.relay_indices[index], parts);
+                if query.is_some_and(|id| parts.get(1).is_some_and(|p| p == id)) {
+                    return Ok(Received::RelayControl(index, parts.clone()));
+                }
+                if let Some((expected_index, id)) = ack {
+                    if index == expected_index
+                        && parts.len() >= 4
+                        && parts[0] == "OK"
+                        && parts[1] == id.to_hex()
+                    {
+                        return Ok(Received::Acknowledged(parts[2] == true));
+                    }
+                }
                 if self.public_only
                     && parts.first().is_some_and(|p| p == "CLOSED")
                     && parts.get(1).is_some_and(|p| p == "evoparseq")
@@ -362,7 +402,7 @@ impl Mailbox {
                     continue;
                 }
                 self.seen.push_back((key, signal.expires));
-                return Ok(signal);
+                return Ok(Received::Signal(Box::new(signal)));
             }
             tokio::task::yield_now().await;
         }
@@ -527,7 +567,7 @@ mod tests {
                 ..s.clone()
             },
             Signal {
-                version: 2,
+                version: 3,
                 ..s.clone()
             },
             Signal {

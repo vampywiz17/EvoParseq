@@ -12,6 +12,181 @@ struct Store {
     offline: bool,
     stall_catalogue: bool,
     ack_delay: Duration,
+    early_replies: Vec<Event>,
+    connections: usize,
+}
+
+#[tokio::test]
+async fn authenticated_trickle_drivers_exchange_end_of_candidates_and_preserve_dtls_video() {
+    use crate::{
+        candidate_exchange::{Remote, Snapshot},
+        route::Attempt,
+        session::candidates::{answer, Driver},
+        transport::Endpoint,
+    };
+    let f = Fixture::new(3).await;
+    let a = Keys::generate();
+    let b = Keys::generate();
+    let mut am = Inbox::Automatic(Box::new(
+        f.inbox(a.clone(), b.public_key(), "trickle-a").await,
+    ));
+    let mut bm = Inbox::Automatic(Box::new(f.inbox(b, a.public_key(), "trickle-b").await));
+    let id = session_id().unwrap();
+    let a = Endpoint::new(Attempt::Direct, None, true).await.unwrap();
+    let b = Endpoint::new(Attempt::Direct, None, true).await.unwrap();
+    let mut ag = a.start_gathering().unwrap();
+    let mut bg = b.start_gathering().unwrap();
+    let ad = ag.initial(&a).await.unwrap();
+    let bd = bg.initial(&b).await.unwrap();
+    // Exercise candidate snapshots arriving before the Answer on real encrypted
+    // NIP-59 messages, then the production driver and real ICE/DTLS below.
+    let early = Snapshot {
+        candidates: bd.candidates.clone(),
+        complete: false,
+    };
+    bm.send(
+        &Signal::new(
+            id.clone(),
+            Body::Candidates {
+                snapshot: early.clone(),
+            },
+        )
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    bm.send(
+        &Signal::new(
+            id.clone(),
+            Body::Answer {
+                description: bd.clone(),
+            },
+        )
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    let (answer, pending) = answer(&mut am, &id).await.unwrap();
+    assert_eq!(pending, Some(early));
+    a.prepare_remote(&answer).unwrap();
+    b.prepare_remote(&ad).unwrap();
+    let left = Driver {
+        endpoint: &a,
+        mailbox: &mut am,
+        gathering: ag,
+        local: Snapshot {
+            candidates: ad.candidates.clone(),
+            complete: false,
+        },
+        remote: Remote::new(bd.candidates.clone()).unwrap(),
+        session: &id,
+    }
+    .run();
+    let right = Driver {
+        endpoint: &b,
+        mailbox: &mut bm,
+        gathering: bg,
+        local: Snapshot {
+            candidates: bd.candidates.clone(),
+            complete: false,
+        },
+        remote: Remote::new(ad.candidates.clone()).unwrap(),
+        session: &id,
+    }
+    .run();
+    tokio::pin!(left, right);
+    let (ac,bc)=tokio::time::timeout(Duration::from_secs(3),async{tokio::select!{
+        value=async{tokio::try_join!(a.establish_prepared(&bd,true),b.establish_prepared(&ad,false))}=>value.unwrap(),
+        _=&mut left=>panic!("driver terminated"),_=&mut right=>panic!("driver terminated")
+    }}).await.expect("local authenticated session exceeded three seconds");
+    ac.write(b"encoded-fixture", Some(Duration::from_secs(1)))
+        .await
+        .unwrap();
+    let mut bytes = [0; 64];
+    let n = bc
+        .read(&mut bytes, Some(Duration::from_secs(1)))
+        .await
+        .unwrap();
+    assert_eq!(&bytes[..n], b"encoded-fixture");
+    // Drive both final snapshots to the ordinary maintenance state, without
+    // allowing signaling maintenance to hold up the media connection.
+    tokio::select! {_=&mut left=>panic!("driver stopped"),_=&mut right=>panic!("driver stopped"),_=tokio::time::sleep(Duration::from_millis(100))=>{}}
+    let _ = ac.close().await;
+    let _ = bc.close().await;
+    a.close().await;
+    b.close().await;
+}
+
+#[tokio::test]
+async fn reused_socket_keeps_an_authenticated_reply_arriving_before_its_publication_ack() {
+    let f = Fixture::new(3).await;
+    let a = Keys::generate();
+    let b = Keys::generate();
+    let mut am = f.inbox(a.clone(), b.public_key(), "reuse-a").await;
+    let _bm = f.inbox(b.clone(), a.public_key(), "reuse-b").await;
+    am.healthy.get_mut(&f.urls[0]).unwrap().0 = 1;
+    am.healthy.get_mut(&f.urls[1]).unwrap().0 = u64::MAX / 2;
+    let request = Signal::new(session_id().unwrap(), Body::Reject).unwrap();
+    let reply = Signal::new(request.session.clone(), Body::Unavailable).unwrap();
+    f.stores[0]
+        .lock()
+        .unwrap()
+        .early_replies
+        .push(seal(&b, a.public_key(), &reply).unwrap());
+    let before: usize = f.stores.iter().map(|s| s.lock().unwrap().connections).sum();
+    am.send(&request).await.unwrap();
+    assert_eq!(am.pending.len(), 1);
+    let received = am.receive(Some(&request.session)).await.unwrap();
+    assert!(matches!(received.body, Body::Unavailable));
+    let after: usize = f.stores.iter().map(|s| s.lock().unwrap().connections).sum();
+    assert!(
+        after - before <= 1,
+        "metadata lookup or primary publication unnecessarily reopened WebSockets"
+    );
+    for i in 0..10 {
+        am.buffer_signal(Box::new(
+            Signal::new(format!("{i:032x}"), Body::Reject).unwrap(),
+        ));
+    }
+    assert_eq!(am.pending.len(), 8);
+    am.pending[0].expires = 0;
+    assert!(am.take_pending(Some(&"0".repeat(32))).unwrap().is_none());
+    assert_eq!(am.pending.len(), 7);
+}
+
+#[tokio::test]
+async fn cached_standbys_do_not_delay_a_reachable_bootstrap_and_are_expanded_later() {
+    let f = Fixture::new(4).await;
+    let a = Keys::generate();
+    let b = Keys::generate();
+    let path = f.cache("warm");
+    Cache {
+        version: 1,
+        candidates: vec![f.urls[3].clone()],
+        ..Cache::default()
+    }
+    .write(&path)
+    .await
+    .unwrap();
+    f.stores[3].lock().unwrap().ack_delay = Duration::from_secs(2);
+    let mut am = tokio::time::timeout(
+        Duration::from_secs(1),
+        AutoMailbox::start(
+            a,
+            b.public_key(),
+            &path,
+            f.network.clone(),
+            f.urls[..2].to_vec(),
+            vec![f.urls[2].clone()],
+        ),
+    )
+    .await
+    .expect("cached standby probe held up reachable shared inboxes")
+    .unwrap();
+    assert_eq!(am.active_urls().len(), 2);
+    assert!(am.cache.candidates.contains(&f.urls[3]));
+    am.tick().await.unwrap();
+    assert!(am.active_urls().contains(&f.urls[3]));
 }
 struct Fixture {
     network: Network,
@@ -95,7 +270,8 @@ impl Fixture {
                     let store = state[index].clone();
                     let bus = &buses[index];
                     let mut rx = bus.subscribe();
-                    let mut subscription: Option<(String, Value)> = None;
+                    let mut subscriptions: BTreeMap<String, Value> = BTreeMap::new();
+                    store.lock().unwrap().connections += 1;
                     if store.lock().unwrap().offline {
                         return;
                     }
@@ -116,6 +292,8 @@ impl Fixture {
                                     let event:Event=serde_json::from_value(value[1].clone()).unwrap();assert!(event.verify().is_ok());
                                     let accepted=!store.lock().unwrap().reject;
                                     if accepted {store.lock().unwrap().events.push(event.clone());}
+                                    let replies=std::mem::take(&mut store.lock().unwrap().early_replies);
+                                    for reply in replies {if socket.send(Message::Text(json!(["EVENT","evoparseq",reply]).to_string().into())).await.is_err(){return}}
                                     let delay=store.lock().unwrap().ack_delay;
                                     tokio::time::sleep(delay).await;
                                     if socket.send(Message::Text(json!(["OK",event.id.to_hex(),accepted,""]).to_string().into())).await.is_err(){return}
@@ -127,12 +305,12 @@ impl Fixture {
                                     let events=store.lock().unwrap().events.clone();
                                     if filter["limit"]!=0 {for event in events {if matches_filter(&event,&filter) && socket.send(Message::Text(json!(["EVENT",id,event]).to_string().into())).await.is_err(){return}}}
                                     if socket.send(Message::Text(json!(["EOSE",id]).to_string().into())).await.is_err(){return}
-                                    subscription=Some((id,filter));
-                                }
+                                    subscriptions.insert(id,filter);
+                                } else if value[0]=="CLOSE" {if let Some(id)=value[1].as_str(){subscriptions.remove(id);}}
                             },
                             outgoing=rx.recv()=>{
                                 let Ok(event)=outgoing else{return};
-                                if let Some((id,filter))=&subscription {if matches_filter(&event,filter) && socket.send(Message::Text(json!(["EVENT",id,event]).to_string().into())).await.is_err(){return}}
+                                for (id,filter) in &subscriptions {if matches_filter(&event,filter) && socket.send(Message::Text(json!(["EVENT",id,event]).to_string().into())).await.is_err(){return}}
                             }
                         }
                     }
@@ -196,6 +374,8 @@ async fn inbox_advertisement_finishes_on_one_bootstrap_ack_and_background_tasks_
         .await;
     f.stores[1].lock().unwrap().ack_delay = Duration::from_secs(2);
     let urls = am.active_urls();
+    am.healthy.get_mut(&f.urls[0]).unwrap().0 = 1;
+    am.healthy.get_mut(&f.urls[1]).unwrap().0 = u64::MAX / 2;
     tokio::time::timeout(Duration::from_secs(1), am.advertise(&urls))
         .await
         .expect("slow second bootstrap delayed an acknowledged inbox")
@@ -222,6 +402,8 @@ async fn first_ack_advances_signaling_while_other_publications_finish_and_acks_s
     let _bm = f.inbox(b, a.public_key(), "fast-b").await;
     f.stores[1].lock().unwrap().ack_delay = Duration::from_secs(2);
     let before = f.stores[1].lock().unwrap().events.len();
+    am.healthy.get_mut(&f.urls[0]).unwrap().0 = 1;
+    am.healthy.get_mut(&f.urls[1]).unwrap().0 = u64::MAX / 2;
     let first = Signal::new(session_id().unwrap(), Body::Reject).unwrap();
     tokio::time::timeout(Duration::from_secs(1), am.send(&first))
         .await

@@ -1019,56 +1019,7 @@ unsafe fn draw_wordmark(lp: LPARAM, f: &Form) -> bool {
     true
 }
 
-pub(crate) unsafe fn draw_button(lp: LPARAM) -> bool {
-    if lp == 0 {
-        return false;
-    }
-    let item = &*(lp as *const DRAWITEMSTRUCT);
-    if item.CtlType != ODT_BUTTON {
-        return false;
-    }
-    let selected = item.itemState & ODS_SELECTED != 0;
-    let disabled = item.itemState & ODS_DISABLED != 0;
-    let bg = CreateSolidBrush(if selected { 0x00674c32 } else { FIELD });
-    FillRect(item.hDC, &item.rcItem, bg);
-    DeleteObject(bg);
-    let edge = CreateSolidBrush(0x00e7bd63);
-    FrameRect(item.hDC, &item.rcItem, edge);
-    DeleteObject(edge);
-    SetBkMode(item.hDC, TRANSPARENT as i32);
-    SetTextColor(item.hDC, if disabled { 0x00888888 } else { FG });
-    let mut r = item.rcItem;
-    if item.CtlID == super::session_ui::OPEN as u32 {
-        DrawIconEx(
-            item.hDC,
-            r.left + (r.right - r.left - 32) / 2,
-            r.top + (r.bottom - r.top - 32) / 2,
-            crate::branding::icon(),
-            32,
-            32,
-            0,
-            null_mut(),
-            DI_NORMAL,
-        );
-    } else {
-        let mut label = wide(&text(item.hwndItem));
-        DrawTextW(
-            item.hDC,
-            label.as_mut_ptr(),
-            -1,
-            &mut r,
-            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-        );
-    }
-    if item.itemState & ODS_FOCUS != 0 {
-        r.left += 3;
-        r.top += 3;
-        r.right -= 3;
-        r.bottom -= 3;
-        DrawFocusRect(item.hDC, &r);
-    }
-    true
-}
+pub(crate) use super::controls::draw_button;
 
 /// Offline GDI fixture capture only. Never called by a live video path.
 #[cfg(test)]

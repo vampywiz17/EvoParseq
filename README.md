@@ -1,3 +1,10 @@
+> [!IMPORTANT]
+> On `codex/experimental-windows-host`, EvoParseq is evolving into an independent
+> native client and host. Start with the [new client GUI](client/README.md) and
+> [Windows host guide](host/README.md). This branch's client has no account login
+> or legacy protocol selector. The multi-service documentation below describes
+> the retained earlier clients and reusable backends, not this new executable.
+
 > [!NOTE]
 > **EvoParseq is developed with substantial AI assistance.** AI generates most of the
 > implementation code, while the project’s concept, architecture, scope, platform choices,

@@ -1,0 +1,80 @@
+//! Full Trickle ICE on authenticated EvoParseq signaling v2. Complete ordered
+//! snapshots tolerate Nostr duplication/reordering without repeating ICE adds.
+use crate::{
+    candidate_exchange::{Remote, Snapshot},
+    signaling::{Body, Description, Inbox, Signal},
+    transport::{Endpoint, Gathering},
+};
+use anyhow::{bail, Result};
+
+pub(crate) struct Driver<'a> {
+    pub endpoint: &'a Endpoint,
+    pub mailbox: &'a mut Inbox,
+    pub gathering: Gathering,
+    pub local: Snapshot,
+    pub remote: Remote,
+    pub session: &'a str,
+}
+impl Driver<'_> {
+    pub async fn run(mut self) {
+        if self.exchange().await.is_err() {
+            log::warn!(target:crate::diagnostics::TARGET,"candidate_exchange=degraded");
+        }
+        // A signaling outage after authentication cannot terminate DTLS video.
+        let _ = self.mailbox.maintain().await;
+        std::future::pending::<()>().await;
+    }
+    async fn exchange(&mut self) -> Result<()> {
+        loop {
+            let latest = self.gathering.snapshot();
+            latest.validate()?;
+            if latest != self.local {
+                self.mailbox
+                    .send(&Signal::new(
+                        self.session.into(),
+                        Body::Candidates {
+                            snapshot: latest.clone(),
+                        },
+                    )?)
+                    .await?;
+                self.local = latest;
+            }
+            if self.local.complete && self.remote.complete() {
+                return Ok(());
+            }
+            tokio::select! {
+                result=self.gathering.changed(),if !self.local.complete=>result?,
+                message=self.mailbox.receive(Some(self.session)),if !self.remote.complete()=>{
+                    if let Body::Candidates{snapshot}=message?.body {
+                        let added=self.remote.accept(&snapshot)?;
+                        self.endpoint.add_candidates(&snapshot.candidates[added])?;
+                    }
+                }
+            }
+        }
+    }
+}
+pub(crate) async fn answer(
+    mailbox: &mut Inbox,
+    id: &str,
+) -> Result<(Description, Option<Snapshot>)> {
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        let mut pending: Option<Snapshot> = None;
+        loop {
+            match mailbox.receive(Some(id)).await?.body {
+                Body::Answer { description } => return Ok((description, pending)),
+                Body::Candidates { snapshot } => {
+                    if pending.as_ref().is_none_or(|old| {
+                        snapshot.candidates.len() > old.candidates.len()
+                            || (snapshot.candidates.len() == old.candidates.len()
+                                && snapshot.complete)
+                    }) {
+                        pending = Some(snapshot);
+                    }
+                }
+                _ => bail!("expected authenticated answer"),
+            }
+        }
+    })
+    .await?
+}

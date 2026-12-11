@@ -1,4 +1,6 @@
 //! Experimental video-only session, separate from all existing client sessions.
+#[path = "session_candidates.rs"]
+pub(crate) mod candidates;
 #[cfg(test)]
 #[path = "session_tests.rs"]
 mod tests;
@@ -128,14 +130,21 @@ pub async fn receive_into(
         .await?;
         let mut active = None;
         let result = tokio::select! {result=&mut stop=>result,result=async {
-            let local=endpoint.description().await?;
+            let mut gathering=endpoint.start_gathering()?;
+            let local=step("ice_initial_candidates",gathering.initial(&endpoint)).await?;
+            let local_candidates=local.candidates.clone();
             step("nostr_answer_publish",mailbox.send(&Signal::new(id.clone(),Body::Answer {description:local})?)).await?;
-            active=Some(endpoint.establish(&description,true).await?);
+            endpoint.prepare_remote(&description)?;
+            let driver=candidates::Driver {endpoint:&endpoint,mailbox:&mut mailbox,gathering,
+                local:crate::candidate_exchange::Snapshot{candidates:local_candidates,complete:false},
+                remote:crate::candidate_exchange::Remote::new(description.candidates.clone())?,session:&id};
+            let control=driver.run();tokio::pin!(control);
+            active=Some(tokio::select!{result=endpoint.establish_prepared(&description,true)=>result?,_=&mut control=>bail!("candidate driver stopped")});
             let datagram=crate::negotiation::Hello::implemented().negotiate(&crate::negotiation::Hello::decode(&description.hello)?,crate::negotiation::H264)?.max_datagram;
             plan.selected(attempt)?;
             println!("Authenticated EvoParseq H.264; route={}",endpoint.selected_route().unwrap_or("Unknown"));
             log::info!(target:crate::diagnostics::TARGET,"authenticated_route={}",endpoint.selected_route().unwrap_or("Unknown"));
-            tokio::select! { result=step("video_receive",receive_frames(active.as_ref().unwrap(),sink,datagram))=>result,result=mailbox.maintain()=>result }
+            tokio::select! { result=step("video_receive",receive_frames(active.as_ref().unwrap(),sink,datagram))=>result,_=&mut control=>bail!("candidate driver stopped") }
         }=>result};
         if let Some(connection) = active {
             let _ = connection.close().await;
@@ -194,7 +203,8 @@ pub async fn serve(settings: &Settings) -> Result<()> {
         };
         let endpoint = Endpoint::new(attempt, turn.as_ref(), false).await?;
         let result=async {
-            let description=match endpoint.description().await {
+            let mut gathering=endpoint.start_gathering()?;
+            let description=match step("ice_initial_candidates",gathering.initial(&endpoint)).await {
                 Ok(description)=>description,
                 Err(error) if error.is::<Unreachable>()=>{
                     mailbox.send(&Signal::new(request.session.clone(),Body::Unavailable)?).await?;
@@ -202,13 +212,19 @@ pub async fn serve(settings: &Settings) -> Result<()> {
                 }
                 Err(error)=>return Err(error),
             };
+            let local_candidates=description.candidates.clone();
             step("nostr_offer_publish",mailbox.send(&Signal::new(request.session.clone(),Body::Offer {description,turn})?)).await?;
-            let answer=step("nostr_answer_wait",mailbox.receive(Some(&request.session))).await?;
-            let Body::Answer {description}=answer.body else {bail!("expected authenticated answer");};
-            let connection=endpoint.establish(&description,false).await?;
+            let (description,pending)=step("nostr_answer_wait",candidates::answer(&mut mailbox,&request.session)).await?;
+            endpoint.prepare_remote(&description)?;
+            let mut remote=crate::candidate_exchange::Remote::new(description.candidates.clone())?;
+            if let Some(snapshot)=pending {let added=remote.accept(&snapshot)?;endpoint.add_candidates(&snapshot.candidates[added])?;}
+            let driver=candidates::Driver {endpoint:&endpoint,mailbox:&mut mailbox,gathering,
+                local:crate::candidate_exchange::Snapshot{candidates:local_candidates,complete:false},remote,session:&request.session};
+            let control=driver.run();tokio::pin!(control);
+            let connection=tokio::select!{result=endpoint.establish_prepared(&description,false)=>result?,_=&mut control=>bail!("candidate driver stopped")};
             let datagram=crate::negotiation::Hello::implemented().negotiate(&crate::negotiation::Hello::decode(&description.hello)?,crate::negotiation::H264)?.max_datagram;
             println!("Authenticated EvoParseq H.264; route={}; carrier={attempt:?}",endpoint.selected_route().unwrap_or("Unknown"));
-            let result=tokio::select! {result=send_video(&connection,video,datagram)=>result,result=mailbox.maintain()=>result,result=tokio::signal::ctrl_c()=>result.map_err(Into::into)};
+            let result=tokio::select! {result=send_video(&connection,video,datagram)=>result,_=&mut control=>bail!("candidate driver stopped"),result=tokio::signal::ctrl_c()=>result.map_err(Into::into)};
             let _=connection.close().await;result
         }.await;
         endpoint.close().await;

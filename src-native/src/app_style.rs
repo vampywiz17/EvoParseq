@@ -67,7 +67,6 @@ pub mod desktop {
 
 pub mod settings {
     pub const PHAZE_AUDIO_FORMATS: [&str; 2] = ["AAC-LC", "Uncompressed PCM"];
-    pub const PHAZE_ROUTES: [&str; 3] = crate::connection_settings::RouteMode::LABELS;
     /// Compact the service's Network page when Parsec-only rows are absent.
     pub fn phaze_network_y(y: i32, transport_extra: i32) -> i32 {
         if y >= 938 + transport_extra {
@@ -121,6 +120,7 @@ pub mod settings {
 }
 
 pub mod session {
+    pub const OPEN_COMMAND: usize = 4600;
     pub const BADGE_SIZE: i32 = 48;
     #[cfg(target_os = "linux")]
     pub const BADGE_ICON: i32 = 32;

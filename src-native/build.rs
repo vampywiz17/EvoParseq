@@ -1,5 +1,5 @@
 use std::{env, fs, path::PathBuf, process::Command};
-fn main() {
+pub fn main() {
     println!("cargo:rustc-check-cfg=cfg(feature, values(\"desktop-telemetry\"))");
     println!("cargo:rerun-if-changed=../assets/evoparseq.ico");
     if !env::var("TARGET")

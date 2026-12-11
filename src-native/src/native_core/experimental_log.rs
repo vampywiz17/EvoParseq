@@ -70,7 +70,13 @@ mod tests {
         ));
         std::fs::create_dir(&dir).unwrap();
         let path = dir.join("connection.jsonl");
-        let output=std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact","native_core::experimental_log::tests::diagnostic_file_flushes_in_an_isolated_process_and_redacts_underlying_errors","--test-threads=1"]).env(MARKER,&path).output().unwrap();
+        let module = module_path!().split_once("::").unwrap().1;
+        let test = format!("{module}::diagnostic_file_flushes_in_an_isolated_process_and_redacts_underlying_errors");
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &test, "--test-threads=1"])
+            .env(MARKER, &path)
+            .output()
+            .unwrap();
         assert!(
             output.status.success(),
             "{}",

@@ -437,11 +437,7 @@ impl Pipeline {
             .then(WorkerWake::create)
             .flatten();
         let mut queue = Queue::with_display_policy(policy);
-        if window
-            .session
-            .phaze
-            .load(std::sync::atomic::Ordering::Acquire)
-        {
+        if window.uses_reference_recovery_queue() {
             queue.use_phaze_queue_policy();
         }
         let shared = Arc::new((Mutex::new(queue), Condvar::new(), wake));
@@ -565,9 +561,8 @@ impl Pipeline {
         }
         accepted
     }
-    /// Called only at an explicit LOWLAT encoder-generation boundary. The worker
+    /// Called only at an explicit encoder-generation boundary. The worker
     /// owns GPU teardown; the network consumer never touches a decoded frame.
-    #[cfg(feature = "lowlat")]
     pub fn encoder_rebuilt(&self) {
         self.shared
             .0
@@ -3050,7 +3045,10 @@ impl Renderer {
         let ProcessorFrame {
             source_size,
             rect: [left, top, right, bottom],
+            #[cfg(feature = "vendor-video")]
             upscale,
+            #[cfg(not(feature = "vendor-video"))]
+                upscale: _,
             key,
         } = frame;
         if self.processor.as_ref().is_none_or(|p| p.key != key) {

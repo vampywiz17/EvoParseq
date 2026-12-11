@@ -1,11 +1,21 @@
 # Experimental EvoParseq Windows host
 
+This branch is the foundation for the next evolution of **EvoParseq**. Its
+product direction is an EvoParseq-only native client with a host-key GUI and no
+account login. Parsec/Phaze support may be retired in future; that decision does
+not remove support from other branches. Earlier experimental builds need not
+remain compatible. See the [branch development direction](../AGENTS.md).
+
+The implementation described below is the current video-only bring-up. The
+[standalone native GUI](../client/README.md) is the client on this branch;
+its setup-time target still needs live validation.
+
 Initial, video-only host bring-up on `codex/experimental-windows-host`. This is
-not a ready replacement for Parsec/Phaze and is not exposed as a working option
-in the existing EvoParseq account picker. The normal client build and its
-transport policy are unchanged. An opt-in native client adapter presents H.264
-using the existing decoder/renderer; a separate diagnostic receiver records it.
-Neither experimental receiver forwards input or audio yet.
+not yet a complete replacement for Parsec/Phaze. The new client's host-key GUI
+presents H.264 using the existing decoder/renderer; a separate diagnostic
+receiver records it. Neither receiver forwards input or audio yet. Historical
+opt-in account-client commands below describe the retained adapter, not the
+new GUI executable.
 
 ## Runtime and graphics
 

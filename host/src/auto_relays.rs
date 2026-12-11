@@ -1,7 +1,7 @@
 //! Automatic Nostr relay discovery for the independent experimental transport.
 //! Three shared, public bootstrap relays carry signed NIP-65 advertisements;
 //! NIP-66 feeds supply untrusted candidates. Neither is a media path.
-use super::{seal, session_id, unix_seconds, Body, Mailbox, Signal, Socket, MAX_SIGNAL};
+use super::{seal, session_id, unix_seconds, Body, Mailbox, Received, Signal, Socket, MAX_SIGNAL};
 use crate::relay_policy::{self as policy, BOOTSTRAPS, CATALOGUES, MAX_CANDIDATES, TARGET};
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use futures_util::{stream, SinkExt, StreamExt};
@@ -9,7 +9,7 @@ use nostr::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
@@ -266,9 +266,16 @@ async fn catalogue(network: &Network, url: &str) -> Result<Vec<String>> {
 }
 
 async fn probe(network: &Network, url: &str) -> Result<u64> {
+    Ok(probe_connected(network, url, 3).await?.0)
+}
+async fn probe_connected(
+    network: &Network,
+    url: &str,
+    sample_count: usize,
+) -> Result<(u64, Socket)> {
     tokio::time::timeout(IO_TIMEOUT, async {
         let mut socket=network.open(url).await?;
-        let mut samples=[0u64;3];
+        let mut samples=vec![0u64;sample_count];
         for sample in &mut samples {
             let nonce=session_id()?.into_bytes();let start=Instant::now();
             socket.send(Message::Ping(nonce.clone().into())).await?;
@@ -289,7 +296,10 @@ async fn probe(network: &Network, url: &str) -> Result<u64> {
             if message.len()==3 && message[0]=="EVENT" && message[1]=="evoparseq-probe" {
                 if let Ok(observed)=serde_json::from_value::<Event>(message[2].clone()) {read_back=observed==event;}
             }
-            if accepted && read_back {samples.sort_unstable();return Ok(samples[1])}
+            if accepted && read_back {
+                socket.send(Message::Text(json!(["CLOSE","evoparseq-probe"]).to_string().into())).await?;
+                samples.sort_unstable();return Ok((samples[sample_count/2],socket))
+            }
         }
     }).await?
 }
@@ -376,6 +386,7 @@ pub(crate) struct AutoMailbox {
     next_catalogue: Instant,
     advertised: Vec<String>,
     publications: JoinSet<(EventId, bool, Result<()>)>,
+    pending: VecDeque<Box<Signal>>,
 }
 
 impl AutoMailbox {
@@ -413,19 +424,45 @@ impl AutoMailbox {
             next_catalogue: now,
             advertised: Vec::new(),
             publications: JoinSet::new(),
+            pending: VecDeque::new(),
         };
         // Establish shared discovery first. Catalogue expansion runs while idle
         // or during a session, outside capture/encode/presentation threads.
-        let mut initial = this.anchors.clone();
-        initial.extend(this.cache.candidates.iter().cloned());
-        this.measure(initial.into_iter().take(TARGET).collect())
-            .await;
+        let network = &this.network;
+        let results: Vec<_> = stream::iter(
+            this.anchors
+                .iter()
+                .map(|url| async move { (url.clone(), probe_connected(network, url, 1).await) }),
+        )
+        .buffer_unordered(3)
+        .collect()
+        .await;
+        let mut ready = BTreeMap::new();
+        for (url, result) in results {
+            match result {
+                Ok((rtt, socket)) => {
+                    this.healthy.insert(
+                        url.clone(),
+                        (rtt, Instant::now() - Duration::from_secs(900)),
+                    );
+                    ready.insert(url, socket);
+                }
+                Err(_) => {
+                    this.cooldown
+                        .insert(url, Instant::now() + Duration::from_secs(60));
+                }
+            }
+        }
+        if this.healthy.is_empty() {
+            this.measure(this.cache.candidates.iter().take(TARGET).cloned().collect())
+                .await;
+        }
         if this.healthy.is_empty() {
             this.discover().await;
             let urls = this.cache.candidates.clone();
             this.measure(urls).await;
         }
-        this.replace().await?;
+        this.replace_with(ready).await?;
         this.next_tick = Instant::now() + HEALTH_INTERVAL;
         Ok(this)
     }
@@ -540,6 +577,9 @@ impl AutoMailbox {
         Ok(())
     }
     async fn replace(&mut self) -> Result<()> {
+        self.replace_with(BTreeMap::new()).await
+    }
+    async fn replace_with(&mut self, mut ready: BTreeMap<String, Socket>) -> Result<()> {
         let ranked: Vec<_> = self
             .healthy
             .iter()
@@ -560,15 +600,24 @@ impl AutoMailbox {
         }
         let mut next = Mailbox::empty(self.mailbox.keys.clone(), self.mailbox.peer, true);
         let network = &self.network;
-        let sockets: Vec<_> = stream::iter(
-            selected
-                .iter()
-                .enumerate()
-                .map(|(index, url)| async move { (index, network.open(url).await) }),
-        )
-        .buffer_unordered(4)
-        .collect()
-        .await;
+        let inputs: Vec<_> = selected
+            .iter()
+            .enumerate()
+            .map(|(index, url)| (index, url.clone(), ready.remove(url)))
+            .collect();
+        let sockets: Vec<_> =
+            stream::iter(inputs.into_iter().map(|(index, url, socket)| async move {
+                (
+                    index,
+                    match socket {
+                        Some(socket) => Ok(socket),
+                        None => network.open(&url).await,
+                    },
+                )
+            }))
+            .buffer_unordered(4)
+            .collect()
+            .await;
         let mut sockets = sockets;
         sockets.sort_by_key(|(index, _)| *index);
         for (index, result) in sockets {
@@ -595,6 +644,13 @@ impl AutoMailbox {
             .collect();
         // New subscriptions exist before discovery moves. On publication
         // failure the old subscriptions and replay guard remain intact.
+        if self.mailbox.sinks.is_empty() {
+            self.mailbox = next;
+            self.urls = selected;
+            self.advertise(&actual).await?;
+            log::info!(target:crate::diagnostics::TARGET,"automatic_inbox_relays={} target={TARGET}",actual.len());
+            return Ok(());
+        }
         self.advertise(&actual).await?;
         next.seen = std::mem::take(&mut self.mailbox.seen);
         self.mailbox = next;
@@ -658,19 +714,77 @@ impl AutoMailbox {
     }
     async fn recipient(&mut self) -> Result<Vec<String>> {
         let peer = self.mailbox.peer;
-        let results: Vec<_> = stream::iter(
-            self.anchors
+        let query = format!("evoparseq-list-{}", session_id()?);
+        let mut waiting = std::collections::BTreeSet::new();
+        let mut lookups = JoinSet::new();
+        for url in &self.anchors {
+            let slot = self
+                .mailbox
+                .relay_indices
                 .iter()
-                .map(|url| peer_list(&self.network, url, peer)),
-        )
-        .buffer_unordered(3)
-        .collect()
-        .await;
-        for event in results.into_iter().flatten().flatten() {
-            if newer_event(&event, self.cache.peer.as_ref()) {
-                self.cache.peer = Some(event);
+                .enumerate()
+                .find(|(slot, index)| self.mailbox.live[*slot] && self.urls[**index] == *url)
+                .map(|(slot, _)| slot);
+            let request = Message::Text(
+                json!(["REQ",query,{"kinds":[10002],"authors":[peer.to_hex()],"limit":1}])
+                    .to_string()
+                    .into(),
+            );
+            if let Some(slot) = slot {
+                if matches!(
+                    tokio::time::timeout(IO_TIMEOUT, self.mailbox.sinks[slot].send(request)).await,
+                    Ok(Ok(()))
+                ) {
+                    waiting.insert(slot);
+                    continue;
+                }
+                self.mailbox.live[slot] = false;
+            }
+            let network = self.network.clone();
+            let url = url.clone();
+            lookups.spawn(async move { peer_list(&network, &url, peer).await });
+        }
+        let mut latest = self.cache.peer.clone();
+        let mut examined = 0;
+        let deadline = tokio::time::Instant::now() + IO_TIMEOUT;
+        while !waiting.is_empty() || !lookups.is_empty() {
+            tokio::select! {
+                item=self.mailbox.receive_item(None,None,Some(&query)),if !waiting.is_empty()=>match item {
+                    Ok(Received::RelayControl(index,parts)) if waiting.contains(&index)=>{
+                        if parts[0]=="EOSE" || parts[0]=="CLOSED" {waiting.remove(&index);}
+                        else if parts.len()==3 && parts[0]=="EVENT" {
+                            examined+=1;if examined>64*self.anchors.len(){break;}
+                            if let Ok(event)=serde_json::from_value::<Event>(parts[2].clone()) {
+                                if policy::inbox_list(&event,peer,unix_seconds()?).is_ok() && newer_event(&event,latest.as_ref()){latest=Some(event);}
+                            }
+                        }
+                    },
+                    Ok(Received::Signal(signal))=>self.buffer_signal(signal),
+                    Err(_)=>{waiting.clear();},
+                    _=>{},
+                },
+                result=lookups.join_next(),if !lookups.is_empty()=>{if let Some(Ok(Ok(Some(event))))=result {if newer_event(&event,latest.as_ref()){latest=Some(event);}}},
+                _=tokio::time::sleep_until(deadline)=>break,
             }
         }
+        // Close only this query's subscription; retain the authenticated inbox.
+        let close = Message::Text(json!(["CLOSE", query]).to_string().into());
+        for (slot, index) in self.mailbox.relay_indices.iter().enumerate() {
+            if self.mailbox.live[slot]
+                && self.anchors.contains(&self.urls[*index])
+                && !matches!(
+                    tokio::time::timeout(
+                        Duration::from_secs(1),
+                        self.mailbox.sinks[slot].send(close.clone())
+                    )
+                    .await,
+                    Ok(Ok(()))
+                )
+            {
+                self.mailbox.live[slot] = false;
+            }
+        }
+        self.cache.peer = latest;
         self.save().await;
         let event = self
             .cache
@@ -705,6 +819,25 @@ impl AutoMailbox {
         );
         let event = Arc::new(event);
         let event_id = event.id;
+        // Prefer an eligible recipient already present in the inbox pool.
+        // Relay URLs have been normalized and public-address-pinned on open.
+        let primary = destinations
+            .iter()
+            .filter(|(_, eligible)| *eligible)
+            .filter_map(|(url, _)| {
+                self.mailbox
+                    .relay_indices
+                    .iter()
+                    .enumerate()
+                    .find(|(slot, index)| self.mailbox.live[*slot] && self.urls[**index] == *url)
+                    .map(|(slot, _)| (slot, url.clone()))
+            })
+            .min_by_key(|(_, url)| {
+                self.healthy
+                    .get(url)
+                    .map(|(rtt, _)| *rtt)
+                    .unwrap_or(u64::MAX)
+            });
         while self.publications.try_join_next().is_some() {}
         // Bound both running tasks and retained completion records. Ordinary
         // offer/answer traffic has at most two publication groups in flight.
@@ -713,6 +846,12 @@ impl AutoMailbox {
         }
         let mut remaining = destinations.len();
         for (url, eligible) in destinations {
+            if primary
+                .as_ref()
+                .is_some_and(|(_, selected)| selected == &url)
+            {
+                continue;
+            }
             let network = self.network.clone();
             let event = Arc::clone(&event);
             self.publications.spawn(async move {
@@ -720,11 +859,44 @@ impl AutoMailbox {
                 (event.id, eligible, result)
             });
         }
+        let mut primary_slot = None;
+        if let Some((slot, url)) = primary {
+            let message = Message::Text(json!(["EVENT", event.as_ref()]).to_string().into());
+            if matches!(
+                tokio::time::timeout(IO_TIMEOUT, self.mailbox.sinks[slot].send(message)).await,
+                Ok(Ok(()))
+            ) {
+                primary_slot = Some(slot);
+            } else {
+                self.mailbox.live[slot] = false;
+                let network = self.network.clone();
+                let event = Arc::clone(&event);
+                self.publications.spawn(async move {
+                    let result = publish(&network, &url, &event).await;
+                    (event.id, true, result)
+                });
+            }
+        }
         // Each task retains the existing I/O timeout and continues polling
         // independently during ICE/DTLS. A fast matching ACK advances the
         // transaction without abandoning the other recipients. Dropping this
         // mailbox aborts all outstanding tasks through JoinSet's owned scope.
-        while let Some(result) = self.publications.join_next().await {
+        let deadline = tokio::time::Instant::now() + IO_TIMEOUT;
+        loop {
+            let result = tokio::select! {
+                item=self.mailbox.receive_item(None,primary_slot.map(|slot|(slot,event_id)),None),if primary_slot.is_some()=>{
+                    match item {
+                        Ok(Received::Acknowledged(true))=>return Ok(()),
+                        Ok(Received::Acknowledged(false))|Err(_)=>{primary_slot=None;remaining-=1;if remaining==0 {break;}},
+                        Ok(Received::Signal(signal))=>self.buffer_signal(signal),
+                        Ok(Received::RelayControl(..))=>{},
+                    }
+                    continue;
+                },
+                result=self.publications.join_next(),if !self.publications.is_empty()=>result,
+                _=tokio::time::sleep_until(deadline)=>break,
+            };
+            let Some(result) = result else { break };
             if let Ok((id, eligible, result)) = result {
                 if id == event_id {
                     if eligible && result.is_ok() {
@@ -740,6 +912,9 @@ impl AutoMailbox {
         bail!("no eligible relay acknowledged the event")
     }
     async fn receive(&mut self, session: Option<&str>) -> Result<Signal> {
+        if let Some(signal) = self.take_pending(session)? {
+            return Ok(signal);
+        }
         if session.is_some() {
             // A bounded offer/answer transaction must drain its existing
             // subscriptions immediately. Catalogue/probe/advertisement work
@@ -753,6 +928,9 @@ impl AutoMailbox {
     }
     async fn receive_loop(&mut self, session: Option<&str>) -> Result<Signal> {
         loop {
+            if let Some(signal) = self.take_pending(session)? {
+                return Ok(signal);
+            }
             // SelectAll is immediately ready when empty. Wait before retrying
             // a total outage; do not let that readiness reset the backoff.
             if self.mailbox.streams.is_empty() {
@@ -769,6 +947,36 @@ impl AutoMailbox {
                 }
             }
         }
+    }
+    fn buffer_signal(&mut self, signal: Box<Signal>) {
+        if let Body::Candidates { snapshot: new } = &signal.body {
+            if let Some(old) = self.pending.iter_mut().find(|old| {
+                old.session == signal.session && matches!(old.body, Body::Candidates { .. })
+            }) {
+                let Body::Candidates { snapshot: previous } = &old.body else {
+                    return;
+                };
+                if new.candidates.len() > previous.candidates.len()
+                    || (new.candidates.len() == previous.candidates.len() && new.complete)
+                {
+                    *old = signal;
+                }
+                return;
+            }
+        }
+        if self.pending.len() < 8 {
+            self.pending.push_back(signal);
+        }
+    }
+    fn take_pending(&mut self, session: Option<&str>) -> Result<Option<Signal>> {
+        let now = unix_seconds()?;
+        self.pending.retain(|signal| signal.expires > now);
+        Ok(self
+            .pending
+            .iter()
+            .position(|signal| session.is_none_or(|id| id == signal.session))
+            .and_then(|index| self.pending.remove(index))
+            .map(|signal| *signal))
     }
 }
 

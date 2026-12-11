@@ -11,7 +11,7 @@ use dtls::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{sync::Arc, time::Duration};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use webrtc_ice::{
     agent::{agent_config::AgentConfig, Agent},
     candidate::{candidate_base::unmarshal_candidate, CandidateType},
@@ -56,6 +56,35 @@ pub struct Endpoint {
     pub agent: Agent,
     certificate: Certificate,
 }
+pub(crate) struct Gathering {
+    updates: watch::Receiver<crate::candidate_exchange::Snapshot>,
+}
+impl Gathering {
+    pub(crate) fn snapshot(&mut self) -> crate::candidate_exchange::Snapshot {
+        self.updates.borrow_and_update().clone()
+    }
+    pub(crate) async fn changed(&mut self) -> Result<()> {
+        self.updates.changed().await.map_err(Into::into)
+    }
+    pub(crate) async fn initial(&mut self, endpoint: &Endpoint) -> Result<Description> {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let snapshot = self.snapshot();
+                snapshot.validate()?;
+                if !snapshot.candidates.is_empty() {
+                    return endpoint.describe(snapshot.candidates).await;
+                }
+                ensure!(
+                    !snapshot.complete,
+                    "ICE gathering completed without local candidates"
+                );
+                self.changed().await?;
+            }
+        })
+        .await
+        .map_err(|_| Unreachable)?
+    }
+}
 #[derive(Debug)]
 pub struct Unreachable;
 impl std::fmt::Display for Unreachable {
@@ -65,6 +94,23 @@ impl std::fmt::Display for Unreachable {
 }
 impl std::error::Error for Unreachable {}
 impl Endpoint {
+    pub(crate) fn start_gathering(&self) -> Result<Gathering> {
+        let (sender, updates) = watch::channel(crate::candidate_exchange::Snapshot::default());
+        self.agent.on_candidate(Box::new(move |candidate| {
+            sender.send_modify(|snapshot| match candidate {
+                Some(candidate) => {
+                    let candidate = candidate.marshal();
+                    if snapshot.candidates.len() < 33 && !snapshot.candidates.contains(&candidate) {
+                        snapshot.candidates.push(candidate);
+                    }
+                }
+                None => snapshot.complete = true,
+            });
+            Box::pin(async {})
+        }));
+        self.agent.gather_candidates()?;
+        Ok(Gathering { updates })
+    }
     pub async fn new(attempt: Attempt, turn: Option<&Turn>, loopback: bool) -> Result<Self> {
         let mut urls = Vec::new();
         let candidate_types = if attempt == Attempt::Direct {
@@ -126,6 +172,9 @@ impl Endpoint {
         let gathered = self.agent.get_local_candidates().await?;
         log::info!(target:crate::diagnostics::TARGET,"local_candidates={} host={} server_reflexive={} relay={}",gathered.len(),gathered.iter().filter(|c|c.candidate_type()==CandidateType::Host).count(),gathered.iter().filter(|c|c.candidate_type()==CandidateType::ServerReflexive).count(),gathered.iter().filter(|c|c.candidate_type()==CandidateType::Relay).count());
         let candidates = gathered.iter().map(|c| c.marshal()).collect();
+        self.describe(candidates).await
+    }
+    async fn describe(&self, candidates: Vec<String>) -> Result<Description> {
         let (ufrag, password) = self.agent.get_local_user_credentials().await;
         let description = Description {
             ufrag,
@@ -138,13 +187,27 @@ impl Endpoint {
         Ok(description)
     }
     pub async fn establish(&self, remote: &Description, client: bool) -> Result<DTLSConn> {
+        self.prepare_remote(remote)?;
+        self.establish_prepared(remote, client).await
+    }
+    pub(crate) fn prepare_remote(&self, remote: &Description) -> Result<()> {
         remote.validate()?;
         Hello::implemented().negotiate(&Hello::decode(&remote.hello)?, crate::negotiation::H264)?;
-        for candidate in &remote.candidates {
+        self.add_candidates(&remote.candidates)
+    }
+    pub(crate) fn add_candidates(&self, candidates: &[String]) -> Result<()> {
+        for candidate in candidates {
             let candidate: Arc<dyn webrtc_ice::candidate::Candidate + Send + Sync> =
                 Arc::new(unmarshal_candidate(candidate)?);
             self.agent.add_remote_candidate(&candidate)?;
         }
+        Ok(())
+    }
+    pub(crate) async fn establish_prepared(
+        &self,
+        remote: &Description,
+        client: bool,
+    ) -> Result<DTLSConn> {
         let (_cancel, rx) = mpsc::channel(1);
         log::info!(target:crate::diagnostics::TARGET,"remote_candidates={}",remote.candidates.len());
         let raw: Arc<dyn webrtc_util::Conn + Send + Sync> = step("ice_connect", async {
@@ -226,6 +289,76 @@ impl Endpoint {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn real_ice_dtls_connects_before_an_unresponsive_stun_gather_finishes() {
+        let blackhole = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let agent = Agent::new(AgentConfig {
+            urls: vec![Url::parse_url(&format!(
+                "stun:127.0.0.1:{}",
+                blackhole.local_addr().unwrap().port()
+            ))
+            .unwrap()],
+            candidate_types: vec![
+                CandidateType::Host,
+                CandidateType::ServerReflexive,
+                CandidateType::PeerReflexive,
+            ],
+            network_types: vec![NetworkType::Udp4],
+            include_loopback: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let a = Endpoint {
+            agent,
+            certificate: Certificate::generate_self_signed(vec!["fixture.invalid".into()]).unwrap(),
+        };
+        let b = Endpoint::new(Attempt::Direct, None, true).await.unwrap();
+        let mut ag = a.start_gathering().unwrap();
+        let mut bg = b.start_gathering().unwrap();
+        let (ad, bd) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(ag.initial(&a), bg.initial(&b))
+        })
+        .await
+        .unwrap();
+        let (ad, bd) = (ad.unwrap(), bd.unwrap());
+        a.prepare_remote(&bd).unwrap();
+        b.prepare_remote(&ad).unwrap();
+        let (ac, bc) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(
+                a.establish_prepared(&bd, true),
+                b.establish_prepared(&ad, false)
+            )
+        })
+        .await
+        .expect("STUN gathering blocked host-candidate connectivity");
+        let (ac, bc) = (ac.unwrap(), bc.unwrap());
+        assert!(!ag.snapshot().complete);
+        ac.write(
+            b"trickle before STUN completes",
+            Some(Duration::from_secs(1)),
+        )
+        .await
+        .unwrap();
+        let mut bytes = [0u8; 64];
+        let n = bc
+            .read(&mut bytes, Some(Duration::from_secs(1)))
+            .await
+            .unwrap();
+        assert_eq!(&bytes[..n], b"trickle before STUN completes");
+        assert_eq!(a.selected_route(), Some("Direct"));
+        tokio::time::timeout(Duration::from_secs(8), async {
+            while !ag.snapshot().complete {
+                ag.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        ac.close().await.unwrap();
+        bc.close().await.unwrap();
+        a.close().await;
+        b.close().await;
+    }
     #[tokio::test]
     async fn independent_protocol_uses_real_ice_dtls_loopback() {
         let a = Endpoint::new(Attempt::Direct, None, true).await.unwrap();

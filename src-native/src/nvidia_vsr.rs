@@ -9,6 +9,10 @@ use windows::{
 const SUPER_RESOLUTION: GUID = GUID::from_u128(0xd43ce1b3_1f4b_48ac_baee_c3c25375e6f7);
 const ENABLE_SUPER_RESOLUTION: [u32; 3] = [1, 2, 1];
 
+/// Requests the documented optional NVIDIA video processor enhancement.
+/// # Safety
+/// The context and processor must belong to the same live D3D11 device and
+/// be used under that device's threading rules.
 pub unsafe fn request(
     context: &ID3D11VideoContext,
     processor: &ID3D11VideoProcessor,
