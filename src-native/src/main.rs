@@ -57,6 +57,8 @@ mod interop_session;
 mod loading_windows;
 pub mod presentation_settings;
 pub mod stream_loading;
+#[cfg(windows)]
+mod video_surface_windows;
 // Exercise the shared Linux/Android Phaze binding in the native Windows test
 // suite too, using isolated fixtures rather than live sessions.
 #[cfg(all(test, windows))]

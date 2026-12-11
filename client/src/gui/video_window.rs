@@ -8,7 +8,7 @@ use anyhow::{ensure, Result};
 use std::{
     ptr::{null, null_mut},
     sync::{
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, Mutex,
     },
 };
@@ -30,7 +30,7 @@ pub struct Window {
     pub display_stream: AtomicUsize,
     pub video_report: Mutex<Option<Snapshot>>,
     pub native_session_button: AtomicUsize,
-    generation: AtomicU64,
+    generation: Mutex<u64>,
     ready: AtomicBool,
     fullscreen: AtomicBool,
     placement: Mutex<WINDOWPLACEMENT>,
@@ -46,7 +46,7 @@ impl Window {
             display_stream: AtomicUsize::new(0),
             video_report: Mutex::new(None),
             native_session_button: AtomicUsize::new(0),
-            generation: AtomicU64::new(0),
+            generation: Mutex::new(0),
             ready: AtomicBool::new(false),
             fullscreen: AtomicBool::new(false),
             placement: Mutex::new(unsafe { std::mem::zeroed() }),
@@ -79,9 +79,17 @@ impl Window {
             ensure!(!hwnd.is_null(), "Cannot create video window");
             window.handle.store(hwnd as usize, Ordering::Release);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, Arc::into_raw(window.clone()) as isize);
+            let surface_class = wide("EvoParseq.VideoSurface");
+            RegisterClassW(&WNDCLASSW {
+                lpfnWndProc: Some(crate::video_surface_windows::proc),
+                hInstance: GetModuleHandleW(null()),
+                hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+                lpszClassName: surface_class.as_ptr(),
+                ..std::mem::zeroed()
+            });
             let surface = CreateWindowExW(
                 0,
-                wide("STATIC").as_ptr(),
+                surface_class.as_ptr(),
                 wide("").as_ptr(),
                 WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS,
                 0,
@@ -113,27 +121,21 @@ impl Window {
         Ok(surface)
     }
     pub fn begin_video(&self) -> u64 {
+        let mut generation = self.generation.lock().unwrap_or_else(|e| e.into_inner());
         self.ready.store(false, Ordering::Release);
-        self.generation.fetch_add(1, Ordering::AcqRel) + 1
+        *generation = generation.wrapping_add(1);
+        *generation
     }
     pub fn finish_video(&self, generation: u64) {
-        if self
-            .generation
-            .compare_exchange(
-                generation,
-                generation + 1,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .is_ok()
-        {
+        let mut current = self.generation.lock().unwrap_or_else(|e| e.into_inner());
+        if *current == generation {
+            *current = current.wrapping_add(1);
             self.ready.store(false, Ordering::Release);
         }
     }
     pub fn set_video_ready_for(&self, generation: u64, ready: bool) {
-        if self.generation.load(Ordering::Acquire) == generation
-            && self.ready.swap(ready, Ordering::AcqRel) != ready
-        {
+        let current = self.generation.lock().unwrap_or_else(|e| e.into_inner());
+        if *current == generation && self.ready.swap(ready, Ordering::AcqRel) != ready {
             unsafe {
                 PostMessageW(self.handle(), READY, usize::from(ready), 0);
             }
@@ -317,6 +319,11 @@ mod tests {
             let hwnd = window.handle();
             assert!(!hwnd.is_null());
             assert!(window.ensure_video_surface().unwrap() != 0);
+            let surface = window.ensure_video_surface().unwrap() as HWND;
+            assert_eq!(SendMessageW(surface, WM_ERASEBKGND, 0, 0), 1);
+            InvalidateRect(surface, null(), 0);
+            UpdateWindow(surface);
+            assert_eq!(GetUpdateRect(surface, null_mut(), 0), 0);
             assert_eq!(window.presentation_mode(), PresentationMode::LowLatency);
             assert!(window.video_gpu().is_none());
             assert_eq!(window.ai_upscale_quality(), 0);

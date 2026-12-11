@@ -35,6 +35,9 @@ pub mod video_output;
 #[path = "../../src-native/src/video_stream.rs"]
 pub mod video_stream;
 #[cfg(windows)]
+#[path = "../../src-native/src/video_surface_windows.rs"]
+pub mod video_surface_windows;
+#[cfg(windows)]
 #[path = "../../src-native/src/video_upscale.rs"]
 pub mod video_upscale;
 #[cfg(windows)]

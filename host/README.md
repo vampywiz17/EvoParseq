@@ -55,6 +55,16 @@ contract: independent channels, selective acknowledgments, bounded recovery
 windows, explicit frame generations and avoiding indefinite video retransmission.
 See [the project's provenance record](../docs/NATIVE_REFERENCES.md).
 
+Video datagrams retain major version 1. Capability negotiation is now 1.2,
+with Trickle ICE required; encrypted signaling uses schema version 2. A matching
+new host and client are required. Initial candidates start ICE immediately;
+ordered cumulative updates and end-of-candidates travel over authenticated
+Nostr messages while gathering continues. Duplicate/reordered updates are
+bounded and candidates are added once through the supported ICE API. The
+current Agent API has no remote end-of-candidates setter: that marker is tracked
+by the signaling adapter, as with the library's WebRTC wrapper, without private
+ICE engine changes.
+
 The current live video path fragments complete Annex B H.264 access units into
 at most 1100-byte application datagrams inside DTLS. Its 32-byte header contains
 major version, channel, flags, packet/frame indices, fragment indices, sender
@@ -189,6 +199,10 @@ inbox targets ten relays: reachable shared bootstrap relays take priority, and
 the remaining slots use the lowest locally measured median of three WebSocket
 Ping/Pong round trips among at most 64 candidates. Ten is a target, not a
 guarantee of availability or a claim of the globally lowest latency.
+Cold startup probes bootstrap relays with one Ping/Pong sample, retains their
+verified WebSockets and defers standby catalogue expansion. Background health
+measurement then uses the three-sample median. This avoids probing ten cached
+standbys or reopening the primary TLS connection on the first-image path.
 
 Signed NIP-66 reports from `wss://relay.nostr.watch/`, `wss://relaypag.es/` and
 `wss://monitorlizard.nostr1.com/` provide candidate addresses; their monitor-side
@@ -223,8 +237,12 @@ an eligible destination (a bootstrap for inbox advertisements). Other attempts
 continue as owned async tasks on the existing runtime, within their unchanged
 eight-second I/O window; at most 26 tasks/completion records are retained.
 Mailbox teardown cancels them. A late ACK for an older event cannot validate a
-new event. ICE/STUN gathering and ICE/DTLS deadlines are unchanged; external
-relay reachability and STUN timeouts can still make cold startup take seconds.
+new event. Signed peer-list queries and the primary publication ACK reuse the
+inbox WebSockets. At most eight authenticated early signals are buffered; ACKs
+remain correlated to the exact event and relay slot. ICE/STUN gathering runs
+alongside connection establishment rather than holding up the first candidate
+offer. Its maximum lifetime and ICE/DTLS deadlines are unchanged. External
+relay reachability, TURN allocation and GPU setup can still delay the first image.
 Discovery uses async control-plane I/O, no capture-thread logging or extra
 media buffers/threads. A bounded public cache beside the identity file
 (`identity.dpapi.evoparseq-relays.json`) retains candidate URLs and the signed
@@ -283,7 +301,7 @@ JSON metadata goes to stderr, optionally captured with PowerShell:
 
 These flags require the updated diagnostic build. Connection records distinguish
 `identity_load`, `nostr_connect`, `nostr_connect_request`, `nostr_offer_wait`,
-`ice_agent_create`, `ice_gather`, `nostr_answer_publish`, `ice_connect`,
+`ice_agent_create`, `ice_initial_candidates`, `nostr_answer_publish`, `ice_connect`,
 `dtls_handshake` and `video_receive`. Stages report start/completion/failure and
 elapsed milliseconds. An unfinished stage can also mean cancellation; it does
 not establish a network failure. An authenticated selected route is logged only
