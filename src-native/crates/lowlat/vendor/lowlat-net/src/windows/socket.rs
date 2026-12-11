@@ -12,6 +12,65 @@ use windows_sys::Win32::Networking::WinSock as ws;
 
 use crate::socket::{DEFAULT_TTL, WANT_RCVBUF, WANT_SNDBUF};
 
+// Only a detected Wine backend may omit explicitly unsupported options.
+// Resource, permission and transient errors remain failures on every backend.
+fn optional(wine: bool, what: &str, result: io::Result<()>) -> io::Result<bool> {
+    match result {
+        Ok(()) => Ok(true),
+        Err(error)
+            if wine
+                && matches!(
+                    error.raw_os_error(),
+                    Some(ws::WSAEINVAL | ws::WSAENOPROTOOPT | ws::WSAEOPNOTSUPP)
+                ) =>
+        {
+            lowlat_common::log_warn!(
+                "net: Wine option {what} unsupported, continuing without it, err={error}"
+            );
+            Ok(false)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct TtlSupport {
+    v4: bool,
+    v6: bool,
+}
+impl TtlSupport {
+    fn configure(
+        wine: bool,
+        v4: impl FnOnce() -> io::Result<()>,
+        v6: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<Self> {
+        let v4 = optional(wine, "IPv4 default TTL", v4())?;
+        let v6 = optional(wine, "IPv6 default TTL", v6())?;
+        if !v4 && !v6 {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "neither TTL family is supported",
+            ));
+        }
+        Ok(Self { v4, v6 })
+    }
+    fn apply(
+        self,
+        v4: impl FnOnce() -> io::Result<()>,
+        v6: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<()> {
+        // Every family successfully changed at setup must also succeed on
+        // subsequent probes/restores. A later error is never a capability fallback.
+        if self.v4 {
+            v4()?;
+        }
+        if self.v6 {
+            v6()?;
+        }
+        Ok(())
+    }
+}
+
 /// The system's last socket error, as an I/O error.
 pub(super) fn last_error() -> io::Error {
     // SAFETY: reads the calling thread's last error and nothing else.
@@ -52,6 +111,7 @@ pub struct Socket {
     socket: OwnedSocket,
     granted_rcvbuf: i32,
     granted_sndbuf: i32,
+    ttl_support: TtlSupport,
 }
 
 impl Socket {
@@ -74,12 +134,13 @@ impl Socket {
         if raw == ws::INVALID_SOCKET {
             return Err(last_error());
         }
-        let socket = Self {
+        let mut socket = Self {
             // SAFETY: a fresh socket we own and have registered nowhere else;
             // the owned handle closes it on drop.
             socket: unsafe { OwnedSocket::from_raw_socket(raw as u64) },
             granted_rcvbuf: 0,
             granted_sndbuf: 0,
+            ttl_support: TtlSupport::default(),
         };
         socket.configure()?;
         socket.bind(port)?;
@@ -93,7 +154,8 @@ impl Socket {
         })
     }
 
-    fn configure(&self) -> io::Result<()> {
+    fn configure(&mut self) -> io::Result<()> {
+        let wine = super::compatibility::is_wine();
         // Dual stack, and first: a fresh socket here serves one family only,
         // and every v4-level option below is refused until this is cleared.
         self.set_int(ws::IPPROTO_IPV6, ws::IPV6_V6ONLY, 0)?;
@@ -111,8 +173,15 @@ impl Socket {
         self.set_int(ws::SOL_SOCKET, ws::SO_SNDBUF, WANT_SNDBUF)?;
 
         // The address each datagram arrived at, on both families.
+        // The v4 request is best effort: Wine on macOS refuses v4-level
+        // options on a dual-stack socket, and a missing arrival address is
+        // already handled (`local_of` returns `None`).
         self.set_int(ws::IPPROTO_IPV6, ws::IPV6_PKTINFO, 1)?;
-        self.set_int(ws::IPPROTO_IP, ws::IP_PKTINFO, 1)?;
+        optional(
+            wine,
+            "IP_PKTINFO",
+            self.set_int(ws::IPPROTO_IP, ws::IP_PKTINFO, 1),
+        )?;
 
         // No traffic class here. A per-socket type of service is accepted and
         // then ignored -- it reaches the wire as zero -- and the v6 traffic
@@ -123,16 +192,48 @@ impl Socket {
         // rather than being split and arriving anyway. The discovery pair and
         // not the don't-fragment options: those are refused on a dual-stack
         // socket.
-        self.set_int(ws::IPPROTO_IP, ws::IP_MTU_DISCOVER, ws::IP_PMTUDISC_DO)?;
-        self.set_int(ws::IPPROTO_IPV6, ws::IPV6_MTU_DISCOVER, ws::IP_PMTUDISC_DO)?;
+        // Best effort: Wine does not know either discovery option. Without
+        // them a probe may be fragmented, which costs accuracy, not the
+        // session.
+        optional(
+            wine,
+            "IP_MTU_DISCOVER",
+            self.set_int(ws::IPPROTO_IP, ws::IP_MTU_DISCOVER, ws::IP_PMTUDISC_DO),
+        )?;
+        optional(
+            wine,
+            "IPV6_MTU_DISCOVER",
+            self.set_int(ws::IPPROTO_IPV6, ws::IPV6_MTU_DISCOVER, ws::IP_PMTUDISC_DO),
+        )?;
 
-        self.set_ttl(DEFAULT_TTL)?;
+        self.ttl_support = TtlSupport::configure(
+            wine,
+            || self.set_int(ws::IPPROTO_IP, ws::IP_TTL, i32::from(DEFAULT_TTL)),
+            || {
+                self.set_int(
+                    ws::IPPROTO_IPV6,
+                    ws::IPV6_UNICAST_HOPS,
+                    i32::from(DEFAULT_TTL),
+                )
+            },
+        )?;
 
         // An unreachable answering an earlier send, and a hop limit expiring
         // on a mapping probe, each fail the next receive on this socket
         // unless reported nowhere. The probe provokes the second by design.
-        self.ioctl_off(ws::SIO_UDP_CONNRESET)?;
-        self.ioctl_off(ws::SIO_UDP_NETRESET)?;
+        // Best effort: Wine stubs the first and does not implement the
+        // second; there a refused send already surfaces as loss, not as a
+        // failed receive.
+        optional(
+            wine,
+            "SIO_UDP_CONNRESET",
+            self.ioctl_off(ws::SIO_UDP_CONNRESET),
+        )?;
+        optional(
+            wine,
+            "SIO_UDP_NETRESET",
+            self.ioctl_off(ws::SIO_UDP_NETRESET),
+        )?;
 
         self.set_nonblocking()
     }
@@ -189,9 +290,14 @@ impl Socket {
     /// after open, and it must be raised again in the same breath. A socket
     /// left at a probe TTL carries media a few hops and no further, which
     /// presents as a path that establishes and then delivers nothing.
+    ///
+    /// Wine may omit a family only when its initial default-TTL call is
+    /// explicitly unsupported. Supported families remain strict thereafter.
     pub fn set_ttl(&self, ttl: u8) -> io::Result<()> {
-        self.set_int(ws::IPPROTO_IP, ws::IP_TTL, i32::from(ttl))?;
-        self.set_int(ws::IPPROTO_IPV6, ws::IPV6_UNICAST_HOPS, i32::from(ttl))
+        self.ttl_support.apply(
+            || self.set_int(ws::IPPROTO_IP, ws::IP_TTL, i32::from(ttl)),
+            || self.set_int(ws::IPPROTO_IPV6, ws::IPV6_UNICAST_HOPS, i32::from(ttl)),
+        )
     }
 
     /// The current hop limit, read back from the system.
@@ -465,6 +571,102 @@ pub(super) fn from_storage(storage: &ws::SOCKADDR_STORAGE) -> Option<SocketAddr>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn error(code: i32) -> io::Error {
+        io::Error::from_raw_os_error(code)
+    }
+
+    #[test]
+    fn native_options_remain_strict_and_wine_only_omits_unsupported_options() {
+        assert!(optional(false, "fixture", Ok(())).unwrap());
+        assert!(optional(true, "fixture", Ok(())).unwrap());
+        for code in [ws::WSAEINVAL, ws::WSAENOPROTOOPT, ws::WSAEOPNOTSUPP] {
+            assert_eq!(
+                optional(false, "fixture", Err(error(code)))
+                    .unwrap_err()
+                    .raw_os_error(),
+                Some(code)
+            );
+            assert!(!optional(true, "fixture", Err(error(code))).unwrap());
+        }
+        for wine in [false, true] {
+            for code in [ws::WSAEACCES, ws::WSAENOBUFS] {
+                assert_eq!(
+                    optional(wine, "fixture", Err(error(code)))
+                        .unwrap_err()
+                        .raw_os_error(),
+                    Some(code)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn native_ttl_setup_preserves_order_and_requires_both_families() {
+        let support = TtlSupport::configure(false, || Ok(()), || Ok(())).unwrap();
+        assert!(support.v4 && support.v6);
+        let result = TtlSupport::configure(
+            false,
+            || Err(error(ws::WSAEINVAL)),
+            || panic!("native IPv4 failure must stop setup"),
+        );
+        assert_eq!(result.unwrap_err().raw_os_error(), Some(ws::WSAEINVAL));
+        let result = TtlSupport::configure(false, || Ok(()), || Err(error(ws::WSAEINVAL)));
+        assert_eq!(result.unwrap_err().raw_os_error(), Some(ws::WSAEINVAL));
+    }
+
+    #[test]
+    fn wine_ttl_fallback_is_decided_only_during_initial_setup() {
+        let support = TtlSupport::configure(true, || Err(error(ws::WSAEINVAL)), || Ok(())).unwrap();
+        assert!(!support.v4 && support.v6);
+        support
+            .apply(
+                || panic!("unsupported family must not be changed"),
+                || Ok(()),
+            )
+            .unwrap();
+        let restore = support.apply(
+            || panic!("unsupported family"),
+            || Err(error(ws::WSAEINVAL)),
+        );
+        assert_eq!(restore.unwrap_err().raw_os_error(), Some(ws::WSAEINVAL));
+        let support =
+            TtlSupport::configure(true, || Ok(()), || Err(error(ws::WSAEOPNOTSUPP))).unwrap();
+        assert!(support.v4 && !support.v6);
+        support
+            .apply(|| Ok(()), || panic!("unsupported family"))
+            .unwrap();
+        assert!(
+            TtlSupport::configure(
+                true,
+                || Err(error(ws::WSAEINVAL)),
+                || Err(error(ws::WSAEINVAL))
+            )
+            .is_err()
+        );
+        assert_eq!(
+            TtlSupport::configure(
+                true,
+                || Err(error(ws::WSAEACCES)),
+                || panic!("real error is fatal")
+            )
+            .unwrap_err()
+            .raw_os_error(),
+            Some(ws::WSAEACCES)
+        );
+    }
+
+    #[test]
+    fn successful_other_family_never_hides_a_probe_or_restore_failure() {
+        let support = TtlSupport::configure(true, || Ok(()), || Ok(())).unwrap();
+        let failed = support.apply(
+            || Err(error(ws::WSAEINVAL)),
+            || panic!("failed IPv4 is fatal"),
+        );
+        assert_eq!(failed.unwrap_err().raw_os_error(), Some(ws::WSAEINVAL));
+        let failed = support.apply(|| Ok(()), || Err(error(ws::WSAEINVAL)));
+        assert_eq!(failed.unwrap_err().raw_os_error(), Some(ws::WSAEINVAL));
+    }
 
     /// **Neither family fragments.** A socket left at the v6 default fragments
     /// an oversized datagram locally instead of refusing it, and the path

@@ -1,5 +1,20 @@
 # Native UDP accounting seam
 
+Wine/CrossOver compatibility is an isolated Windows-backend fallback. Shared
+repository-local source (`src-native/crates/windows_compat.rs`) checks the
+process-resident ntdll export without calling it. It is included by the app and
+Winsock backend; only the existing windows-sys LibraryLoader feature is enabled,
+with no dependency version change. Native Windows retains mandatory socket
+options and strict ordered IPv4/IPv6 TTL setup/probe/restoration.
+
+Only detected Wine may omit WSAEINVAL/WSAENOPROTOOPT/WSAEOPNOTSUPP options;
+resource, permission and transient failures remain fatal. TTL support is fixed
+from initial default-TTL calls. Every later change/restore on a supported family
+must succeed; the other family's success never masks a failure. Under Wine,
+unsupported IPv4 TTL does not establish that short-TTL IPv4 probes are enforced.
+This limitation needs live CrossOver validation and does not apply on native
+Windows. Offload is disabled only under Wine. See docs/wine-fallback.md.
+
 The precise native wait adaptation is documented in
 `docs/lowlat-waits.md` at the repository root. The Windows timer derives from
 MIT upstream da1c774766a2ed7d7e2605faefbd3181c2af91b0; shared unit conversion,
