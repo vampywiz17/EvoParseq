@@ -1,0 +1,44 @@
+# Experimental host/client Nostr dependency notices
+
+The manually paired Nostr signaling implementation uses `nostr 0.45.10`
+(MIT). Its rust-bitcoin hashing/encoding and secp256k1 dependencies declare
+`CC0-1.0` in their published Cargo metadata. The repository records narrowly
+versioned license approvals in `deny.toml`, covering:
+
+- bitcoin-consensus-encoding 1.3.0
+- bitcoin-internals 0.6.0 and 0.7.0
+- bitcoin_hashes 1.2.0
+- hex-conservative 1.3.0
+- secp256k1 0.30.0
+- secp256k1-sys 0.10.1
+
+This does not approve an unspecified future version, disable vulnerability or
+source checks, or change the project's own MIT license. Published package
+metadata and the upstream [rust-bitcoin license](https://github.com/rust-bitcoin/rust-bitcoin/blob/master/LICENSE)
+and [Rust secp256k1 license](https://github.com/rust-bitcoin/rust-secp256k1/blob/master/LICENSE)
+were checked for this integration. The published `hex-conservative`,
+`secp256k1` and `secp256k1-sys` CC0 LICENSE files share SHA-256
+`7179683e8000e6bdc9bbc60d85edf0a4ac8e76f951857f54fcb775d5886f1309`.
+
+The bundled C secp256k1 implementation in `secp256k1-sys` carries this notice
+(`depend/secp256k1/COPYING`):
+
+Copyright (c) 2013 Pieter Wuille
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.

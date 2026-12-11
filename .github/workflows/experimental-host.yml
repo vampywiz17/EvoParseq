@@ -46,4 +46,5 @@ jobs:
           path: |
             host/target/x86_64-pc-windows-msvc/release/evoparseq-host.exe
             host/README.md
+            host/THIRD_PARTY_NOTICES.md
           if-no-files-found: error

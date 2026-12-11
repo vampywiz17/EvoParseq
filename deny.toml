@@ -29,6 +29,19 @@ allow = [
     "Unlicense",
     "Zlib",
 ]
+# The explicitly selected Nostr implementation uses these rust-bitcoin CC0
+# components. Reviewed published SPDX metadata/upstream notices; pin approval
+# to the actual versions instead of allowing CC0 for every future dependency.
+# See host/THIRD_PARTY_NOTICES.md. Advisory/source checks remain mandatory.
+exceptions = [
+    { crate = "bitcoin-consensus-encoding@=1.3.0", allow = ["CC0-1.0"] },
+    { crate = "bitcoin-internals@=0.6.0", allow = ["CC0-1.0"] },
+    { crate = "bitcoin-internals@=0.7.0", allow = ["CC0-1.0"] },
+    { crate = "bitcoin_hashes@=1.2.0", allow = ["CC0-1.0"] },
+    { crate = "hex-conservative@=1.3.0", allow = ["CC0-1.0"] },
+    { crate = "secp256k1@=0.30.0", allow = ["CC0-1.0"] },
+    { crate = "secp256k1-sys@=0.10.1", allow = ["CC0-1.0"] },
+]
 
 [bans]
 # WebRTC and vendor libraries legitimately use different major versions.

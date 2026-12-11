@@ -126,6 +126,7 @@ jobs:
           New-Item -ItemType Directory -Path dist/experimental-client -Force | Out-Null
           Copy-Item src-native/target/x86_64-pc-windows-msvc/release/evoparseq.exe dist/experimental-client/EvoParseq.exe
           Copy-Item host/README.md dist/experimental-client/README.md
+          Copy-Item host/THIRD_PARTY_NOTICES.md dist/experimental-client/THIRD_PARTY_NOTICES.md
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: EvoParseq-experimental-client-win64
