@@ -15,7 +15,6 @@ zeroize = { version = "1", features = ["derive"] }
 nostr = { version = "=0.45.10", default-features = false, features = ["std", "os-rng"] }
 evoparseq-host = { path = "../host" }
 tokio = { version = "1", features = ["rt", "macros", "sync", "time", "net", "fs", "io-util"] }
-image = { version = "0.25", default-features = false, features = ["png"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-core = "=0.62.2"
