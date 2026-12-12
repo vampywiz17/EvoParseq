@@ -1,4 +1,6 @@
 //! Shared STUN/TURN validation and Cloudflare credential exchange; no storage/UI.
+#[path = "cloudflare_api.rs"]
+mod cloudflare_api;
 use anyhow::{bail, Context, Result};
 use webrtc::{
     ice::url::{ProtoType, SchemeType, Url},
@@ -38,7 +40,7 @@ pub(crate) async fn cloudflare_request(
     token: &str,
     ttl: u32,
 ) -> Result<Vec<RTCIceServer>> {
-    let raw = crate::cloudflare_api::request(endpoint, token, ttl).await?;
+    let raw = cloudflare_api::request(endpoint, token, ttl).await?;
     parse_cloudflare(&raw)
 }
 
