@@ -1,0 +1,473 @@
+//! Standard ICE/DTLS below the independent EvoParseq application protocol.
+//! No RTP, SCTP, Parsec/Phaze session runtime or second GUI is linked.
+use crate::diagnostics::step;
+use crate::{negotiation::Hello, route::Attempt, signaling::Description};
+use anyhow::{anyhow, ensure, Result};
+use dtls::{
+    config::{ClientAuthType, Config, ExtendedMasterSecretType},
+    conn::DTLSConn,
+    crypto::Certificate,
+};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{sync::Arc, time::Duration};
+use tokio::sync::{mpsc, oneshot, watch};
+use webrtc_ice::{
+    agent::{agent_config::AgentConfig, Agent},
+    candidate::{candidate_base::unmarshal_candidate, CandidateType},
+    network_type::NetworkType,
+    url::Url,
+};
+use zeroize::ZeroizeOnDrop;
+#[cfg(test)]
+#[path = "turn_tests.rs"]
+mod turn_tests;
+
+#[derive(Clone, Serialize, Deserialize, ZeroizeOnDrop)]
+#[serde(deny_unknown_fields)]
+pub struct Turn {
+    pub username: String,
+    pub password: String,
+    pub expires: u64,
+}
+impl Turn {
+    pub fn validate(&self, now: u64) -> Result<()> {
+        ensure!(
+            !self.username.is_empty()
+                && self.username.len() <= 1024
+                && !self.password.is_empty()
+                && self.password.len() <= 1024,
+            "invalid TURN credentials"
+        );
+        ensure!(
+            self.expires > now.saturating_add(60) && self.expires <= now.saturating_add(86400),
+            "TURN credentials expire too soon or exceed the host limit"
+        );
+        Ok(())
+    }
+    pub fn from_environment() -> Result<Self> {
+        let credentials = Self {
+            username: std::env::var("EVOPARSEQ_CF_TURN_USERNAME")?,
+            password: std::env::var("EVOPARSEQ_CF_TURN_PASSWORD")?,
+            expires: std::env::var("EVOPARSEQ_CF_TURN_EXPIRES")?.parse()?,
+        };
+        credentials.validate(crate::signaling::unix_seconds()?)?;
+        Ok(credentials)
+    }
+}
+/// Credentials belong to the allocating receiver, never to the capture host.
+pub trait TurnProvider {
+    fn available(&self) -> bool;
+    fn credentials(&mut self, attempt: Attempt) -> impl std::future::Future<Output = Result<Turn>>;
+}
+pub struct EnvironmentTurn;
+impl TurnProvider for EnvironmentTurn {
+    fn available(&self) -> bool {
+        [
+            "EVOPARSEQ_CF_TURN_USERNAME",
+            "EVOPARSEQ_CF_TURN_PASSWORD",
+            "EVOPARSEQ_CF_TURN_EXPIRES",
+        ]
+        .iter()
+        .all(|key| std::env::var_os(key).is_some())
+    }
+    async fn credentials(&mut self, _: Attempt) -> Result<Turn> {
+        Turn::from_environment()
+    }
+}
+pub struct Endpoint {
+    pub agent: Agent,
+    certificate: Certificate,
+}
+pub(crate) struct Gathering {
+    updates: watch::Receiver<crate::candidate_exchange::Snapshot>,
+}
+impl Gathering {
+    pub(crate) fn snapshot(&mut self) -> crate::candidate_exchange::Snapshot {
+        self.updates.borrow_and_update().clone()
+    }
+    pub(crate) async fn changed(&mut self) -> Result<()> {
+        self.updates.changed().await.map_err(Into::into)
+    }
+    pub(crate) async fn initial(&mut self, endpoint: &Endpoint) -> Result<Description> {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let snapshot = self.snapshot();
+                snapshot.validate()?;
+                if !snapshot.candidates.is_empty() {
+                    return endpoint.describe(snapshot.candidates).await;
+                }
+                ensure!(
+                    !snapshot.complete,
+                    "ICE gathering completed without local candidates"
+                );
+                self.changed().await?;
+            }
+        })
+        .await
+        .map_err(|_| Unreachable)?
+    }
+}
+#[derive(Debug)]
+pub struct Unreachable;
+impl std::fmt::Display for Unreachable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ICE could not establish this route")
+    }
+}
+impl std::error::Error for Unreachable {}
+impl Endpoint {
+    pub fn require_receiver_route(&self, attempt: Attempt) -> Result<()> {
+        let pair = self
+            .agent
+            .get_selected_candidate_pair()
+            .ok_or_else(|| anyhow!("ICE route evidence is unavailable"))?;
+        ensure!(
+            if attempt == Attempt::Direct {
+                pair.local.candidate_type() != CandidateType::Relay
+                    && pair.remote.candidate_type() != CandidateType::Relay
+            } else {
+                pair.local.candidate_type() == CandidateType::Relay
+            },
+            "selected ICE route does not satisfy receiver policy"
+        );
+        Ok(())
+    }
+    pub(crate) fn start_gathering(&self) -> Result<Gathering> {
+        let (sender, updates) = watch::channel(crate::candidate_exchange::Snapshot::default());
+        self.agent.on_candidate(Box::new(move |candidate| {
+            sender.send_modify(|snapshot| match candidate {
+                Some(candidate) => {
+                    let candidate = candidate.marshal();
+                    if snapshot.candidates.len() < 33 && !snapshot.candidates.contains(&candidate) {
+                        snapshot.candidates.push(candidate);
+                    }
+                }
+                None => snapshot.complete = true,
+            });
+            Box::pin(async {})
+        }));
+        self.agent.gather_candidates()?;
+        Ok(Gathering { updates })
+    }
+    pub async fn new(attempt: Attempt, turn: Option<&Turn>, loopback: bool) -> Result<Self> {
+        let mut urls = Vec::new();
+        let candidate_types = if attempt == Attempt::Direct {
+            if !loopback {
+                urls.push(Url::parse_url("stun:stun.cloudflare.com:3478")?);
+            }
+            vec![
+                CandidateType::Host,
+                CandidateType::ServerReflexive,
+                CandidateType::PeerReflexive,
+            ]
+        } else {
+            let turn = turn.ok_or_else(|| {
+                anyhow!("Cloudflare TURN short-lived credentials are not configured")
+            })?;
+            turn.validate(crate::signaling::unix_seconds()?)?;
+            let address = match attempt {
+                Attempt::TurnUdp => "turn:turn.cloudflare.com:3478?transport=udp",
+                Attempt::TurnTcp => "turn:turn.cloudflare.com:3478?transport=tcp",
+                Attempt::TurnTls => "turns:turn.cloudflare.com:443?transport=tcp",
+                _ => unreachable!(),
+            };
+            let mut url = Url::parse_url(address)?;
+            url.username = turn.username.clone();
+            url.password = turn.password.clone();
+            urls.push(url);
+            vec![CandidateType::Relay]
+        };
+        Self::configured(urls, candidate_types, loopback).await
+    }
+    async fn configured(
+        urls: Vec<Url>,
+        candidate_types: Vec<CandidateType>,
+        loopback: bool,
+    ) -> Result<Self> {
+        let agent = Agent::new(AgentConfig {
+            urls,
+            candidate_types,
+            network_types: vec![NetworkType::Udp4, NetworkType::Udp6],
+            include_loopback: loopback,
+            ..Default::default()
+        })
+        .await?;
+        let certificate = Certificate::generate_self_signed(vec!["evoparseq.invalid".into()])?;
+        Ok(Self { agent, certificate })
+    }
+    pub async fn description(&self) -> Result<Description> {
+        let (done, wait) = oneshot::channel();
+        let mut done = Some(done);
+        self.agent.on_candidate(Box::new(move |candidate| {
+            if candidate.is_none() {
+                if let Some(done) = done.take() {
+                    let _ = done.send(());
+                }
+            }
+            Box::pin(async {})
+        }));
+        self.agent.gather_candidates()?;
+        step("ice_gather", async {
+            tokio::time::timeout(Duration::from_secs(10), wait)
+                .await
+                .map_err(|_| Unreachable)??;
+            Ok(())
+        })
+        .await?;
+        let gathered = self.agent.get_local_candidates().await?;
+        log::info!(target:crate::diagnostics::TARGET,"local_candidates={} host={} server_reflexive={} relay={}",gathered.len(),gathered.iter().filter(|c|c.candidate_type()==CandidateType::Host).count(),gathered.iter().filter(|c|c.candidate_type()==CandidateType::ServerReflexive).count(),gathered.iter().filter(|c|c.candidate_type()==CandidateType::Relay).count());
+        let candidates = gathered.iter().map(|c| c.marshal()).collect();
+        self.describe(candidates).await
+    }
+    async fn describe(&self, candidates: Vec<String>) -> Result<Description> {
+        let (ufrag, password) = self.agent.get_local_user_credentials().await;
+        let description = Description {
+            ufrag,
+            password,
+            candidates,
+            fingerprint: Sha256::digest(self.certificate.certificate[0].as_ref()).to_vec(),
+            hello: Hello::implemented().encode()?,
+        };
+        description.validate()?;
+        Ok(description)
+    }
+    pub async fn establish(&self, remote: &Description, client: bool) -> Result<DTLSConn> {
+        self.prepare_remote(remote)?;
+        self.establish_prepared(remote, client).await
+    }
+    pub(crate) fn prepare_remote(&self, remote: &Description) -> Result<()> {
+        remote.validate()?;
+        Hello::implemented().negotiate(&Hello::decode(&remote.hello)?, crate::negotiation::H264)?;
+        self.add_candidates(&remote.candidates)
+    }
+    pub(crate) fn add_candidates(&self, candidates: &[String]) -> Result<()> {
+        for candidate in candidates {
+            let candidate: Arc<dyn webrtc_ice::candidate::Candidate + Send + Sync> =
+                Arc::new(unmarshal_candidate(candidate)?);
+            self.agent.add_remote_candidate(&candidate)?;
+        }
+        Ok(())
+    }
+    pub(crate) async fn establish_prepared(
+        &self,
+        remote: &Description,
+        client: bool,
+    ) -> Result<DTLSConn> {
+        let (_cancel, rx) = mpsc::channel(1);
+        log::info!(target:crate::diagnostics::TARGET,"remote_candidates={}",remote.candidates.len());
+        let raw: Arc<dyn webrtc_util::Conn + Send + Sync> = step("ice_connect", async {
+            let raw: Arc<dyn webrtc_util::Conn + Send + Sync> = if client {
+                tokio::time::timeout(
+                    Duration::from_secs(8),
+                    self.agent
+                        .dial(rx, remote.ufrag.clone(), remote.password.clone()),
+                )
+                .await
+                .map_err(|_| Unreachable)??
+            } else {
+                tokio::time::timeout(
+                    Duration::from_secs(8),
+                    self.agent
+                        .accept(rx, remote.ufrag.clone(), remote.password.clone()),
+                )
+                .await
+                .map_err(|_| Unreachable)??
+            };
+            Ok(raw)
+        })
+        .await?;
+        ensure!(
+            self.agent.get_selected_candidate_pair().is_some(),
+            "ICE completed without selected-pair evidence"
+        );
+        let fingerprint = remote.fingerprint.clone();
+        let verify = Arc::new(
+            move |certificates: &[Vec<u8>], _: &[rustls::pki_types::CertificateDer<'static>]| {
+                if certificates
+                    .first()
+                    .is_some_and(|cert| Sha256::digest(cert).as_slice() == fingerprint.as_slice())
+                {
+                    Ok(())
+                } else {
+                    Err(dtls::Error::Other(
+                        "authenticated Nostr certificate pin mismatch".into(),
+                    ))
+                }
+            },
+        );
+        let config = Config {
+            certificates: vec![self.certificate.clone()],
+            client_auth: ClientAuthType::RequireAnyClientCert,
+            extended_master_secret: ExtendedMasterSecretType::Require,
+            // Self-signed endpoint certificates use the mandatory authenticated
+            // fingerprint callback instead of a public-CA hostname contract.
+            insecure_skip_verify: true,
+            verify_peer_certificate: Some(verify),
+            mtu: 1200,
+            ..Default::default()
+        };
+        step("dtls_handshake", async {
+            Ok(tokio::time::timeout(
+                Duration::from_secs(8),
+                DTLSConn::new(raw, config, client, None),
+            )
+            .await??)
+        })
+        .await
+    }
+    pub fn selected_route(&self) -> Option<&'static str> {
+        self.agent.get_selected_candidate_pair().map(|pair| {
+            if pair.local.candidate_type() == CandidateType::Relay
+                || pair.remote.candidate_type() == CandidateType::Relay
+            {
+                "TURN"
+            } else {
+                "Direct"
+            }
+        })
+    }
+    pub async fn close(&self) {
+        let _ = self.agent.close().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    async fn real_ice_dtls_connects_before_an_unresponsive_stun_gather_finishes() {
+        let blackhole = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let agent = Agent::new(AgentConfig {
+            urls: vec![Url::parse_url(&format!(
+                "stun:127.0.0.1:{}",
+                blackhole.local_addr().unwrap().port()
+            ))
+            .unwrap()],
+            candidate_types: vec![
+                CandidateType::Host,
+                CandidateType::ServerReflexive,
+                CandidateType::PeerReflexive,
+            ],
+            network_types: vec![NetworkType::Udp4],
+            include_loopback: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let a = Endpoint {
+            agent,
+            certificate: Certificate::generate_self_signed(vec!["fixture.invalid".into()]).unwrap(),
+        };
+        let b = Endpoint::new(Attempt::Direct, None, true).await.unwrap();
+        let mut ag = a.start_gathering().unwrap();
+        let mut bg = b.start_gathering().unwrap();
+        let (ad, bd) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(ag.initial(&a), bg.initial(&b))
+        })
+        .await
+        .unwrap();
+        let (ad, bd) = (ad.unwrap(), bd.unwrap());
+        a.prepare_remote(&bd).unwrap();
+        b.prepare_remote(&ad).unwrap();
+        let (ac, bc) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(
+                a.establish_prepared(&bd, true),
+                b.establish_prepared(&ad, false)
+            )
+        })
+        .await
+        .expect("STUN gathering blocked host-candidate connectivity");
+        let (ac, bc) = (ac.unwrap(), bc.unwrap());
+        assert!(!ag.snapshot().complete);
+        ac.write(
+            b"trickle before STUN completes",
+            Some(Duration::from_secs(1)),
+        )
+        .await
+        .unwrap();
+        let mut bytes = [0u8; 64];
+        let n = bc
+            .read(&mut bytes, Some(Duration::from_secs(1)))
+            .await
+            .unwrap();
+        assert_eq!(&bytes[..n], b"trickle before STUN completes");
+        assert_eq!(a.selected_route(), Some("Direct"));
+        tokio::time::timeout(Duration::from_secs(8), async {
+            while !ag.snapshot().complete {
+                ag.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        ac.close().await.unwrap();
+        bc.close().await.unwrap();
+        a.close().await;
+        b.close().await;
+    }
+    #[tokio::test]
+    async fn independent_protocol_uses_real_ice_dtls_loopback() {
+        let a = Endpoint::new(Attempt::Direct, None, true).await.unwrap();
+        let b = Endpoint::new(Attempt::Direct, None, true).await.unwrap();
+        let (ad, bd) = tokio::join!(a.description(), b.description());
+        let ad = ad.unwrap();
+        let bd = bd.unwrap();
+        let (ac, bc) = tokio::join!(a.establish(&bd, true), b.establish(&ad, false));
+        let ac = ac.unwrap();
+        let bc = bc.unwrap();
+        ac.write(b"EVPQ offline fixture", Some(Duration::from_secs(2)))
+            .await
+            .unwrap();
+        let mut bytes = [0u8; 100];
+        let n = bc
+            .read(&mut bytes, Some(Duration::from_secs(2)))
+            .await
+            .unwrap();
+        assert_eq!(&bytes[..n], b"EVPQ offline fixture");
+        assert_eq!(a.selected_route(), Some("Direct"));
+        let _ = ac.close().await;
+        let _ = bc.close().await;
+        a.close().await;
+        b.close().await;
+    }
+    #[test]
+    fn turn_secrets_are_bounded_and_short_lived() {
+        let t = Turn {
+            username: "synthetic".into(),
+            password: crate::signaling::session_id().unwrap(),
+            expires: 3600,
+        };
+        assert!(t.validate(0).is_ok());
+        assert!(t.validate(3540).is_err());
+        assert!(t.validate(3600).is_err());
+        let mut bad = t.clone();
+        bad.expires = 86401;
+        assert!(bad.validate(0).is_err());
+        let mut bad = t.clone();
+        bad.username.clear();
+        assert!(bad.validate(0).is_err());
+        let mut bad = t.clone();
+        bad.password.clear();
+        assert!(bad.validate(0).is_err());
+        let mut bad = t.clone();
+        bad.password = "x".repeat(1025);
+        assert!(bad.validate(0).is_err());
+    }
+    #[tokio::test]
+    async fn mismatched_authenticated_fingerprint_fails_without_route_retry_classification() {
+        let a = Endpoint::new(Attempt::Direct, None, true).await.unwrap();
+        let b = Endpoint::new(Attempt::Direct, None, true).await.unwrap();
+        let (ad, bd) = tokio::join!(a.description(), b.description());
+        let ad = ad.unwrap();
+        let mut bd = bd.unwrap();
+        bd.fingerprint[0] ^= 1;
+        let (ac, bc) = tokio::join!(a.establish(&bd, true), b.establish(&ad, false));
+        assert!(ac.is_err());
+        assert!(!ac.err().unwrap().is::<Unreachable>());
+        if let Ok(connection) = bc {
+            let _ = connection.close().await;
+        }
+        a.close().await;
+        b.close().await;
+    }
+}

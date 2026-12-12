@@ -1,0 +1,1152 @@
+//! Windows capture/encode bring-up. GPU BGRA -> NV12 conversion is intentional;
+//! this is GPU-resident processing, not the application's Zero copy mode.
+//! Only compressed H.264 bytes are copied into CPU memory.
+use crate::config::Video;
+use anyhow::{anyhow, bail, ensure, Context, Result};
+use std::{
+    mem::ManuallyDrop,
+    sync::{Arc, Condvar, Mutex},
+    time::{Duration, Instant},
+};
+use windows::{
+    core::{implement, Interface, GUID},
+    Win32::{
+        Foundation::{HMODULE, LUID, RECT, VARIANT_TRUE},
+        Graphics::{
+            Direct3D::*,
+            Direct3D10::ID3D10Multithread,
+            Direct3D11::*,
+            Dxgi::{Common::*, *},
+        },
+        Media::MediaFoundation::*,
+        System::{Com::*, Variant::*},
+    },
+};
+
+struct Runtime;
+impl Runtime {
+    unsafe fn start() -> Result<Self> {
+        CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
+        if let Err(error) = MFStartup(MF_VERSION, MFSTARTUP_FULL) {
+            CoUninitialize();
+            return Err(error.into());
+        }
+        Ok(Self)
+    }
+}
+impl Drop for Runtime {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = MFShutdown();
+            CoUninitialize();
+        }
+    }
+}
+
+struct Activations {
+    list: *mut Option<IMFActivate>,
+    count: u32,
+}
+impl Drop for Activations {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.list.is_null() {
+                for index in 0..self.count {
+                    std::ptr::drop_in_place(self.list.add(index as usize));
+                }
+                CoTaskMemFree(Some(self.list.cast()));
+            }
+        }
+    }
+}
+
+/// A pending async MFT event is completed without a polling timer or extra thread.
+type EventSlot = Arc<(Mutex<Option<windows::core::Result<u32>>>, Condvar)>;
+#[implement(IMFAsyncCallback)]
+struct EventCallback {
+    generator: IMFMediaEventGenerator,
+    slot: EventSlot,
+}
+impl IMFAsyncCallback_Impl for EventCallback_Impl {
+    fn GetParameters(&self, _: *mut u32, _: *mut u32) -> windows::core::Result<()> {
+        Err(windows::core::Error::from_hresult(
+            windows::Win32::Foundation::E_NOTIMPL,
+        ))
+    }
+    fn Invoke(&self, result: windows::core::Ref<'_, IMFAsyncResult>) -> windows::core::Result<()> {
+        let value = unsafe {
+            self.generator
+                .EndGetEvent(result.as_ref())
+                .and_then(|event| {
+                    event.GetStatus()?.ok()?;
+                    event.GetType()
+                })
+        };
+        let (lock, wake) = &*self.slot;
+        if let Ok(mut slot) = lock.lock() {
+            *slot = Some(value);
+            wake.notify_one();
+        }
+        Ok(())
+    }
+}
+
+unsafe fn uint(value: u32) -> VARIANT {
+    VARIANT {
+        Anonymous: VARIANT_0 {
+            Anonymous: ManuallyDrop::new(VARIANT_0_0 {
+                vt: VT_UI4,
+                Anonymous: VARIANT_0_0_0 { ulVal: value },
+                ..Default::default()
+            }),
+        },
+    }
+}
+unsafe fn boolean(value: bool) -> VARIANT {
+    VARIANT {
+        Anonymous: VARIANT_0 {
+            Anonymous: ManuallyDrop::new(VARIANT_0_0 {
+                vt: VT_BOOL,
+                Anonymous: VARIANT_0_0_0 {
+                    boolVal: if value {
+                        VARIANT_TRUE
+                    } else {
+                        Default::default()
+                    },
+                },
+                ..Default::default()
+            }),
+        },
+    }
+}
+
+unsafe fn variant_is_zero_uint(value: &VARIANT) -> bool {
+    value.Anonymous.Anonymous.vt == VT_UI4 && value.Anonymous.Anonymous.Anonymous.ulVal == 0
+}
+
+unsafe fn zero_b_frame_profile(codec: &ICodecAPI) -> u32 {
+    let set = codec.SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &uint(0));
+    let verified = set.is_ok()
+        || codec
+            .GetValue(&CODECAPI_AVEncMPVDefaultBPictureCount)
+            .is_ok_and(|value| variant_is_zero_uint(&value));
+    profile_for_zero_b_frames(verified)
+}
+
+fn profile_for_zero_b_frames(property_verified: bool) -> u32 {
+    if property_verified {
+        eAVEncH264VProfile_High.0 as u32
+    } else {
+        // H.264 Baseline forbids B-slices. A driver without this optional
+        // CodecAPI property must not silently use High with unknown reordering.
+        eAVEncH264VProfile_Base.0 as u32
+    }
+}
+
+fn update_bitrate(
+    current: u32,
+    requested: u32,
+    query: impl FnOnce() -> windows::core::HRESULT,
+    write: impl FnOnce() -> windows::core::HRESULT,
+) -> Result<Option<windows::core::HRESULT>> {
+    use windows::Win32::Foundation::{E_NOTIMPL, S_OK};
+    if current == requested {
+        return Ok(None);
+    }
+    let modifiable = query();
+    // E_NOTIMPL means the query is unavailable, not that SetValue is rejected.
+    // Preserve an explicit S_FALSE and other query failures as failures.
+    if modifiable != S_OK && modifiable != E_NOTIMPL {
+        modifiable.ok()?;
+        bail!("selected hardware encoder reports bitrate as read-only");
+    }
+    let result = write();
+    // SetValue's S_FALSE means read-only. Result<()> would discard that status.
+    codec_write_result(result)?;
+    Ok(Some(modifiable))
+}
+
+fn codec_write_result(result: windows::core::HRESULT) -> Result<()> {
+    result.ok()?;
+    ensure!(
+        result == windows::Win32::Foundation::S_OK,
+        "hardware encoder did not accept property update (HRESULT 0x{:08X})",
+        result.0 as u32
+    );
+    Ok(())
+}
+
+unsafe fn codec_set_value(
+    codec: &ICodecAPI,
+    property: &GUID,
+    value: &VARIANT,
+) -> windows::core::HRESULT {
+    // The documented COM method returns S_FALSE for read-only properties;
+    // the generated Result<()> method would discard this distinction.
+    (codec.vtable().SetValue)(codec.as_raw(), property, value)
+}
+
+fn request_keyframe_with(
+    write: impl FnOnce(&GUID, &VARIANT) -> windows::core::HRESULT,
+) -> Result<()> {
+    // CODECAPI_AVEncVideoForceKeyFrame requires ULONG/VT_UI4, not VT_BOOL.
+    codec_write_result(unsafe { write(&CODECAPI_AVEncVideoForceKeyFrame, &uint(1)) })
+}
+
+// Documented MFTEnum2 adapter binding: the encoder and its D3D manager must
+// belong to the same adapter. No cross-adapter or software fallback.
+unsafe fn adapter_attributes(luid: LUID) -> Result<IMFAttributes> {
+    let mut attributes = None;
+    MFCreateAttributes(&mut attributes, 1)?;
+    let attributes = attributes.context("encoder adapter attributes missing")?;
+    let mut bytes = [0; 8];
+    bytes[..4].copy_from_slice(&luid.LowPart.to_le_bytes());
+    bytes[4..].copy_from_slice(&luid.HighPart.to_le_bytes());
+    attributes.SetBlob(&MFT_ENUM_ADAPTER_LUID, &bytes)?;
+    Ok(attributes)
+}
+
+unsafe fn media_type(video: Video, subtype: &GUID) -> Result<IMFMediaType> {
+    let t = MFCreateMediaType()?;
+    t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+    t.SetGUID(&MF_MT_SUBTYPE, subtype)?;
+    t.SetUINT64(
+        &MF_MT_FRAME_SIZE,
+        (u64::from(video.width) << 32) | u64::from(video.height),
+    )?;
+    t.SetUINT64(&MF_MT_FRAME_RATE, (u64::from(video.fps) << 32) | 1)?;
+    t.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, (1u64 << 32) | 1)?;
+    t.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
+    t.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32)?;
+    t.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32)?;
+    t.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32)?;
+    t.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32)?;
+    Ok(t)
+}
+
+struct Encoder {
+    transform: IMFTransform,
+    activation: IMFActivate,
+    input: u32,
+    output: u32,
+    events: EventPump,
+}
+struct EventPump {
+    generator: IMFMediaEventGenerator,
+    callback: IMFAsyncCallback,
+    slot: EventSlot,
+    armed: bool,
+}
+impl EventPump {
+    fn new(generator: IMFMediaEventGenerator) -> Self {
+        let slot = Arc::new((Mutex::new(None), Condvar::new()));
+        let callback = EventCallback {
+            generator: generator.clone(),
+            slot: slot.clone(),
+        }
+        .into();
+        Self {
+            generator,
+            callback,
+            slot,
+            armed: false,
+        }
+    }
+    unsafe fn wait(&mut self, timeout: Duration) -> Result<u32> {
+        if !self.armed {
+            self.generator.BeginGetEvent(&self.callback, None)?;
+            self.armed = true;
+        }
+        let (lock, wake) = &*self.slot;
+        let slot = lock
+            .lock()
+            .map_err(|_| anyhow!("encoder event lock poisoned"))?;
+        let (mut slot, timeout) = wake
+            .wait_timeout_while(slot, timeout, |s| s.is_none())
+            .map_err(|_| anyhow!("encoder event lock poisoned"))?;
+        ensure!(!timeout.timed_out(), "encoder event deadline expired");
+        self.armed = false;
+        Ok(slot
+            .take()
+            .ok_or_else(|| anyhow!("encoder event missing"))??)
+    }
+}
+unsafe fn output_sample(info: MFT_OUTPUT_STREAM_INFO) -> Result<Option<IMFSample>> {
+    if info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32 != 0 {
+        return Ok(None);
+    }
+    ensure!(
+        info.cbSize <= crate::protocol::MAX_FRAME as u32,
+        "encoder output buffer exceeds limit"
+    );
+    let sample = MFCreateSample()?;
+    let buffer = if info.cbAlignment > 0 {
+        ensure!(
+            info.cbAlignment.is_power_of_two(),
+            "invalid encoder output alignment"
+        );
+        MFCreateAlignedMemoryBuffer(info.cbSize.max(1), info.cbAlignment - 1)?
+    } else {
+        MFCreateMemoryBuffer(info.cbSize.max(1))?
+    };
+    sample.AddBuffer(&buffer)?;
+    Ok(Some(sample))
+}
+unsafe fn encoded_bytes(sample: &IMFSample) -> Result<Vec<u8>> {
+    let buffer = sample.ConvertToContiguousBuffer()?;
+    let mut bytes = std::ptr::null_mut();
+    let mut length = 0;
+    buffer.Lock(&mut bytes, None, Some(&mut length))?;
+    // Validate before constructing a slice or allocating a compressed-frame
+    // copy; even a successful Lock may describe an empty output sample.
+    if bytes.is_null() || length == 0 || length as usize > crate::protocol::MAX_FRAME {
+        buffer.Unlock()?;
+        bail!("invalid encoded access unit size");
+    }
+    let encoded = std::slice::from_raw_parts(bytes, length as usize).to_vec();
+    buffer.Unlock()?;
+    Ok(encoded)
+}
+impl Drop for Encoder {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.transform.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+            let _ = self.activation.ShutdownObject();
+        }
+    }
+}
+impl Encoder {
+    unsafe fn create(
+        video: Video,
+        manager: &IMFDXGIDeviceManager,
+        luid: LUID,
+        rows: u32,
+    ) -> Result<Self> {
+        let input = MFT_REGISTER_TYPE_INFO {
+            guidMajorType: MFMediaType_Video,
+            guidSubtype: MFVideoFormat_NV12,
+        };
+        let output = MFT_REGISTER_TYPE_INFO {
+            guidMajorType: MFMediaType_Video,
+            guidSubtype: MFVideoFormat_H264,
+        };
+        let mut list = Activations {
+            list: std::ptr::null_mut(),
+            count: 0,
+        };
+        crate::diagnostics::sync_step("mft_enumerate", || {
+            let attributes = adapter_attributes(luid)?;
+            MFTEnum2(
+                MFT_CATEGORY_VIDEO_ENCODER,
+                MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER,
+                Some(&input),
+                Some(&output),
+                &attributes,
+                &mut list.list,
+                &mut list.count,
+            )?;
+            Ok(())
+        })?;
+        log::info!(target:crate::diagnostics::TARGET,"hardware_h264_candidates={}",list.count);
+        if !list.list.is_null() {
+            for index in 0..list.count {
+                if let Some(activation) = &*list.list.add(index as usize) {
+                    if rows != 0 && rows <= video.height.div_ceil(16) {
+                        if let Ok(encoder) = Self::activate(activation, video, manager, rows) {
+                            log::info!(target:crate::diagnostics::TARGET,"h264_slice_rows_requested={rows} accepted=true");
+                            return Ok(encoder);
+                        }
+                        let _ = activation.ShutdownObject();
+                        log::warn!(target:crate::diagnostics::TARGET,"h264_slice_rows_requested={rows} fallback=encoder_default");
+                    }
+                    match Self::activate(activation, video, manager, 0) {
+                        Ok(encoder) => {
+                            log::info!(target:crate::diagnostics::TARGET,"mft_candidate={index} accepted=true");
+                            return Ok(encoder);
+                        }
+                        Err(error) => {
+                            let hresult = error
+                                .downcast_ref::<windows::core::Error>()
+                                .map(|e| format!("0x{:08X}", e.code().0 as u32))
+                                .unwrap_or_else(|| "not_reported".into());
+                            log::warn!(target:crate::diagnostics::TARGET,"mft_candidate={index} accepted=false hresult={hresult}");
+                            let _ = activation.ShutdownObject();
+                        }
+                    }
+                }
+            }
+        }
+        bail!("no hardware H.264 MFT accepted D3D11 NV12, low latency and zero B-frames; software fallback is disabled")
+    }
+    unsafe fn activate(
+        activation: &IMFActivate,
+        video: Video,
+        manager: &IMFDXGIDeviceManager,
+        rows: u32,
+    ) -> Result<Self> {
+        use crate::diagnostics::sync_step;
+        let transform: IMFTransform =
+            sync_step("mft_activate_object", || Ok(activation.ActivateObject()?))?;
+        let attrs = sync_step("mft_attributes", || Ok(transform.GetAttributes()?))?;
+        sync_step("mft_d3d11_aware", || {
+            ensure!(
+                attrs.GetUINT32(&MF_SA_D3D11_AWARE)? != 0,
+                "encoder is not D3D11 aware"
+            );
+            Ok(())
+        })?;
+        sync_step("mft_async", || {
+            ensure!(
+                attrs.GetUINT32(&MF_TRANSFORM_ASYNC)? != 0,
+                "hardware encoder is not asynchronous"
+            );
+            Ok(())
+        })?;
+        sync_step("mft_async_unlock", || {
+            Ok(attrs.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1)?)
+        })?;
+        sync_step("mft_low_latency_attribute", || {
+            Ok(attrs.SetUINT32(&MF_LOW_LATENCY, 1)?)
+        })?;
+        sync_step("mft_device_manager", || {
+            Ok(transform.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, manager.as_raw() as usize)?)
+        })?;
+        let codec: ICodecAPI = sync_step("mft_codec_api", || Ok(transform.cast()?))?;
+        sync_step("mft_codec_low_latency", || {
+            Ok(codec.SetValue(&CODECAPI_AVLowLatencyMode, &boolean(true))?)
+        })?;
+        let profile = zero_b_frame_profile(&codec);
+        log::info!(target:crate::diagnostics::TARGET,"h264_profile={profile} zero_b_frames_evidence={}",if profile == eAVEncH264VProfile_High.0 as u32 {"codec_property"} else {"baseline_profile"});
+        sync_step("mft_cbr", || {
+            Ok(codec.SetValue(
+                &CODECAPI_AVEncCommonRateControlMode,
+                &uint(eAVEncCommonRateControlMode_CBR.0 as u32),
+            )?)
+        })?;
+        sync_step("mft_initial_bitrate", || {
+            Ok(codec.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &uint(video.bitrate))?)
+        })?;
+        if rows != 0 {
+            // Mode 2 counts macroblock rows. Recreate with defaults on failure.
+            codec_write_result(codec_set_value(
+                &codec,
+                &CODECAPI_AVEncSliceControlMode,
+                &uint(2),
+            ))?;
+            codec_write_result(codec_set_value(
+                &codec,
+                &CODECAPI_AVEncSliceControlSize,
+                &uint(rows),
+            ))?;
+        }
+        let mut input_id = [0];
+        let mut output_id = [0];
+        sync_step("mft_stream_ids", || {
+            match transform.GetStreamIDs(&mut input_id, &mut output_id) {
+                Ok(()) => {}
+                Err(error) if error.code() == windows::Win32::Foundation::E_NOTIMPL => {}
+                Err(error) => return Err(error.into()),
+            };
+            Ok(())
+        })?;
+        let output = sync_step("mft_h264_media_type", || {
+            media_type(video, &MFVideoFormat_H264)
+        })?;
+        sync_step("mft_h264_attributes", || {
+            output.SetUINT32(&MF_MT_AVG_BITRATE, video.bitrate)?;
+            output.SetUINT32(&MF_MT_MPEG2_PROFILE, profile)?;
+            Ok(())
+        })?;
+        sync_step("mft_output_type", || {
+            Ok(transform.SetOutputType(output_id[0], &output, 0)?)
+        })?;
+        sync_step("mft_input_type", || {
+            Ok(transform.SetInputType(input_id[0], &media_type(video, &MFVideoFormat_NV12)?, 0)?)
+        })?;
+        let generator: IMFMediaEventGenerator =
+            sync_step("mft_event_generator", || Ok(transform.cast()?))?;
+        let events = EventPump::new(generator);
+        let encoder = Self {
+            transform,
+            activation: activation.clone(),
+            input: input_id[0],
+            output: output_id[0],
+            events,
+        };
+        sync_step("mft_begin_streaming", || {
+            Ok(encoder
+                .transform
+                .ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?)
+        })?;
+        sync_step("mft_start_stream", || {
+            Ok(encoder
+                .transform
+                .ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?)
+        })?;
+        Ok(encoder)
+    }
+    unsafe fn output(&self) -> Result<Vec<u8>> {
+        let info = self.transform.GetOutputStreamInfo(self.output)?;
+        let sample = output_sample(info)?;
+        let mut output = [MFT_OUTPUT_DATA_BUFFER {
+            dwStreamID: self.output,
+            pSample: ManuallyDrop::new(sample),
+            ..Default::default()
+        }];
+        let result = self.transform.ProcessOutput(0, &mut output, &mut 0);
+        // MFT_OUTPUT_DATA_BUFFER holds COM pointers in ManuallyDrop fields.
+        let sample = ManuallyDrop::take(&mut output[0].pSample);
+        drop(ManuallyDrop::take(&mut output[0].pEvents));
+        result?;
+        let sample = sample.ok_or_else(|| anyhow!("encoder returned no sample"))?;
+        encoded_bytes(&sample)
+    }
+}
+
+struct Acquired<'a>(&'a IDXGIOutputDuplication);
+impl Drop for Acquired<'_> {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.0.ReleaseFrame();
+        }
+    }
+}
+
+fn pointer_only(present: i64, refresh: bool, pending: usize) -> bool {
+    present == 0 && !refresh && pending == 0
+}
+
+/// All COM and GPU ownership stays on the creating thread; no unsafe Send impl.
+pub struct Capture {
+    meters: Arc<crate::media::Meters>,
+    submitted: std::collections::VecDeque<Instant>,
+    encoder: Encoder,
+    duplication: IDXGIOutputDuplication,
+    video_device: ID3D11VideoDevice,
+    context: ID3D11VideoContext1,
+    enumerator: ID3D11VideoProcessorEnumerator,
+    processor: ID3D11VideoProcessor,
+    allocator: IMFVideoSampleAllocatorEx,
+    video: Video,
+    frames: u64,
+    refresh: std::cell::Cell<bool>,
+    started: Instant,
+    next_frame: Instant,
+    input_ready: bool,
+    bitrate_reported: bool,
+    // Keep manager/device alive until encoder and allocator are released.
+    _manager: IMFDXGIDeviceManager,
+    _device: ID3D11Device,
+    _runtime: Runtime,
+}
+impl crate::media::Source for Capture {
+    fn poll(&mut self) -> Result<Option<Vec<u8>>> {
+        self.poll_access_unit()
+    }
+    fn request_keyframe(&self) -> Result<()> {
+        Capture::request_keyframe(self)
+    }
+    fn set_bitrate(&mut self, bitrate: u32) -> Result<()> {
+        Video {
+            bitrate,
+            ..self.video
+        }
+        .validate()?;
+        unsafe {
+            let codec: ICodecAPI = self.encoder.transform.cast()?;
+            let updated = update_bitrate(
+                self.video.bitrate,
+                bitrate,
+                || codec.IsModifiable(&CODECAPI_AVEncCommonMeanBitRate),
+                || codec_set_value(&codec, &CODECAPI_AVEncCommonMeanBitRate, &uint(bitrate)),
+            )
+            .context("EvoParseq step failed: mft_bitrate_update")?;
+            // Console writes are synchronous. Report setup evidence once, not
+            // every adaptive update on the capture thread. Failures propagate.
+            if !self.bitrate_reported {
+                if let Some(query) = updated {
+                    log::info!(target:crate::diagnostics::TARGET,"first_bitrate_update encoder_bitrate={bitrate} query_hresult=0x{:08X} write_hresult=0x00000000 evidence=set_value_accepted",query.0 as u32);
+                    self.bitrate_reported = true;
+                }
+            }
+        }
+        self.video.bitrate = bitrate;
+        Ok(())
+    }
+}
+impl Capture {
+    pub fn open(video: Video) -> Result<Self> {
+        Self::target(video, None, Default::default())
+    }
+    pub(crate) fn target(
+        video: Video,
+        name: Option<&str>,
+        meters: Arc<crate::media::Meters>,
+    ) -> Result<Self> {
+        let video = video.validate()?;
+        unsafe {
+            let runtime = Runtime::start()?;
+            let factory: IDXGIFactory1 = CreateDXGIFactory1()?;
+            let adapter = factory.EnumAdapters1(0)?;
+            let adapter_desc = adapter.GetDesc1()?;
+            ensure!(
+                adapter_desc.Flags
+                    & (DXGI_ADAPTER_FLAG_SOFTWARE.0 | DXGI_ADAPTER_FLAG_REMOTE.0) as u32
+                    == 0,
+                "capture adapter is software or remote; a hardware GPU is required"
+            );
+            if log::log_enabled!(target:crate::diagnostics::TARGET,log::Level::Info) {
+                log::info!(target:crate::diagnostics::TARGET,"capture_adapter=0 vendor_id=0x{:04X} device_id=0x{:04X}",adapter_desc.VendorId,adapter_desc.DeviceId);
+            }
+            let mut index = 0;
+            let output: IDXGIOutput1 = loop {
+                let out = adapter.EnumOutputs(index)?;
+                let desc = out.GetDesc()?;
+                if name.is_none_or(|n| {
+                    desc.DeviceName
+                        .iter()
+                        .copied()
+                        .take_while(|v| *v != 0)
+                        .eq(n.encode_utf16())
+                }) {
+                    break out.cast()?;
+                }
+                index += 1;
+            };
+            // GetDesc may return DPI-virtualized bounds. Match the physical
+            // duplication surface and SetPhysicalCursorPos, restoring the
+            // caller's thread context before propagating a DXGI error.
+            use windows::Win32::UI::HiDpi::{
+                SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE,
+            };
+            let previous = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE);
+            ensure!(
+                !previous.0.is_null(),
+                "cannot obtain physical display coordinates"
+            );
+            let description = output.GetDesc();
+            let restored = SetThreadDpiAwarenessContext(previous);
+            ensure!(!restored.0.is_null(), "cannot restore thread DPI context");
+            let output_desc = description?;
+            let rect = output_desc.DesktopCoordinates;
+            ensure!(
+                output_desc.Rotation == DXGI_MODE_ROTATION_IDENTITY,
+                "rotated displays are not implemented"
+            );
+            let mut device = None;
+            let mut context = None;
+            D3D11CreateDevice(
+                &adapter,
+                D3D_DRIVER_TYPE_UNKNOWN,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                Some(&[D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0]),
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                Some(&mut context),
+            )?;
+            let device = device.context("D3D11 device missing")?;
+            let context: ID3D11DeviceContext = context.context("D3D11 context missing")?;
+            let _ = context
+                .cast::<ID3D10Multithread>()?
+                .SetMultithreadProtected(true);
+            let duplication = output.DuplicateOutput(&device)?;
+            let mut token = 0;
+            let mut manager = None;
+            MFCreateDXGIDeviceManager(&mut token, &mut manager)?;
+            let manager = manager.context("DXGI manager missing")?;
+            manager.ResetDevice(&device, token)?;
+            let video_device: ID3D11VideoDevice = device.cast()?;
+            let desc = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
+                InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+                InputFrameRate: DXGI_RATIONAL {
+                    Numerator: video.fps,
+                    Denominator: 1,
+                },
+                InputWidth: (rect.right - rect.left) as u32,
+                InputHeight: (rect.bottom - rect.top) as u32,
+                OutputFrameRate: DXGI_RATIONAL {
+                    Numerator: video.fps,
+                    Denominator: 1,
+                },
+                OutputWidth: video.width,
+                OutputHeight: video.height,
+                Usage: D3D11_VIDEO_USAGE_OPTIMAL_SPEED,
+            };
+            let enumerator = video_device.CreateVideoProcessorEnumerator(&desc)?;
+            ensure!(
+                enumerator.CheckVideoProcessorFormat(DXGI_FORMAT_B8G8R8A8_UNORM)?
+                    & D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_INPUT.0 as u32
+                    != 0,
+                "BGRA video input unsupported"
+            );
+            ensure!(
+                enumerator.CheckVideoProcessorFormat(DXGI_FORMAT_NV12)?
+                    & D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_OUTPUT.0 as u32
+                    != 0,
+                "NV12 video output unsupported"
+            );
+            let processor = video_device.CreateVideoProcessor(&enumerator, 0)?;
+            let video_context: ID3D11VideoContext1 = context.cast()?;
+            video_context.VideoProcessorSetStreamFrameFormat(
+                &processor,
+                0,
+                D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+            );
+            video_context.VideoProcessorSetStreamAutoProcessingMode(&processor, 0, false);
+            video_context.VideoProcessorSetStreamColorSpace1(
+                &processor,
+                0,
+                DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
+            );
+            video_context.VideoProcessorSetOutputColorSpace1(
+                &processor,
+                DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
+            );
+            let target = RECT {
+                left: 0,
+                top: 0,
+                right: video.width as i32,
+                bottom: video.height as i32,
+            };
+            video_context.VideoProcessorSetStreamDestRect(&processor, 0, true, Some(&target));
+            video_context.VideoProcessorSetOutputTargetRect(&processor, true, Some(&target));
+            let allocator: IMFVideoSampleAllocatorEx = {
+                let mut raw = std::ptr::null_mut();
+                MFCreateVideoSampleAllocatorEx(&IMFVideoSampleAllocatorEx::IID, &mut raw)?;
+                IMFVideoSampleAllocatorEx::from_raw(raw)
+            };
+            allocator.SetDirectXManager(&manager)?;
+            // A fixed two-sample pool is recycled only when the encoder releases
+            // its references. No overwrite of in-flight encoder textures.
+            let mut attributes = None;
+            MFCreateAttributes(&mut attributes, 1)?;
+            let attributes = attributes.context("allocator attributes missing")?;
+            attributes.SetUINT32(&MF_SA_D3D11_BINDFLAGS, D3D11_BIND_RENDER_TARGET.0 as u32)?;
+            allocator.InitializeSampleAllocatorEx(
+                2,
+                2,
+                &attributes,
+                &media_type(video, &MFVideoFormat_NV12)?,
+            )?;
+            let encoder =
+                Encoder::create(video, &manager, adapter_desc.AdapterLuid, meters.slice_rows)?;
+            *meters.output.lock().unwrap() = Some([rect.left, rect.top, rect.right, rect.bottom]);
+            Ok(Self {
+                meters,
+                submitted: Default::default(),
+                encoder,
+                duplication,
+                video_device,
+                context: video_context,
+                enumerator,
+                processor,
+                allocator,
+                video,
+                frames: 0,
+                refresh: std::cell::Cell::new(true),
+                started: Instant::now(),
+                next_frame: Instant::now(),
+                input_ready: false,
+                bitrate_reported: false,
+                _manager: manager,
+                _device: device,
+                _runtime: runtime,
+            })
+        }
+    }
+    pub fn next_access_unit(&mut self) -> Result<Vec<u8>> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(bytes) = self.poll_access_unit()? {
+                return Ok(bytes);
+            }
+            ensure!(
+                Instant::now() < deadline,
+                "desktop did not change during capture diagnostic"
+            );
+        }
+    }
+    pub fn poll_access_unit(&mut self) -> Result<Option<Vec<u8>>> {
+        unsafe {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                ensure!(
+                    Instant::now() < deadline,
+                    "capture/encoder produced no output before deadline"
+                );
+                let event = if self.input_ready {
+                    METransformNeedInput.0 as u32
+                } else {
+                    self.encoder.events.wait(Duration::from_secs(2))?
+                };
+                match event {
+                    event if event == METransformNeedInput.0 as u32 => {
+                        self.input_ready = true;
+                        let now = Instant::now();
+                        if self.next_frame > now {
+                            std::thread::sleep(self.next_frame - now);
+                        }
+                        self.next_frame = Instant::now()
+                            + Duration::from_nanos(1_000_000_000 / u64::from(self.video.fps));
+                        let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
+                        let mut desktop = None;
+                        // Desktop duplication produces frames only on desktop changes.
+                        // Static-screen repetition is deliberately not synthesized here.
+                        match self
+                            .duplication
+                            .AcquireNextFrame(1000, &mut info, &mut desktop)
+                        {
+                            Err(error) if error.code() == DXGI_ERROR_WAIT_TIMEOUT => {
+                                return Ok(None)
+                            }
+                            result => result?,
+                        }
+                        let captured = Instant::now();
+                        let _acquired = Acquired(&self.duplication);
+                        // A hardware pointer update alone does not change desktop pixels.
+                        // Preserve the first sample, recovery and pending encoder work.
+                        if pointer_only(
+                            info.LastPresentTime,
+                            self.refresh.get(),
+                            self.submitted.len(),
+                        ) {
+                            self.next_frame = Instant::now();
+                            return Ok(None);
+                        }
+                        let desktop: ID3D11Texture2D =
+                            desktop.context("desktop texture missing")?.cast()?;
+                        let sample = self.allocator.AllocateSample()?;
+                        let buffer: IMFDXGIBuffer = sample.GetBufferByIndex(0)?.cast()?;
+                        let mut raw = std::ptr::null_mut();
+                        buffer.GetResource(&ID3D11Texture2D::IID, &mut raw)?;
+                        let texture = ID3D11Texture2D::from_raw(raw);
+                        let mut input = None;
+                        self.video_device.CreateVideoProcessorInputView(
+                            &desktop,
+                            &self.enumerator,
+                            &D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+                                ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+                                ..Default::default()
+                            },
+                            Some(&mut input),
+                        )?;
+                        let mut output = None;
+                        let index = buffer.GetSubresourceIndex()?;
+                        ensure!(index == 0, "unexpected allocator texture subresource");
+                        self.video_device.CreateVideoProcessorOutputView(
+                            &texture,
+                            &self.enumerator,
+                            &D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
+                                ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
+                                ..Default::default()
+                            },
+                            Some(&mut output),
+                        )?;
+                        let mut stream = D3D11_VIDEO_PROCESSOR_STREAM {
+                            Enable: true.into(),
+                            pInputSurface: ManuallyDrop::new(input),
+                            ..Default::default()
+                        };
+                        let converted = self.context.VideoProcessorBlt(
+                            &self.processor,
+                            &output.context("conversion view missing")?,
+                            0,
+                            std::slice::from_ref(&stream),
+                        );
+                        drop(ManuallyDrop::take(&mut stream.pInputSurface));
+                        converted?;
+                        sample.SetSampleTime(
+                            (self.started.elapsed().as_nanos() / 100).min(i64::MAX as u128) as i64,
+                        )?;
+                        sample.SetSampleDuration(self.video.duration_100ns())?;
+                        self.encoder
+                            .transform
+                            .ProcessInput(self.encoder.input, &sample, 0)?;
+                        self.meters.capture.store(
+                            captured.elapsed().as_micros().max(1) as u32,
+                            std::sync::atomic::Ordering::Relaxed,
+                        );
+                        ensure!(self.submitted.len() < 32, "excessive MFT backlog");
+                        self.submitted.push_back(Instant::now());
+                        self.input_ready = false;
+                        self.refresh.set(false);
+                        self.frames += 1;
+                    }
+                    event if event == METransformHaveOutput.0 as u32 => {
+                        let bytes = self.encoder.output()?;
+                        if let Some(submitted) = self.submitted.pop_front() {
+                            self.meters.encode.store(
+                                submitted.elapsed().as_micros().max(1) as u32,
+                                std::sync::atomic::Ordering::Relaxed,
+                            );
+                        }
+                        return Ok(Some(bytes));
+                    }
+                    event if event == MEError.0 as u32 => {
+                        bail!("encoder reported an asynchronous error")
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    pub fn submitted_frames(&self) -> u64 {
+        self.frames
+    }
+    pub fn request_keyframe(&self) -> Result<()> {
+        unsafe {
+            let codec: ICodecAPI = self.encoder.transform.cast()?;
+            request_keyframe_with(|property, value| codec_set_value(&codec, property, value))?;
+            self.refresh.set(true);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn skip_unchanged_pixels_only_after_encoder_output() {
+        assert!(pointer_only(0, false, 0));
+        assert!(!pointer_only(1, false, 0));
+        assert!(!pointer_only(0, true, 0));
+        assert!(!pointer_only(0, false, 1));
+    }
+    #[test]
+    fn bitrate_query_unavailability_is_not_read_only_and_writes_need_s_ok() {
+        use windows::Win32::Foundation::{E_ACCESSDENIED, E_FAIL, E_NOTIMPL, S_FALSE, S_OK};
+        assert_eq!(
+            update_bitrate(
+                5_000_000,
+                5_000_000,
+                || panic!("unchanged bitrate must not query"),
+                || panic!("unchanged bitrate must not write"),
+            )
+            .unwrap(),
+            None
+        );
+        for query in [S_OK, E_NOTIMPL] {
+            let called = std::cell::Cell::new(false);
+            let applied = update_bitrate(
+                20_000_000,
+                5_000_000,
+                || query,
+                || {
+                    called.set(true);
+                    S_OK
+                },
+            )
+            .unwrap();
+            assert_eq!(applied, Some(query));
+            assert!(called.get());
+            for write in [S_FALSE, E_FAIL] {
+                assert!(update_bitrate(20_000_000, 5_000_000, || query, || write).is_err());
+            }
+        }
+        for query in [S_FALSE, E_ACCESSDENIED] {
+            assert!(update_bitrate(
+                20_000_000,
+                5_000_000,
+                || query,
+                || panic!("explicit rejection must not write")
+            )
+            .is_err());
+        }
+        let error = update_bitrate(20_000_000, 5_000_000, || E_NOTIMPL, || E_FAIL).unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<windows::core::Error>().unwrap().code(),
+            E_FAIL
+        );
+    }
+
+    #[test]
+    fn keyframe_request_uses_documented_ulong_and_rejects_read_only_status() {
+        use windows::Win32::Foundation::{E_INVALIDARG, S_FALSE, S_OK};
+        for status in [S_OK, S_FALSE, E_INVALIDARG] {
+            let result = request_keyframe_with(|property, value| {
+                assert_eq!(*property, CODECAPI_AVEncVideoForceKeyFrame);
+                unsafe {
+                    assert_eq!(value.Anonymous.Anonymous.vt, VT_UI4);
+                    assert_eq!(value.Anonymous.Anonymous.Anonymous.ulVal, 1);
+                }
+                status
+            });
+            assert_eq!(result.is_ok(), status == S_OK);
+        }
+    }
+    #[test]
+    fn encoder_binding_preserves_full_luid_and_zero_b_frame_profile_policy() {
+        unsafe {
+            let _runtime = Runtime::start().unwrap();
+            for luid in [
+                LUID::default(),
+                LUID {
+                    LowPart: 0x98765432,
+                    HighPart: -1234567,
+                },
+            ] {
+                let attributes = adapter_attributes(luid).unwrap();
+                let mut bytes = [0; 8];
+                attributes
+                    .GetBlob(&MFT_ENUM_ADAPTER_LUID, &mut bytes, None)
+                    .unwrap();
+                assert_eq!(
+                    u32::from_le_bytes(bytes[..4].try_into().unwrap()),
+                    luid.LowPart
+                );
+                assert_eq!(
+                    i32::from_le_bytes(bytes[4..].try_into().unwrap()),
+                    luid.HighPart
+                );
+                assert_eq!(attributes.GetCount().unwrap(), 1);
+            }
+            assert!(variant_is_zero_uint(&uint(0)));
+            assert!(!variant_is_zero_uint(&uint(1)));
+            assert!(!variant_is_zero_uint(&boolean(false)));
+            assert!(!variant_is_zero_uint(&VARIANT::default()));
+        }
+        assert_eq!(
+            profile_for_zero_b_frames(true),
+            eAVEncH264VProfile_High.0 as u32
+        );
+        assert_eq!(
+            profile_for_zero_b_frames(false),
+            eAVEncH264VProfile_Base.0 as u32
+        );
+    }
+    #[test]
+    fn documented_media_types_variants_and_compressed_output_buffers() {
+        unsafe {
+            let _runtime = Runtime::start().unwrap();
+            let video = Video::default();
+            let media = media_type(video, &MFVideoFormat_NV12).unwrap();
+            assert_eq!(media.GetGUID(&MF_MT_SUBTYPE).unwrap(), MFVideoFormat_NV12);
+            assert_eq!(
+                media.GetUINT64(&MF_MT_FRAME_SIZE).unwrap(),
+                (u64::from(video.width) << 32) | u64::from(video.height)
+            );
+            assert_eq!(
+                media.GetUINT64(&MF_MT_FRAME_RATE).unwrap(),
+                (60u64 << 32) | 1
+            );
+            assert_eq!(
+                media.GetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE).unwrap(),
+                MFNominalRange_16_235.0 as u32
+            );
+            assert_eq!(
+                media.GetUINT32(&MF_MT_YUV_MATRIX).unwrap(),
+                MFVideoTransferMatrix_BT709.0 as u32
+            );
+            let integer = uint(123);
+            assert_eq!(integer.Anonymous.Anonymous.vt, VT_UI4);
+            assert_eq!(integer.Anonymous.Anonymous.Anonymous.ulVal, 123);
+            for value in [false, true] {
+                let variant = boolean(value);
+                assert_eq!(variant.Anonymous.Anonymous.vt, VT_BOOL);
+                assert_eq!(
+                    variant.Anonymous.Anonymous.Anonymous.boolVal.as_bool(),
+                    value
+                );
+            }
+            assert!(output_sample(MFT_OUTPUT_STREAM_INFO {
+                dwFlags: MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32,
+                ..Default::default()
+            })
+            .unwrap()
+            .is_none());
+            for alignment in [0, 16, 64] {
+                let sample = output_sample(MFT_OUTPUT_STREAM_INFO {
+                    cbSize: 32,
+                    cbAlignment: alignment,
+                    ..Default::default()
+                })
+                .unwrap()
+                .unwrap();
+                assert!(encoded_bytes(&sample).is_err()); // Empty output must not become a raw null/zero-length slice.
+                let buffer = sample.GetBufferByIndex(0).unwrap();
+                let mut bytes = std::ptr::null_mut();
+                buffer.Lock(&mut bytes, None, None).unwrap();
+                std::ptr::copy_nonoverlapping(b"synthetic H264".as_ptr(), bytes, 14);
+                buffer.Unlock().unwrap();
+                buffer.SetCurrentLength(14).unwrap();
+                assert_eq!(encoded_bytes(&sample).unwrap(), b"synthetic H264");
+            }
+            assert!(output_sample(MFT_OUTPUT_STREAM_INFO {
+                cbSize: crate::protocol::MAX_FRAME as u32 + 1,
+                ..Default::default()
+            })
+            .is_err());
+            assert!(output_sample(MFT_OUTPUT_STREAM_INFO {
+                cbSize: 8,
+                cbAlignment: 3,
+                ..Default::default()
+            })
+            .is_err());
+            let empty = MFCreateSample().unwrap();
+            assert!(encoded_bytes(&empty).is_err());
+            let mut list = Activations {
+                list: std::ptr::null_mut(),
+                count: 0,
+            };
+            MFTEnumEx(
+                MFT_CATEGORY_VIDEO_ENCODER,
+                MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_LOCALMFT,
+                None,
+                None,
+                &mut list.list,
+                &mut list.count,
+            )
+            .unwrap();
+            assert!(list.count == 0 || !list.list.is_null());
+            drop(list);
+        }
+        assert!(Capture::open(Video {
+            width: 0,
+            ..Video::default()
+        })
+        .is_err());
+    }
+    #[test]
+    fn real_media_foundation_callbacks_preserve_late_events_and_error_status() {
+        unsafe {
+            let _runtime = Runtime::start().unwrap();
+            let session = MFCreateMediaSession(None).unwrap();
+            let generator: IMFMediaEventGenerator = session.cast().unwrap();
+            let mut pump = EventPump::new(generator.clone());
+            assert_eq!(
+                pump.callback
+                    .GetParameters(&mut 0, &mut 0)
+                    .unwrap_err()
+                    .code(),
+                windows::Win32::Foundation::E_NOTIMPL
+            );
+            assert!(pump.wait(Duration::from_millis(5)).is_err());
+            generator
+                .QueueEvent(
+                    METransformNeedInput.0 as u32,
+                    &GUID::zeroed(),
+                    windows::Win32::Foundation::S_OK,
+                    std::ptr::null(),
+                )
+                .unwrap();
+            assert_eq!(
+                pump.wait(Duration::from_secs(2)).unwrap(),
+                METransformNeedInput.0 as u32
+            );
+            generator
+                .QueueEvent(
+                    MEError.0 as u32,
+                    &GUID::zeroed(),
+                    windows::Win32::Foundation::E_FAIL,
+                    std::ptr::null(),
+                )
+                .unwrap();
+            assert!(pump.wait(Duration::from_secs(2)).is_err());
+            session.Shutdown().unwrap();
+            assert!(pump.wait(Duration::from_millis(5)).is_err());
+        }
+    }
+}

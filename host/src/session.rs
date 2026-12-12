@@ -1,0 +1,664 @@
+//! Authenticated EvoParseq media, controls and session diagnostics.
+#[path = "session_candidates.rs"]
+pub(crate) mod candidates;
+#[cfg(test)]
+#[path = "session_tests.rs"]
+mod tests;
+use crate::{
+    config::{Settings, Video},
+    congestion::{adaptive_frame_budget, Controller, Feedback},
+    diagnostics::step,
+    media::Worker,
+    protocol::{Assembly, Channel, Header, MAX_FRAME},
+    recovery::{Ack, AckCadence, Pacer},
+    route::{Attempt, Failure, Plan},
+    signaling::{session_id, Body, Inbox, Signal},
+    transport::{Endpoint, EnvironmentTurn, Turn, TurnProvider, Unreachable},
+};
+use anyhow::{anyhow, bail, ensure, Result};
+use dtls::conn::DTLSConn;
+use nostr::prelude::*;
+use std::{
+    path::Path,
+    sync::atomic::Ordering,
+    time::{Duration, Instant},
+};
+use tokio::io::{AsyncWrite, AsyncWriteExt};
+
+async fn mailbox(settings: &Settings) -> Result<Inbox> {
+    let keys = step("identity_load", async {
+        crate::identity::load(&settings.identity)
+    })
+    .await?;
+    step(
+        "nostr_connect",
+        Inbox::open(
+            keys,
+            PublicKey::from_hex(&settings.peer)?,
+            settings.relays.as_deref(),
+            &settings.cache_path(),
+        ),
+    )
+    .await
+}
+fn route_id(attempt: Attempt) -> u8 {
+    match attempt {
+        Attempt::Direct => 0,
+        Attempt::TurnUdp => 1,
+        Attempt::TurnTcp => 2,
+        Attempt::TurnTls => 3,
+    }
+}
+fn route(value: u8) -> Result<Attempt> {
+    match value {
+        0 => Ok(Attempt::Direct),
+        1 => Ok(Attempt::TurnUdp),
+        2 => Ok(Attempt::TurnTcp),
+        3 => Ok(Attempt::TurnTls),
+        _ => bail!("unknown route"),
+    }
+}
+
+/// Each attempt has fresh ICE credentials, certificate and session id. No live
+/// route switching and no fallback on Nostr or DTLS authentication failure.
+pub async fn receive(settings: &Settings, output: &Path) -> Result<()> {
+    // create_new prevents overwriting an existing recording. Recording is a
+    // deliberate diagnostic command, not the eventual product client GUI.
+    let mut file = tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(output)
+        .await?;
+    let result = receive_into(settings, &mut Recording(&mut file), async {
+        tokio::signal::ctrl_c().await.map_err(Into::into)
+    })
+    .await;
+    finish_recording(&mut file, result).await
+}
+
+/// A complete encoded access unit, borrowed until submission finishes. Native
+/// clients feed their existing decoder; no decoded pixels cross this boundary.
+pub trait VideoSink {
+    fn panel(&self) -> Option<std::sync::Arc<crate::control::Panel>> {
+        None
+    }
+    fn frame(&mut self, bytes: &[u8]) -> impl std::future::Future<Output = Result<bool>>;
+    fn request_idr(&mut self) -> bool {
+        false
+    }
+}
+struct Recording<'a, W>(&'a mut W);
+impl<W: AsyncWrite + Unpin> VideoSink for Recording<'_, W> {
+    async fn frame(&mut self, bytes: &[u8]) -> Result<bool> {
+        self.0.write_all(bytes).await?;
+        Ok(true)
+    }
+}
+
+/// Explicit experimental connection. It uses only EvoParseq pairing/policy and
+/// never changes an existing WebRTC or LOWLAT session or its saved settings.
+pub async fn receive_into(
+    settings: &Settings,
+    sink: &mut impl VideoSink,
+    stop: impl std::future::Future<Output = Result<()>>,
+) -> Result<()> {
+    receive_into_with_turn(settings, sink, stop, &mut EnvironmentTurn).await
+}
+/// Prepare the allocating peer before Connect starts the host's answer deadline.
+pub(crate) async fn request_offer(
+    mailbox: &mut Inbox,
+    id: &str,
+    attempt: Attempt,
+    video: Video,
+    provider: &mut impl TurnProvider,
+) -> Result<(Signal, Option<Turn>)> {
+    let turn = if attempt == Attempt::Direct {
+        None
+    } else {
+        Some(step("turn_credentials", provider.credentials(attempt)).await?)
+    };
+    step(
+        "nostr_connect_request",
+        mailbox.request(id, route_id(attempt), video),
+    )
+    .await?;
+    let offer = step(
+        "nostr_offer_wait",
+        mailbox.offer(id, route_id(attempt), video),
+    )
+    .await?;
+    Ok((offer, turn))
+}
+pub async fn receive_into_with_turn(
+    settings: &Settings,
+    sink: &mut impl VideoSink,
+    stop: impl std::future::Future<Output = Result<()>>,
+    provider: &mut impl TurnProvider,
+) -> Result<()> {
+    tokio::pin!(stop);
+    let mut mailbox =
+        tokio::select! {biased;result=&mut stop=>return result,result=mailbox(settings)=>result?};
+    let mut plan = Plan::new(settings.mode()?, provider.available())?;
+    while let Some(attempt) = plan.current() {
+        let id = session_id()?;
+        log::info!(target:crate::diagnostics::TARGET,"connect_request=started trace={}",crate::diagnostics::trace(&id));
+        let (offer, turn) = tokio::select! {result=&mut stop=>return result,
+        result=request_offer(&mut mailbox,&id,attempt,settings.video,provider)=>result?};
+        if matches!(offer.body, Body::Unavailable) {
+            log::warn!(target:crate::diagnostics::TARGET,"host_reported_route_unavailable=true");
+            plan.failed(Failure::Unreachable);
+            continue;
+        }
+        let Body::Offer { description } = offer.body else {
+            bail!("host rejected the connection attempt");
+        };
+        let endpoint = tokio::select! { result=&mut stop=>return result,
+        result=step("ice_agent_create",Endpoint::new(attempt,turn.as_ref(),false))=>result?};
+        let mut active = None;
+        let result = tokio::select! {result=&mut stop=>result,result=async {
+            let mut gathering=endpoint.start_gathering()?;
+            let local=step("ice_initial_candidates",gathering.initial(&endpoint)).await?;
+            let local_candidates=local.candidates.clone();
+            step("nostr_answer_publish",mailbox.send(&Signal::new(id.clone(),Body::Answer {description:local})?)).await?;
+            endpoint.prepare_remote(&description)?;
+            let driver=candidates::Driver {endpoint:&endpoint,mailbox:&mut mailbox,gathering,
+                local:crate::candidate_exchange::Snapshot{candidates:local_candidates,complete:false},
+                remote:crate::candidate_exchange::Remote::new(description.candidates.clone())?,session:&id};
+            let control=driver.run();tokio::pin!(control);
+            active=Some(tokio::select!{result=endpoint.establish_prepared(&description,true)=>result?,_=&mut control=>bail!("candidate driver stopped")});
+            endpoint.require_receiver_route(attempt)?;
+            let agreed=crate::negotiation::Hello::implemented().negotiate(&crate::negotiation::Hello::decode(&description.hello)?,crate::negotiation::H264)?;
+            let datagram=agreed.max_datagram;
+            if let Some(p)=sink.panel(){p.absolute.store(agreed.features.contains(&crate::negotiation::FEATURE_ABSOLUTE),std::sync::atomic::Ordering::Relaxed);}
+            plan.selected(attempt)?;
+            println!("Authenticated EvoParseq H.264; route={}",endpoint.selected_route().unwrap_or("Unknown"));
+            if let Some(p)=sink.panel(){*p.route.lock().unwrap()=format!("{} ({attempt:?})",endpoint.selected_route().unwrap_or("Unknown"));}
+            log::info!(target:crate::diagnostics::TARGET,"authenticated_route={} carrier={attempt:?}",endpoint.selected_route().unwrap_or("Unknown"));
+            tokio::select! { result=step("video_receive",receive_frames(active.as_ref().unwrap(),sink,datagram))=>result,_=&mut control=>bail!("candidate driver stopped") }
+        }=>result};
+        if let Some(connection) = active {
+            let _ = connection.close().await;
+        }
+        endpoint.close().await;
+        match result {
+            Err(error) if error.is::<Unreachable>() => {
+                plan.failed(Failure::Unreachable);
+            }
+            other => return other,
+        }
+    }
+    bail!("no permitted route established an authenticated session")
+}
+/// No ICE resources or offer wait are created until the request targets this
+/// process instance. Historical gift wraps remain encrypted but harmless.
+pub(crate) async fn await_request(mailbox: &mut Inbox) -> Result<Signal> {
+    let instance = mailbox.instance()?.to_string();
+    loop {
+        let request = mailbox.receive(None).await?;
+        if matches!(request.body, Body::Discover) {
+            mailbox
+                .send(&Signal::new(
+                    request.session,
+                    Body::Challenge {
+                        host_instance: instance.clone(),
+                    },
+                )?)
+                .await?;
+            continue;
+        }
+        if request.targets_host(&instance) {
+            log::info!(target:crate::diagnostics::TARGET,"connect_request=accepted trace={}",crate::diagnostics::trace(&request.session));
+            return Ok(request);
+        }
+        if matches!(request.body, Body::Connect { .. }) {
+            log::info!(target:crate::diagnostics::TARGET,"connect_request=ignored reason=stale_host_instance trace={}",crate::diagnostics::trace(&request.session));
+        }
+    }
+}
+pub async fn serve(settings: &Settings) -> Result<()> {
+    serve_sessions(
+        settings.video,
+        mailbox(settings).await?,
+        false,
+        |video| {
+            let mut worker = capture(video, settings.slice_rows);
+            worker.permissions = settings.permissions;
+            worker
+        },
+        async { Ok(tokio::signal::ctrl_c().await?) },
+        || mailbox(settings),
+    )
+    .await
+}
+
+fn capture(video: Video, slice_rows: u32) -> Worker {
+    let meters = std::sync::Arc::new(crate::media::Meters {
+        slice_rows,
+        ..Default::default()
+    });
+    let data = meters.clone();
+    #[cfg(feature = "devices")]
+    let mut worker = Worker::spawn(move || crate::devices::Desktop::open(video, data));
+    #[cfg(not(feature = "devices"))]
+    let mut worker = Worker::spawn(move || crate::windows::Capture::target(video, None, data));
+    worker.meters = meters;
+    worker
+}
+
+pub(crate) async fn serve_sessions<F: std::future::Future<Output = Result<Inbox>>>(
+    limit: Video,
+    mut inbox: Inbox,
+    loopback: bool,
+    start: impl Fn(Video) -> Worker,
+    stop: impl std::future::Future<Output = Result<()>>,
+    reopen: impl Fn() -> F,
+) -> Result<()> {
+    tokio::pin!(stop);
+    loop {
+        println!("Waiting for a paired EvoParseq client...");
+        let request = tokio::select! { biased;
+            result=&mut stop=>return result,
+            result=await_request(&mut inbox)=>result
+        };
+        let Ok(request) = request else {
+            eprintln!("Signaling unavailable. Reconnecting...");
+            inbox = tokio::select! { result=&mut stop=>return result, inbox=async {
+                loop {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    if let Ok(next)=reopen().await {break next;}
+                }
+            }=>inbox };
+            continue;
+        };
+        // Own both handles outside the cancellable future. Drop the driver
+        // and capture worker before closing DTLS, then the ICE agent.
+        let mut session = HostSession::default();
+        let outcome = tokio::select! { biased;
+            result=&mut stop=>Control::Stop(result),
+            result=session.run(&mut inbox,request,limit,loopback,&start)=>Control::Session(result),
+        };
+        session.close().await;
+        match outcome {
+            Control::Stop(result) => return result,
+            Control::Session(Err(error))
+                if matches!(
+                    error.downcast_ref::<dtls::Error>(),
+                    Some(dtls::Error::ErrAlertFatalOrClose)
+                ) =>
+            {
+                println!("Peer closed the DTLS session or sent a fatal alert.")
+            }
+            Control::Session(Err(error)) => eprintln!("Session ended ({error})."),
+            Control::Session(Ok(())) => println!("Session finished."),
+        }
+    }
+}
+
+#[derive(Default)]
+struct HostSession {
+    transport: Option<Endpoint>,
+    active: Option<DTLSConn>,
+}
+impl HostSession {
+    async fn close(self) {
+        if let Some(connection) = self.active {
+            let _ = connection.close().await;
+        }
+        if let Some(endpoint) = self.transport {
+            endpoint.close().await;
+        }
+    }
+    async fn run(
+        &mut self,
+        mailbox: &mut Inbox,
+        request: Signal,
+        limit: Video,
+        loopback: bool,
+        start: &impl Fn(Video) -> Worker,
+    ) -> Result<()> {
+        let Body::Connect {
+            route: requested,
+            video,
+            ..
+        } = request.body
+        else {
+            bail!("expected connection request")
+        };
+        let attempt = route(requested)?;
+        if video.width > limit.width
+            || video.height > limit.height
+            || video.fps > limit.fps
+            || video.bitrate > limit.bitrate
+        {
+            return mailbox
+                .send(&Signal::new(request.session, Body::Reject)?)
+                .await;
+        }
+        // TURN allocation belongs to the receiver alone.
+        let endpoint = &*self
+            .transport
+            .insert(Endpoint::new(Attempt::Direct, None, loopback).await?);
+        let failed = ice_failure(endpoint);
+        let mut gathering = endpoint.start_gathering()?;
+        let description = match step("ice_initial_candidates", gathering.initial(endpoint)).await {
+            Ok(description) => description,
+            Err(error) if error.is::<Unreachable>() => {
+                mailbox
+                    .send(&Signal::new(request.session.clone(), Body::Unavailable)?)
+                    .await?;
+                return Err(error);
+            }
+            Err(error) => return Err(error),
+        };
+        let local_candidates = description.candidates.clone();
+        step(
+            "nostr_offer_publish",
+            mailbox.send(&Signal::new(
+                request.session.clone(),
+                Body::Offer { description },
+            )?),
+        )
+        .await?;
+        let (description, pending) = step(
+            "nostr_answer_wait",
+            candidates::answer(mailbox, &request.session),
+        )
+        .await?;
+        endpoint.prepare_remote(&description)?;
+        let mut remote = crate::candidate_exchange::Remote::new(description.candidates.clone())?;
+        if let Some(snapshot) = pending {
+            let added = remote.accept(&snapshot)?;
+            endpoint.add_candidates(&snapshot.candidates[added])?;
+        }
+        let driver = candidates::Driver {
+            endpoint,
+            mailbox,
+            gathering,
+            local: crate::candidate_exchange::Snapshot {
+                candidates: local_candidates,
+                complete: false,
+            },
+            remote,
+            session: &request.session,
+        };
+        let control = driver.run();
+        tokio::pin!(control);
+        let connection=&*self.active.insert(tokio::select!{result=endpoint.establish_prepared(&description,false)=>result?,_=&mut control=>bail!("candidate driver stopped")});
+        let datagram = crate::negotiation::Hello::implemented()
+            .negotiate(
+                &crate::negotiation::Hello::decode(&description.hello)?,
+                crate::negotiation::H264,
+            )?
+            .max_datagram;
+        println!(
+            "Authenticated EvoParseq H.264; route={}; requested_client_carrier={attempt:?}",
+            crate::route::host_route_evidence(endpoint.selected_route(), attempt)
+        );
+        tokio::select! {
+            result=send_worker(connection,video,datagram,start(video))=>result,
+            _=&mut control=>bail!("candidate driver stopped"),
+            _=failed.notified()=>bail!("ICE connection failed"),
+        }
+    }
+}
+enum Control {
+    Stop(Result<()>),
+    Session(Result<()>),
+}
+
+fn ice_failure(endpoint: &Endpoint) -> std::sync::Arc<tokio::sync::Notify> {
+    let failed = std::sync::Arc::new(tokio::sync::Notify::new());
+    let signal = failed.clone();
+    endpoint
+        .agent
+        .on_connection_state_change(Box::new(move |state| {
+            if state == webrtc_ice::state::ConnectionState::Failed {
+                signal.notify_one();
+            }
+            Box::pin(async {})
+        }));
+    failed
+}
+
+async fn send_worker(
+    connection: &DTLSConn,
+    video: Video,
+    datagram: u16,
+    mut worker: Worker,
+) -> Result<()> {
+    ensure!(
+        (576..=1100).contains(&datagram),
+        "invalid negotiated datagram limit"
+    );
+    let start = Instant::now();
+    let mut sequence = 0u32;
+    let mut frame = 0u32;
+    let mut packet = Vec::with_capacity(1100);
+    let mut controller = Controller::new(video.bitrate, 0)?;
+    worker
+        .bitrate
+        .store(controller.bitrate(), Ordering::Relaxed);
+    let mut pacer = Pacer::new(controller.wire_budget())?;
+    use crate::repair::{Repair, Sending};
+    let mut repair = Repair::default();
+    let mut extra = Vec::with_capacity(1100);
+    let mut services = crate::services::Host::default();
+    let (audio_tx, mut audio_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(12);
+    let mut audio_seq = 0u32;
+    let mut pending: Option<Sending> = None;
+    let mut wake = Instant::now();
+    let mut need_idr = false;
+    let mut first_encoded = true;
+    let mut first_sent = true;
+    let mut first_expired = true;
+    let mut feedback = [0u8; 1100];
+    let payload_limit = usize::from(datagram) - crate::protocol::HEADER - crate::repair::OVERHEAD;
+    loop {
+        let now = start.elapsed().as_micros().min(u64::MAX as u128) as u64;
+        let old = controller.bitrate();
+        controller.tick(now);
+        if old != controller.bitrate() {
+            worker
+                .bitrate
+                .store(controller.bitrate(), Ordering::Relaxed);
+            pacer.set_bitrate(controller.wire_budget())?;
+        }
+        let tick = controller.next_tick_us();
+        tokio::select! {
+            Some(audio)=audio_rx.recv()=>{
+                crate::services::send(connection,Channel::Audio,audio_seq,&audio).await?;
+                audio_seq=audio_seq.wrapping_add(1);
+            }
+            next=worker.frames.recv(),if pending.is_none()=>{
+                let bytes=next.ok_or_else(||anyhow!("capture worker stopped"))??;
+                let (keyframe,ends)=crate::h264::layout(&bytes,payload_limit)?;
+                if first_encoded {
+                    log::info!(target:crate::diagnostics::TARGET,"first_encoded_frame bytes={} keyframe={keyframe} slice_aligned={}",bytes.len(),!ends.is_empty());
+                    first_encoded=false;
+                }
+                if need_idr && !keyframe {continue;}
+                if keyframe {need_idr=false;}
+                let parts=if ends.is_empty(){bytes.len().div_ceil(payload_limit)}else{ends.len()};ensure!(bytes.len()<=MAX_FRAME && parts<=crate::protocol::MAX_PARTS,"encoded frame exceeds negotiated fragment budget");
+                let timestamp_us=start.elapsed().as_micros().min(u64::MAX as u128) as u64;
+                let charged=bytes.len()+(parts-bytes.len().div_ceil(payload_limit))*96;
+                let Some(budget_10ms)=adaptive_frame_budget(charged,payload_limit,controller.wire_budget(),u64::from(video.bitrate)*12/10,controller.rtt_us().unwrap_or(50_000))? else {
+                    need_idr=true;worker.force.store(true,Ordering::Relaxed);continue;
+                };
+                pending=Some(Sending {bytes,ends,header:Header {channel:Channel::Video,keyframe,sequence,frame,part:0,parts:parts as u16,timestamp_us,generation:0,budget_10ms},offset:0});
+                wake=Instant::now();
+                frame=frame.wrapping_add(1);
+            }
+            // A due packet must be immediately ready. Re-registering an
+            // already-due timer for every datagram adds a Windows timer tick
+            // per packet and defeats the pacer's bounded token bucket.
+            _=async {if wake>Instant::now(){tokio::time::sleep_until(tokio::time::Instant::from_std(wake)).await;}},if pending.is_some()=>{
+                let sending=pending.as_mut().unwrap();
+                let now=start.elapsed().as_micros().min(u64::MAX as u128) as u64;
+                if now.saturating_sub(sending.header.timestamp_us)>u64::from(sending.header.budget_10ms)*10_000 {
+                    if first_expired {
+                        log::warn!(target:crate::diagnostics::TARGET,"first_send_deadline_expired bytes={} sent_bytes={} budget_ms={}",sending.bytes.len(),sending.offset,u64::from(sending.header.budget_10ms)*10);
+                        first_expired=false;
+                    }
+                    pending=None;need_idr=true;worker.force.store(true,Ordering::Relaxed);continue;
+                }
+                let end=sending.ends.get(usize::from(sending.header.part)).copied().unwrap_or_else(||(sending.offset+payload_limit).min(sending.bytes.len()));
+                let at=pacer.schedule(now,crate::protocol::HEADER+(end-sending.offset)+64)?;
+                if at>now {wake=start+Duration::from_micros(at);continue;}
+                sending.header.sequence=sequence;
+                sending.header.encode(&sending.bytes[sending.offset..end],&mut packet)?;
+                connection.write(&packet,Some(Duration::from_secs(2))).await?;
+                controller.sent(sequence,packet.len()+64,start.elapsed().as_micros().min(u64::MAX as u128) as u64)?;
+                sequence=sequence.wrapping_add(1);sending.offset=end;sending.header.part+=1;
+                if repair.parity_packet(sending,payload_limit,now,&mut extra)? && pacer.schedule(now,extra.len()+64)?==now {
+                    connection.write(&extra,Some(Duration::from_secs(2))).await?;
+                    repair.parity+=1;
+                }
+                if end==sending.bytes.len(){
+                    if first_sent {
+                        log::info!(target:crate::diagnostics::TARGET,"first_frame_sent bytes={} keyframe={}",sending.bytes.len(),sending.header.keyframe);
+                        first_sent=false;
+                    }
+                    repair.finish(pending.take().unwrap());
+                }
+                wake=Instant::now();
+            }
+            _=tokio::time::sleep_until(tokio::time::Instant::from_std(start+Duration::from_micros(tick.unwrap_or(0)))),if tick.is_some()=>{}
+            received=connection.read(&mut feedback,None)=>{
+                let length=received?;let (header,payload)=Header::decode(&feedback[..length])?;
+                ensure!(length<=usize::from(datagram),"oversized feedback");
+                if header.channel==Channel::Control{
+                    services.apply(&worker,header.sequence,payload,&audio_tx)?;
+                    if let Some((seq,report))=services.report(start.elapsed().as_micros() as u64,&worker,&controller,&repair){
+                        crate::services::send(connection,Channel::Control,seq,&serde_json::to_vec(&report)?).await?;
+                    }
+                    continue;
+                }
+                ensure!(header.channel==Channel::Feedback,"unexpected session feedback channel");
+                if payload==[1] {worker.force.store(true,Ordering::Relaxed);continue;}
+                let report=Feedback::decode(payload)?;let old=controller.bitrate();
+                controller.feedback(report,start.elapsed().as_micros().min(u64::MAX as u128) as u64)?;
+                let now=start.elapsed().as_micros() as u64;
+                if report.request_idr {repair.protect(now);}
+                if !report.request_idr && repair.retry(pending.as_ref(),report.ack,payload_limit,now,controller.rtt_us().unwrap_or(50_000),&mut extra)? && pacer.schedule(now,extra.len()+64)?==now {
+                    connection.write(&extra,Some(Duration::from_secs(2))).await?;
+                    repair.retries+=1;
+                }
+                if report.request_idr {worker.force.store(true,Ordering::Relaxed);}
+                if old!=controller.bitrate(){worker.bitrate.store(controller.bitrate(),Ordering::Relaxed);pacer.set_bitrate(controller.wire_budget())?;wake=Instant::now();}
+            }
+        }
+    }
+}
+async fn finish_recording<W: AsyncWrite + Unpin>(file: &mut W, result: Result<()>) -> Result<()> {
+    file.flush().await?;
+    result
+}
+#[cfg(test)]
+async fn receive_video<W: AsyncWrite + Unpin>(
+    connection: &DTLSConn,
+    file: &mut W,
+    datagram: u16,
+) -> Result<()> {
+    receive_frames(connection, &mut Recording(file), datagram).await
+}
+async fn receive_frames(
+    connection: &DTLSConn,
+    sink: &mut impl VideoSink,
+    datagram: u16,
+) -> Result<()> {
+    let start = Instant::now();
+    let mut services = crate::services::Receiver::default();
+    services.panel = sink.panel();
+    let controls = crate::services::controls(connection, services.panel.clone());
+    tokio::pin!(controls);
+    let mut assembly = Assembly::new(100_000)?;
+    let mut packet = [0u8; 1100];
+    let mut feedback = Vec::with_capacity(33);
+    let mut sequence = 0u32;
+    let mut ack = Ack::default();
+    let mut newest_at = 0u64;
+    let mut cadence = AckCadence::default();
+    let mut want_idr = false;
+    let mut last_request = 0u64;
+    let mut first_packet = true;
+    let mut first_frame = true;
+    loop {
+        let next = cadence
+            .due()
+            .into_iter()
+            .chain(assembly.next_deadline_us())
+            .chain(want_idr.then_some(last_request.saturating_add(100_000)))
+            .min();
+        tokio::select! {
+        biased;
+        _=async {let deadline=start+Duration::from_micros(next.unwrap_or(0));if deadline>Instant::now(){tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;}},if next.is_some()=>{
+            let now=start.elapsed().as_micros().min(u64::MAX as u128) as u64;
+            if assembly.expire(now){want_idr=true;}
+            let request=want_idr && (last_request==0 || now.saturating_sub(last_request)>=100_000);
+            if cadence.due().is_none() && !request {continue;}
+            Header {
+                channel: Channel::Feedback,
+                keyframe: false,
+                sequence,
+                frame: 0,
+                part: 0,
+                parts: 1,
+                timestamp_us: 0,
+                generation: 0,
+                budget_10ms: 0,
+            }
+            .encode(&Feedback {ack,delay_us:now.saturating_sub(newest_at).min(100_000) as u32,request_idr:request}.encode()?, &mut feedback)?;
+            connection
+                .write(&feedback, Some(Duration::from_secs(2)))
+                .await?;
+            sequence = sequence.wrapping_add(1);
+            cadence.sent();if request {last_request=now;}
+        }
+        result=&mut controls=>return result,
+        received=connection.read(&mut packet,None)=>{
+        let length = received?;
+        ensure!(
+            length <= usize::from(datagram),
+            "peer exceeded negotiated datagram limit"
+        );
+        let (header, payload) = Header::decode(&packet[..length])?;
+        let now=start.elapsed().as_micros().min(u64::MAX as u128) as u64;
+        if matches!(header.channel,Channel::Control|Channel::Audio){services.receive(header,payload)?;continue;}
+        let recovered;
+        let (header,payload)=if header.channel==Channel::Parity {
+            let Some((fixed,bytes))=assembly.repair(header,payload,now)? else{continue};
+            if let Some(panel)=&services.panel {panel.recovered.fetch_add(1,Ordering::Relaxed);}
+            recovered=bytes;
+            (fixed,recovered.as_slice())
+        }else{(header,payload)};
+        ensure!(header.channel==Channel::Video,"unexpected video channel");
+        if first_packet {
+            log::info!(target:crate::diagnostics::TARGET,"first_video_datagram parts={} keyframe={} budget_ms={}",header.parts,header.keyframe,u64::from(header.budget_10ms)*10);
+            first_packet=false;
+        }
+        let fresh=ack.observe(header.sequence);
+        if fresh {
+            if ack.newest==Some(header.sequence){newest_at=now;}
+            cadence.packet(now);
+            if ack.previous&3==1 && header.part>=2{cadence.force(now);}
+        }
+        if let Some(frame) = assembly.push(
+            header,
+            payload,
+            start.elapsed().as_micros().min(u64::MAX as u128) as u64,
+        )? {
+            if !want_idr || header.keyframe {
+            let accepted=sink.frame(&frame).await?;
+            if first_frame {
+                log::info!(target:crate::diagnostics::TARGET,"first_assembled_frame bytes={} keyframe={} sink_accepted={accepted}",frame.len(),header.keyframe);
+                first_frame=false;
+            }
+            if accepted && header.keyframe {want_idr=false;}
+            if !accepted || sink.request_idr(){want_idr=true;cadence.force(now);}
+            }
+        }
+        if assembly.needs_keyframe() && !header.keyframe {want_idr=true;cadence.force(now);}
+        }
+        }
+    }
+}

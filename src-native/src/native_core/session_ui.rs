@@ -22,7 +22,7 @@ use windows_sys::Win32::{
     System::{LibraryLoader::*, SystemServices::SS_OWNERDRAW},
     UI::{Controls::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
 };
-pub const OPEN: usize = 4600;
+pub const OPEN: usize = crate::app_style::session::OPEN_COMMAND;
 pub const OPEN_SHORTCUT: usize = 4610;
 const ADD_SCREEN: usize = 4618;
 const PHAZE_GUESTS: usize = 4621;

@@ -1,0 +1,649 @@
+//! Nostr is an untrusted mailbox, never an authorization service or media relay.
+use crate::{config::Video, negotiation::Hello};
+use anyhow::{bail, ensure, Result};
+use futures_util::{
+    stream::{BoxStream, SelectAll, SplitSink},
+    SinkExt, StreamExt,
+};
+use nostr::{
+    nips::nip59::{GiftWrapBuilder, UnwrappedGift},
+    prelude::*,
+};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::VecDeque,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+use tokio::net::TcpStream;
+use tokio_tungstenite::{
+    connect_async_tls_with_config,
+    tungstenite::{protocol::WebSocketConfig, Message},
+    Connector, MaybeTlsStream, WebSocketStream,
+};
+
+#[path = "auto_relays.rs"]
+mod automatic;
+pub(crate) use automatic::Inbox;
+
+pub const SIGNAL_KIND: u16 = 21_731; // Application-specific inner rumor; not a registered NIP.
+pub const MAX_SIGNAL: usize = 48 * 1024;
+pub fn unix_seconds() -> Result<u64> {
+    Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())
+}
+pub fn session_id() -> Result<String> {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).map_err(|e| anyhow::anyhow!("session RNG: {e}"))?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Description {
+    pub ufrag: String,
+    pub password: String,
+    pub candidates: Vec<String>,
+    pub fingerprint: Vec<u8>,
+    pub hello: Vec<u8>,
+}
+impl Description {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            (4..=256).contains(&self.ufrag.len()) && (22..=256).contains(&self.password.len()),
+            "invalid ICE credentials"
+        );
+        ensure!(
+            !self.candidates.is_empty()
+                && self.candidates.len() <= 32
+                && self
+                    .candidates
+                    .iter()
+                    .all(|c| !c.is_empty() && c.len() <= 1024),
+            "invalid ICE candidates"
+        );
+        ensure!(
+            self.fingerprint.len() == 32,
+            "invalid certificate fingerprint"
+        );
+        Hello::decode(&self.hello)?;
+        Ok(())
+    }
+}
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Body {
+    Connect {
+        host_instance: String,
+        route: u8,
+        video: Video,
+    },
+    Offer {
+        description: Description,
+    },
+    Answer {
+        description: Description,
+    },
+    Reject,
+    Unavailable,
+    Candidates {
+        snapshot: crate::candidate_exchange::Snapshot,
+    },
+    Discover,
+    Challenge {
+        host_instance: String,
+    },
+}
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Signal {
+    pub protocol: String,
+    pub version: u8,
+    pub session: String,
+    pub expires: u64,
+    pub body: Body,
+}
+impl Signal {
+    pub fn new(session: String, body: Body) -> Result<Self> {
+        Ok(Self {
+            protocol: "evoparseq".into(),
+            version: 4,
+            session,
+            expires: unix_seconds()?.saturating_add(60),
+            body,
+        })
+    }
+    pub fn validate(&self, now: u64) -> Result<()> {
+        ensure!(
+            self.protocol == "evoparseq" && self.version == 4,
+            "foreign signaling protocol"
+        );
+        ensure!(
+            self.session.len() == 32 && self.session.bytes().all(|b| b.is_ascii_hexdigit()),
+            "invalid session id"
+        );
+        ensure!(
+            self.expires > now && self.expires <= now.saturating_add(90),
+            "expired or future signaling"
+        );
+        match &self.body {
+            Body::Connect {
+                host_instance,
+                route,
+                video,
+            } => {
+                validate_instance(host_instance)?;
+                ensure!(*route <= 3, "unknown route");
+                video.validate()?;
+            }
+            Body::Offer { description } => {
+                description.validate()?;
+            }
+            Body::Answer { description } => description.validate()?,
+            Body::Reject | Body::Unavailable => {}
+            Body::Candidates { snapshot } => snapshot.validate()?,
+            Body::Discover => {}
+            Body::Challenge { host_instance } => validate_instance(host_instance)?,
+        }
+        Ok(())
+    }
+    pub(crate) fn targets_host(&self, instance: &str) -> bool {
+        matches!(&self.body,Body::Connect{host_instance,..} if host_instance==instance)
+    }
+    fn replay_key(&self) -> String {
+        let kind = match self.body {
+            Body::Connect {
+                ref host_instance, ..
+            } => return format!("{}:0:{host_instance}", self.session),
+            Body::Offer { .. } => 1,
+            Body::Answer { .. } => 2,
+            Body::Reject => 3,
+            Body::Unavailable => 4,
+            Body::Candidates { ref snapshot } => {
+                return format!(
+                    "{}:5:{}:{}",
+                    self.session,
+                    snapshot.candidates.len(),
+                    snapshot.complete
+                )
+            }
+            Body::Discover => 6,
+            Body::Challenge { .. } => 7,
+        };
+        format!("{}:{kind}", self.session)
+    }
+}
+pub(crate) fn validate_instance(instance: &str) -> Result<()> {
+    ensure!(
+        instance.len() == 32 && instance.bytes().all(|byte| byte.is_ascii_hexdigit()),
+        "invalid host instance"
+    );
+    Ok(())
+}
+pub fn seal(keys: &Keys, peer: PublicKey, signal: &Signal) -> Result<Event> {
+    signal.validate(unix_seconds()?)?;
+    let content = serde_json::to_string(signal)?;
+    ensure!(content.len() < 16 * 1024, "signal payload too large");
+    let rumor =
+        EventBuilder::new(Kind::Custom(SIGNAL_KIND), content).finalize_unsigned(keys.public_key());
+    // Outer timestamps are randomized by NIP-59. Actual freshness is checked
+    // against the encrypted application's expires value, not created_at.
+    Ok(GiftWrapBuilder::new(peer, rumor)
+        .expiration(Duration::from_secs(172_890))
+        .finalize(keys)?)
+}
+pub fn unseal(keys: &Keys, peer: PublicKey, event: &Event, now: u64) -> Result<Signal> {
+    ensure!(event.as_json().len() <= MAX_SIGNAL, "oversized Nostr event");
+    let gift = UnwrappedGift::from_gift_wrap(keys, event)?;
+    ensure!(
+        gift.sender == peer
+            && gift.rumor.pubkey == peer
+            && gift.rumor.kind == Kind::Custom(SIGNAL_KIND),
+        "unpaired sender or foreign event kind"
+    );
+    let signal: Signal = serde_json::from_str(&gift.rumor.content)?;
+    signal.validate(now)?;
+    Ok(signal)
+}
+
+type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+enum Received {
+    Signal(Box<Signal>),
+    Acknowledged(bool),
+    RelayControl(usize, Vec<serde_json::Value>),
+}
+const PEER_LIST_SUBSCRIPTION: &str = "evoparseq-peer";
+pub struct Mailbox {
+    instance: Option<String>,
+    keys: Keys,
+    peer: PublicKey,
+    sinks: Vec<SplitSink<Socket, Message>>,
+    streams: SelectAll<
+        BoxStream<
+            'static,
+            (
+                usize,
+                std::result::Result<Message, tokio_tungstenite::tungstenite::Error>,
+            ),
+        >,
+    >,
+    seen: VecDeque<(String, u64)>,
+    relay_indices: Vec<usize>,
+    live: Vec<bool>,
+    public_only: bool,
+    pings: Vec<Option<(Vec<u8>, Instant)>>,
+    peer_subscriptions: Vec<bool>,
+}
+impl Mailbox {
+    pub async fn connect(keys: Keys, peer: PublicKey, relays: &[String]) -> Result<Self> {
+        Self::connect_using(keys, peer, relays, None).await
+    }
+    // The production entry point always uses the normal public-root connector.
+    // Private injection is used by isolated loopback TLS regression fixtures.
+    async fn connect_using(
+        keys: Keys,
+        peer: PublicKey,
+        relays: &[String],
+        connector: Option<Connector>,
+    ) -> Result<Self> {
+        ensure!(
+            (2..=4).contains(&relays.len()),
+            "configure two to four independent Nostr relays"
+        );
+        let mut mailbox = Self::empty(keys, peer, false);
+        mailbox.instance = Some(session_id()?);
+        for (relay_index, relay) in relays.iter().enumerate() {
+            log::info!(target:crate::diagnostics::TARGET,"relay={relay_index} websocket_connect=started");
+            let url = url::Url::parse(relay)?;
+            ensure!(
+                url.scheme() == "wss" && url.username().is_empty() && url.password().is_none(),
+                "Nostr relay must be a credential-free WSS URL"
+            );
+            let config = WebSocketConfig::default()
+                .max_message_size(Some(MAX_SIGNAL))
+                .max_frame_size(Some(MAX_SIGNAL));
+            if let Ok(Ok((socket, _))) = tokio::time::timeout(
+                Duration::from_secs(5),
+                connect_async_tls_with_config(relay, Some(config), true, connector.clone()),
+            )
+            .await
+            {
+                mailbox.attach(relay_index, socket).await;
+            } else {
+                log::warn!(target:crate::diagnostics::TARGET,"relay={relay_index} websocket_connect=failed");
+            }
+        }
+        ensure!(
+            !mailbox.sinks.is_empty(),
+            "no configured Nostr relay could be reached"
+        );
+        Ok(mailbox)
+    }
+    fn empty(keys: Keys, peer: PublicKey, public_only: bool) -> Self {
+        Self {
+            instance: None,
+            keys,
+            peer,
+            sinks: Vec::new(),
+            streams: SelectAll::new(),
+            seen: VecDeque::new(),
+            relay_indices: Vec::new(),
+            live: Vec::new(),
+            public_only,
+            pings: Vec::new(),
+            peer_subscriptions: Vec::new(),
+        }
+    }
+    async fn attach(&mut self, relay_index: usize, mut socket: Socket) -> bool {
+        let request=serde_json::json!(["REQ","evoparseq",{"kinds":[1059],"#p":[self.keys.public_key().to_hex()],"limit":16}]).to_string();
+        if !matches!(
+            tokio::time::timeout(
+                Duration::from_secs(3),
+                socket.send(Message::Text(request.into()))
+            )
+            .await,
+            Ok(Ok(()))
+        ) {
+            log::warn!(target:crate::diagnostics::TARGET,"relay={relay_index} subscription_write=failed");
+            return false;
+        }
+        if self.public_only {
+            let request = Message::Text(
+                serde_json::json!(["REQ", PEER_LIST_SUBSCRIPTION,
+                {"kinds":[10002],"authors":[self.peer.to_hex()],"limit":1}])
+                .to_string()
+                .into(),
+            );
+            if !matches!(
+                tokio::time::timeout(Duration::from_secs(3), socket.send(request)).await,
+                Ok(Ok(()))
+            ) {
+                return false;
+            }
+        }
+        let index = self.sinks.len();
+        let (sink, stream) = socket.split();
+        self.sinks.push(sink);
+        self.relay_indices.push(relay_index);
+        self.live.push(true);
+        self.pings.push(None);
+        self.peer_subscriptions.push(self.public_only);
+        self.streams
+            .push(stream.map(move |item| (index, item)).boxed());
+        log::info!(target:crate::diagnostics::TARGET,"relay={relay_index} websocket_connect=completed subscription_write=completed");
+        true
+    }
+    pub async fn send(&mut self, signal: &Signal) -> Result<()> {
+        let event = seal(&self.keys, self.peer, signal)?;
+        let message = Message::Text(serde_json::json!(["EVENT", event]).to_string().into());
+        let mut sent = false;
+        for (index, sink) in self.sinks.iter_mut().enumerate() {
+            if matches!(
+                tokio::time::timeout(Duration::from_secs(3), sink.send(message.clone())).await,
+                Ok(Ok(()))
+            ) {
+                sent = true;
+                log::info!(target:crate::diagnostics::TARGET,"relay={} publication_socket_write=completed",self.relay_indices[index]);
+            }
+        }
+        ensure!(sent, "all Nostr relay writes failed");
+        Ok(())
+    }
+    pub async fn receive(&mut self, session: Option<&str>) -> Result<Signal> {
+        if session.is_some() {
+            tokio::time::timeout(Duration::from_secs(30), self.receive_inner(session)).await?
+        } else {
+            self.receive_inner(None).await
+        }
+    }
+    async fn receive_inner(&mut self, session: Option<&str>) -> Result<Signal> {
+        match self.receive_item(session, None, None).await? {
+            Received::Signal(signal) => Ok(*signal),
+            _ => bail!("unexpected relay control response"),
+        }
+    }
+    async fn receive_item(
+        &mut self,
+        session: Option<&str>,
+        ack: Option<(usize, EventId)>,
+        query: Option<&str>,
+    ) -> Result<Received> {
+        loop {
+            for _ in 0..128 {
+                let Some((index, message)) = self.streams.next().await else {
+                    bail!("all Nostr relays closed");
+                };
+                let Ok(message) = message else {
+                    self.live[index] = false;
+                    continue;
+                };
+                let text = match message {
+                    Message::Text(text) => text,
+                    Message::Ping(bytes) => {
+                        let _ = self.sinks[index].send(Message::Pong(bytes)).await;
+                        continue;
+                    }
+                    Message::Close(_) => {
+                        self.live[index] = false;
+                        continue;
+                    }
+                    Message::Pong(bytes) => {
+                        if self.pings[index]
+                            .as_ref()
+                            .is_some_and(|(nonce, _)| nonce.as_slice() == bytes.as_ref())
+                        {
+                            self.pings[index] = None;
+                        }
+                        continue;
+                    }
+                    _ => continue,
+                };
+                let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+                    continue;
+                };
+                let Some(parts) = value.as_array() else {
+                    continue;
+                };
+                crate::diagnostics::relay_control(self.relay_indices[index], parts);
+                if query.is_some_and(|id| parts.get(1).is_some_and(|p| p == id))
+                    || (self.public_only
+                        && parts.get(1).is_some_and(|p| p == PEER_LIST_SUBSCRIPTION))
+                {
+                    if parts.first().is_some_and(|p| p == "CLOSED")
+                        && parts.get(1).is_some_and(|p| p == PEER_LIST_SUBSCRIPTION)
+                    {
+                        self.peer_subscriptions[index] = false;
+                    }
+                    return Ok(Received::RelayControl(index, parts.clone()));
+                }
+                if let Some((expected_index, id)) = ack {
+                    if index == expected_index
+                        && parts.len() >= 4
+                        && parts[0] == "OK"
+                        && parts[1] == id.to_hex()
+                    {
+                        return Ok(Received::Acknowledged(parts[2] == true));
+                    }
+                }
+                if self.public_only
+                    && parts.first().is_some_and(|p| p == "CLOSED")
+                    && parts.get(1).is_some_and(|p| p == "evoparseq")
+                {
+                    self.live[index] = false;
+                }
+                if parts.len() != 3 || parts[0] != "EVENT" || parts[1] != "evoparseq" {
+                    continue;
+                }
+                let Ok(event) = serde_json::from_value::<Event>(parts[2].clone()) else {
+                    continue;
+                };
+                let now = unix_seconds()?;
+                let Ok(signal) = unseal(&self.keys, self.peer, &event, now) else {
+                    log::warn!(target:crate::diagnostics::TARGET,"relay={} envelope_not_accepted reason_class=unclassified",self.relay_indices[index]);
+                    continue;
+                };
+                if session.is_some_and(|s| s != signal.session) {
+                    continue;
+                }
+                self.seen.retain(|(_, expires)| *expires > now);
+                let key = signal.replay_key();
+                if self.seen.iter().any(|(seen, _)| seen == &key) {
+                    continue;
+                }
+                // Preserve fresh replay entries; overload is rate-limited,
+                // never a reason to terminate a healthy idle listener.
+                if self.seen.len() >= 128 {
+                    continue;
+                }
+                self.seen.push_back((key, signal.expires));
+                return Ok(Received::Signal(Box::new(signal)));
+            }
+            tokio::task::yield_now().await;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    async fn tls_relays_deliver_only_paired_fresh_messages_and_suppress_duplicates() {
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+        use std::sync::Arc;
+        use tokio::{net::TcpListener, sync::broadcast};
+        let certificate = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let der = CertificateDer::from(certificate.cert.der().to_vec());
+        let private = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+            certificate.key_pair.serialize_der(),
+        ));
+        let server = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![der.clone()], private)
+            .unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(der).unwrap();
+        let client = rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let connector = Connector::Rustls(Arc::new(client));
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server));
+        let (bus, _) = broadcast::channel::<String>(512);
+        let mut relays = Vec::new();
+        let mut tasks = Vec::new();
+        for _ in 0..2 {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            relays.push(format!(
+                "wss://localhost:{}",
+                listener.local_addr().unwrap().port()
+            ));
+            let acceptor = acceptor.clone();
+            let bus = bus.clone();
+            tasks.push(tokio::spawn(async move {
+                while let Ok((tcp,_))=listener.accept().await {
+                    let acceptor=acceptor.clone();let bus=bus.clone();let mut messages=bus.subscribe();
+                    tokio::spawn(async move {
+                        let Ok(tls)=acceptor.accept(tcp).await else {return;};
+                        let Ok(mut socket)=tokio_tungstenite::accept_async(tls).await else {return;};
+                        loop {tokio::select! {
+                            incoming=socket.next()=>{
+                                let Some(Ok(Message::Text(text)))=incoming else {return;};
+                                let value:serde_json::Value=serde_json::from_str(&text).unwrap();
+                                if value[0]=="EVENT" {let _=bus.send(serde_json::json!(["EVENT","evoparseq",value[1]]).to_string());}
+                                else {assert_eq!(value[0],"REQ");assert_eq!(value[2]["kinds"][0],1059);}
+                            }
+                            outgoing=messages.recv()=>{
+                                let Ok(message)=outgoing else {return;};
+                                if socket.send(Message::Text(message.into())).await.is_err(){return;}
+                            }
+                        }}
+                    });
+                }
+            }));
+        }
+        let a = Keys::generate();
+        let b = Keys::generate();
+        let unpaired = Keys::generate();
+        let mut am =
+            Mailbox::connect_using(a.clone(), b.public_key(), &relays, Some(connector.clone()))
+                .await
+                .unwrap();
+        let mut bm =
+            Mailbox::connect_using(b.clone(), a.public_key(), &relays, Some(connector.clone()))
+                .await
+                .unwrap();
+        tokio::time::pause();
+        tokio::select! {
+            result=bm.receive(None)=>panic!("idle listener ended: {}",result.err().unwrap()),
+            _=tokio::time::sleep(Duration::from_secs(31))=>{},
+        }
+        assert!(bm.receive(Some("absent-session")).await.is_err());
+        tokio::time::resume();
+        for _ in 0..140 {
+            bus.send("{}".into()).unwrap();
+        }
+        for noise in [
+            "not-json",
+            "{}",
+            "[\"NOTICE\",\"fixture\"]",
+            "[\"EVENT\",\"other\",{}]",
+            "[\"EVENT\",\"evoparseq\",{}]",
+        ] {
+            bus.send(noise.into()).unwrap();
+        }
+        let first = Signal::new(session_id().unwrap(), Body::Reject).unwrap();
+        let alien = seal(&unpaired, b.public_key(), &first).unwrap();
+        bus.send(serde_json::json!(["EVENT", "evoparseq", alien]).to_string())
+            .unwrap();
+        am.send(&first).await.unwrap();
+        assert_eq!(
+            bm.receive(Some(&first.session)).await.unwrap().session,
+            first.session
+        );
+        // The same gift arrives via both relays and is sent again: only a new
+        // inner session/type may be accepted, independent of the outer event ID.
+        am.send(&first).await.unwrap();
+        let second = Signal::new(session_id().unwrap(), Body::Unavailable).unwrap();
+        am.send(&second).await.unwrap();
+        assert_eq!(bm.receive(None).await.unwrap().session, second.session);
+        let response = Signal::new(second.session.clone(), Body::Reject).unwrap();
+        bm.send(&response).await.unwrap();
+        assert_eq!(
+            am.receive(Some(&second.session)).await.unwrap().session,
+            second.session
+        );
+        assert!(Mailbox::connect(a.clone(), b.public_key(), &[])
+            .await
+            .is_err());
+        for url in ["ws://localhost", "wss://user:secret@localhost", "invalid"] {
+            assert!(
+                Mailbox::connect(a.clone(), b.public_key(), &[url.into(), relays[0].clone()])
+                    .await
+                    .is_err()
+            );
+        }
+        let dead = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = dead.local_addr().unwrap().port();
+        drop(dead);
+        let unavailable = vec![format!("wss://localhost:{port}"); 2];
+        assert!(
+            Mailbox::connect_using(a, b.public_key(), &unavailable, Some(connector))
+                .await
+                .is_err()
+        );
+        for task in tasks {
+            task.abort();
+        }
+    }
+    #[test]
+    fn synthetic_pairing_encryption_expiry_and_sender_authentication() {
+        let a = Keys::generate();
+        let b = Keys::generate();
+        let c = Keys::generate();
+        let s = Signal::new(
+            session_id().unwrap(),
+            Body::Connect {
+                host_instance: session_id().unwrap(),
+                route: 0,
+                video: Video::default(),
+            },
+        )
+        .unwrap();
+        let event = seal(&a, b.public_key(), &s).unwrap();
+        assert!(!event.as_json().contains("evoparseq"));
+        let result = unseal(&b, a.public_key(), &event, unix_seconds().unwrap()).unwrap();
+        assert_eq!(result.session, s.session);
+        assert!(unseal(&c, a.public_key(), &event, unix_seconds().unwrap()).is_err());
+        assert!(unseal(&b, c.public_key(), &event, unix_seconds().unwrap()).is_err());
+        assert!(unseal(&b, a.public_key(), &event, s.expires).is_err());
+        assert!(s.validate(s.expires - 91).is_err());
+        for invalid in [
+            Signal {
+                protocol: "other".into(),
+                ..s.clone()
+            },
+            Signal {
+                version: 5,
+                ..s.clone()
+            },
+            Signal {
+                session: "bad".into(),
+                ..s.clone()
+            },
+            Signal {
+                body: Body::Connect {
+                    host_instance: session_id().unwrap(),
+                    route: 4,
+                    video: Video::default(),
+                },
+                ..s.clone()
+            },
+        ] {
+            assert!(invalid.validate(unix_seconds().unwrap()).is_err());
+        }
+        assert_ne!(
+            s.replay_key(),
+            Signal {
+                body: Body::Reject,
+                ..s
+            }
+            .replay_key()
+        );
+    }
+}

@@ -11,6 +11,10 @@ pub enum Effect {
 }
 
 impl Effect {
+    /// Creates an optional effect on the supplied graphics device.
+    /// # Safety
+    /// The caller must follow the D3D11 device's threading/lifetime rules and
+    /// retain the device while using the resulting effect.
     pub unsafe fn new(device: &ID3D11Device) -> anyhow::Result<Self> {
         let vendor = device
             .cast::<IDXGIDevice>()?

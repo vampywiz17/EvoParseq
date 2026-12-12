@@ -7,6 +7,9 @@ pub const fn colorref(rgb: [u8; 3]) -> u32 {
 pub const BACKGROUND: u32 = colorref(crate::app_style::BACKGROUND);
 pub const BLUE: u32 = colorref(crate::app_style::BLUE);
 
+/// Returns the shared application icon.
+/// # Safety
+/// Call from a Windows UI thread with the executable's resources loaded.
 pub unsafe fn icon() -> HICON {
     // LoadIcon returns a shared resource owned by Windows, not by the caller.
     LoadIconW(
@@ -15,6 +18,9 @@ pub unsafe fn icon() -> HICON {
     )
 }
 
+/// Returns the shared launcher icon.
+/// # Safety
+/// Call from a Windows UI thread with the executable's resources loaded.
 pub unsafe fn launcher_icon() -> HICON {
     // Use the embedded 40 px resource; Windows owns this shared handle.
     LoadImageW(

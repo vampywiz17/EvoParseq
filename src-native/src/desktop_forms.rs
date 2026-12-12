@@ -8,49 +8,14 @@ pub enum Kind {
 }
 #[derive(Clone, Copy)]
 pub struct SettingRow {
-    #[cfg_attr(
-        windows,
-        expect(
-            dead_code,
-            reason = "Consumed by the Linux adapter; Win32 reads label/help from this shared descriptor"
-        )
-    )]
     pub tab: usize,
-    #[cfg_attr(
-        windows,
-        expect(
-            dead_code,
-            reason = "Consumed by the Linux adapter; Win32 reads label/help from this shared descriptor"
-        )
-    )]
     pub group: u8,
     pub label: &'static str,
     pub help: &'static str,
     pub y: i32,
     pub help_height: i32,
-    #[cfg_attr(
-        windows,
-        expect(
-            dead_code,
-            reason = "Consumed by the Linux adapter; Win32 reads label/help from this shared descriptor"
-        )
-    )]
     pub field_height: i32,
-    #[cfg_attr(
-        windows,
-        expect(
-            dead_code,
-            reason = "Consumed by the Linux adapter; Win32 reads label/help from this shared descriptor"
-        )
-    )]
     pub kind: Kind,
-    #[cfg_attr(
-        windows,
-        expect(
-            dead_code,
-            reason = "Consumed by the Linux adapter; Win32 reads label/help from this shared descriptor"
-        )
-    )]
     pub control_text: &'static str,
 }
 pub const ADD_SCREEN: &str = "Add screen";
@@ -151,8 +116,8 @@ pub const VIDEO_FORMAT:SettingRow=SettingRow{tab:1,group:0,label:"Video format",
 pub const MIRROR_DISPLAY: SettingRow = SettingRow {
     tab: 1,
     group: 0,
-    label: evoparseq_host_interop::display_layout::MIRROR_LABEL,
-    help: evoparseq_host_interop::display_layout::MIRROR_HELP,
+    label: super::display_text::MIRROR_LABEL,
+    help: super::display_text::MIRROR_HELP,
     y: 1034,
     help_height: 48,
     field_height: 32,
@@ -162,8 +127,8 @@ pub const MIRROR_DISPLAY: SettingRow = SettingRow {
 pub const VIRTUAL_DISPLAY_COUNT: SettingRow = SettingRow {
     tab: 1,
     group: 0,
-    label: evoparseq_host_interop::display_layout::DISPLAY_COUNT_LABEL,
-    help: evoparseq_host_interop::display_layout::DISPLAY_COUNT_HELP,
+    label: super::display_text::DISPLAY_COUNT_LABEL,
+    help: super::display_text::DISPLAY_COUNT_HELP,
     y: 1130,
     help_height: 48,
     field_height: 32,
@@ -180,7 +145,7 @@ pub const VIRTUAL_DISPLAY_RESOLUTIONS: [SettingRow; 4] = [
 const fn virtual_display_resolution(label: &'static str, y: i32) -> SettingRow {
     SettingRow {
         label,
-        help: evoparseq_host_interop::display_layout::RESOLUTION_HELP,
+        help: super::display_text::RESOLUTION_HELP,
         y,
         ..VIRTUAL_DISPLAY_COUNT
     }

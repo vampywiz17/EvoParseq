@@ -6,7 +6,7 @@ use {rcgen as _, rustls as _, tokio_rustls as _};
 
 const APP_TITLE: &str = "EvoParseq";
 mod about;
-mod app_style;
+pub mod app_style;
 mod attempt;
 #[cfg(windows)]
 mod audio_endpoint_windows;
@@ -55,7 +55,10 @@ mod input_windows;
 mod interop_session;
 #[cfg(windows)]
 mod loading_windows;
+pub mod presentation_settings;
 pub mod stream_loading;
+#[cfg(windows)]
+mod video_surface_windows;
 // Exercise the shared Linux/Android Phaze binding in the native Windows test
 // suite too, using isolated fixtures rather than live sessions.
 #[cfg(all(test, windows))]

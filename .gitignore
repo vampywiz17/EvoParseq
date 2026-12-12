@@ -5,6 +5,11 @@ qos-peer.json
 qos-results-*.json
 
 # Build output
+.host-tools/
+*.dpapi
+/*.h264
+/host/*.h264
+host-settings.json
 EvoParseq.exe
 *.exe
 dist/

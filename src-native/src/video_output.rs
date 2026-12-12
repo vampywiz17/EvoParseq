@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 // Allow bounded headroom while Media Foundation initializes its first device.
 pub const MAX_FRAMES: usize = 32;
 pub const MAX_BYTES: usize = 8 * 1024 * 1024;
+pub const MAX_ENCODED_MESSAGE: usize = 1024 * 1024;
 // Replenish after a quiet interval with native decoder progress, never just
 // because wall-clock time passed while a decoder was stalled or idle.
 // Windows counts decoded output; Linux counts successful picture submissions;
@@ -470,7 +471,7 @@ impl Queue {
             parameters,
             timestamp_100ns,
             codec,
-            crate::control::MAX_CHANNEL_MESSAGE,
+            MAX_ENCODED_MESSAGE,
         )
     }
 
@@ -1522,7 +1523,7 @@ mod tests {
     fn phaze_byte_budget_drops_incoming_buffers_and_preserves_input_validation() {
         let mut q = Queue::default();
         q.use_phaze_queue_policy();
-        let packet_bytes = crate::control::MAX_CHANNEL_MESSAGE.min(MAX_BYTES);
+        let packet_bytes = MAX_ENCODED_MESSAGE.min(MAX_BYTES);
         for index in 0..MAX_BYTES / packet_bytes {
             assert!(q.submit_codec(
                 vec![1; packet_bytes],
@@ -1616,12 +1617,7 @@ mod tests {
         assert!(!q.submit(b"private-video", true, false, 0));
         assert_eq!(q.report.frames_queued, 0);
         let mut q = Queue::default();
-        assert!(!q.submit(
-            &vec![0; crate::control::MAX_CHANNEL_MESSAGE + 1],
-            true,
-            false,
-            0
-        ));
+        assert!(!q.submit(&vec![0; MAX_ENCODED_MESSAGE + 1], true, false, 0));
         assert_eq!(q.report.queue_bytes, 0);
         assert!(!serde_json::to_string(&q.report)
             .unwrap()
@@ -1689,7 +1685,7 @@ mod native_limit_tests {
     use super::*;
     #[test]
     fn linux_native_frame_budget_preserves_control_limit_and_total_queue_bound() {
-        let size = crate::control::MAX_CHANNEL_MESSAGE + 1;
+        let size = MAX_ENCODED_MESSAGE + 1;
         let mut legacy = Queue::default();
         assert!(!legacy.submit_codec(
             vec![0; size],

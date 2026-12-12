@@ -498,11 +498,7 @@ impl Desktop {
                         );
                     } else if row.label == f::CONNECTION_ROUTE.label {
                         let mut route = RouteMode::current(&draft.values);
-                        let labels = if phaze {
-                            &s::PHAZE_ROUTES
-                        } else {
-                            &RouteMode::LABELS
-                        };
+                        let labels = &RouteMode::LABELS;
                         egui::ComboBox::from_id_salt(row.label)
                             .width(400.)
                             .selected_text(labels[route as usize])

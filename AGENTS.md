@@ -2,6 +2,17 @@
 
 The user's standing requirement is to keep current and future development standards-compliant and maintainable.
 
+## Direction of `codex/experimental-windows-host`
+
+- This branch is the foundation for EvoParseq's next evolution, not a disposable host experiment or an additional legacy protocol option. Design and name its product client as EvoParseq.
+- The client on this branch is EvoParseq-only: no Parsec/Phaze account login or legacy protocol selector. Its GUI manages host public keys and displays the client's own public key. Preserve the host's explicit permitted-client-key policy.
+- Compatibility with earlier experimental EvoParseq builds is not required. Prefer a coherent, extensible protocol and maintainable shared Rust models over legacy compatibility layers. Protocol, security and platform changes still require the approvals specified below; this direction does not expand automatic-review permissions.
+- Parsec/Phaze support may eventually be retired, but that is a future decision, not authorization to remove it from other branches. Reuse supported media/platform components where useful without bringing legacy connection/authentication runtimes into the new client.
+- The WebRTC-default/lowlat-alternative requirement below applies to the legacy client. It does not require either streaming protocol in this branch's new EvoParseq-only client. Continue to implement ICE/STUN/TURN using documented, standards-compliant behavior.
+- Use one connection flow for LAN, VPN and Internet access, with direct connectivity preferred and Cloudflare TURN fallback. Target 3–4 seconds to the first image; report measurements and remaining limitations rather than promising this timing on every network.
+
+## Shared development requirements
+
 - Use W3C/IETF standards for WebRTC, ICE, STUN and TURN behavior. Preserve native WebIDL validation and the client's connection policy.
 - Use documented, supported Rust and target-platform APIs for platform functionality (currently Windows; Linux/Android when added). Platform APIs are not automatically web standards; describe that distinction accurately. This branch contains the independent EvoParseq native Rust client.
 - Do not introduce production dependencies on private Chromium interfaces, internal browser pages or undocumented switches. The user permits documented vendor diagnostics as an optional extension: keep them disabled by default, clearly label their experimental/vendor status, isolate failures, and retain a standards-based fallback. Never use unstable diagnostic output as a required production contract or a definitive routing proof.

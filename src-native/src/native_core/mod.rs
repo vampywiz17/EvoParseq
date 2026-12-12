@@ -4,6 +4,10 @@ mod account;
 mod controls;
 mod display_timing;
 mod display_windows;
+#[cfg(feature = "experimental-host")]
+mod experimental;
+#[cfg(feature = "experimental-host")]
+mod experimental_log;
 pub(crate) mod host_displays;
 mod host_video;
 mod input;
@@ -39,6 +43,21 @@ pub fn main() {
 
 fn run() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
+    #[cfg(feature = "experimental-host")]
+    if let [command, config, flag, log_path] = args.as_slice() {
+        if command == "--experimental-host" && flag == "--log" {
+            return experimental::run_logged(
+                std::path::Path::new(config),
+                std::path::Path::new(log_path),
+            );
+        }
+    }
+    #[cfg(feature = "experimental-host")]
+    if let [command, config] = args.as_slice() {
+        if command == "--experimental-host" {
+            return experimental::run(std::path::Path::new(config));
+        }
+    }
     if args == ["--version"] {
         println!(
             "EvoParseq {} / native Rust core (LOWLAT/WebRTC)",

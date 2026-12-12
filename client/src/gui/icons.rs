@@ -1,0 +1,130 @@
+//! Small vector icons drawn by Iced, independent of OS icon fonts.
+use iced::{
+    mouse,
+    widget::canvas::{self, Canvas, Frame, Geometry, LineCap, Path, Stroke},
+    Color, Point, Rectangle, Renderer, Theme,
+};
+#[derive(Clone, Copy)]
+pub enum Kind {
+    Computer,
+    Settings,
+    Stats,
+    Identity,
+    Fullscreen,
+    Copy,
+}
+pub struct Icon {
+    kind: Kind,
+    color: Color,
+}
+fn segments(kind: Kind) -> Vec<([f32; 2], [f32; 2])> {
+    match kind {
+        Kind::Computer => vec![
+            ([3., 4.], [21., 4.]),
+            ([21., 4.], [21., 16.]),
+            ([21., 16.], [3., 16.]),
+            ([3., 16.], [3., 4.]),
+            ([12., 16.], [12., 21.]),
+            ([7., 21.], [17., 21.]),
+        ],
+        Kind::Settings => (0..8)
+            .map(|i| {
+                let angle = i as f32 * std::f32::consts::TAU / 8.;
+                (
+                    [12. + 8. * angle.cos(), 12. + 8. * angle.sin()],
+                    [12. + 10. * angle.cos(), 12. + 10. * angle.sin()],
+                )
+            })
+            .collect(),
+        Kind::Stats => vec![
+            ([4., 19.], [4., 13.]),
+            ([9., 19.], [9., 5.]),
+            ([14., 19.], [14., 10.]),
+            ([19., 19.], [19., 2.]),
+        ],
+        Kind::Identity => vec![
+            ([10., 14.], [20., 4.]),
+            ([17., 7.], [20., 10.]),
+            ([19., 5.], [22., 8.]),
+        ],
+        Kind::Copy => vec![
+            ([4., 7.], [17., 7.]),
+            ([17., 7.], [17., 21.]),
+            ([17., 21.], [4., 21.]),
+            ([4., 21.], [4., 7.]),
+            ([8., 3.], [21., 3.]),
+            ([21., 3.], [21., 17.]),
+        ],
+        Kind::Fullscreen => vec![
+            ([3., 9.], [3., 3.]),
+            ([3., 3.], [9., 3.]),
+            ([15., 3.], [21., 3.]),
+            ([21., 3.], [21., 9.]),
+            ([21., 15.], [21., 21.]),
+            ([21., 21.], [15., 21.]),
+            ([9., 21.], [3., 21.]),
+            ([3., 21.], [3., 15.]),
+        ],
+    }
+}
+pub fn icon<'a, M: 'a>(kind: Kind, color: Color) -> iced::Element<'a, M> {
+    Canvas::new(Icon { kind, color })
+        .width(24)
+        .height(24)
+        .into()
+}
+impl<M> canvas::Program<M> for Icon {
+    type State = ();
+    fn draw(
+        &self,
+        _: &(),
+        renderer: &Renderer,
+        _: &Theme,
+        bounds: Rectangle,
+        _: mouse::Cursor,
+    ) -> Vec<Geometry> {
+        let mut frame = Frame::new(renderer, bounds.size());
+        let stroke = Stroke::default()
+            .with_color(self.color)
+            .with_width(1.6)
+            .with_line_cap(LineCap::Round);
+        for (a, b) in segments(self.kind) {
+            frame.stroke(
+                &Path::line(Point::new(a[0], a[1]), Point::new(b[0], b[1])),
+                stroke,
+            );
+        }
+        match self.kind {
+            Kind::Settings => {
+                frame.stroke(&Path::circle(Point::new(12., 12.), 6.5), stroke);
+                frame.stroke(&Path::circle(Point::new(12., 12.), 2.5), stroke);
+            }
+            Kind::Identity => frame.stroke(&Path::circle(Point::new(7., 17.), 5.), stroke),
+            _ => {}
+        }
+        vec![frame.into_geometry()]
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn vector_icons_fit_their_shared_control_bounds() {
+        for kind in [
+            Kind::Computer,
+            Kind::Settings,
+            Kind::Stats,
+            Kind::Identity,
+            Kind::Fullscreen,
+            Kind::Copy,
+        ] {
+            let paths = segments(kind);
+            assert!(!paths.is_empty());
+            for (a, b) in paths {
+                for n in a.into_iter().chain(b) {
+                    assert!(n.is_finite() && (0.0..=24.).contains(&n));
+                }
+            }
+        }
+    }
+}

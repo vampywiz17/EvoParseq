@@ -215,7 +215,7 @@ impl Form {
     }
     pub fn route_labels(&self) -> &'static [&'static str] {
         if self.phaze {
-            &crate::app_style::settings::PHAZE_ROUTES
+            &crate::connection_settings::RouteMode::LABELS
         } else {
             &RouteMode::LABELS
         }

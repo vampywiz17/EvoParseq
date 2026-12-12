@@ -1,0 +1,13 @@
+//! Iced owns every application widget. Native code only adapts Windows media.
+mod app;
+mod icons;
+mod platform;
+mod style;
+pub mod video_window;
+mod view;
+pub use app::run;
+pub fn show_error(message: &str) {
+    platform::fatal(message);
+}
+#[cfg(any(test, feature = "ui-preview"))]
+pub mod preview;

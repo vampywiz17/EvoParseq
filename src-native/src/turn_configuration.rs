@@ -1,6 +1,7 @@
 //! Shared STUN/TURN validation and Cloudflare credential exchange; no storage/UI.
+#[path = "cloudflare_api.rs"]
+mod cloudflare_api;
 use anyhow::{bail, Context, Result};
-use std::time::Duration;
 use webrtc::{
     ice::url::{ProtoType, SchemeType, Url},
     ice_transport::ice_server::RTCIceServer,
@@ -39,36 +40,7 @@ pub(crate) async fn cloudflare_request(
     token: &str,
     ttl: u32,
 ) -> Result<Vec<RTCIceServer>> {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(20))
-        .redirect(reqwest::redirect::Policy::none())
-        .user_agent(concat!("EvoParseq/", env!("CARGO_PKG_VERSION")))
-        .build()?;
-    let mut response = client
-        .post(endpoint)
-        .bearer_auth(token)
-        .header("Content-Type", "application/json")
-        .body(serde_json::to_vec(&serde_json::json!({"ttl":ttl}))?)
-        .send()
-        .await
-        .map_err(|_| anyhow::anyhow!("Cannot reach Cloudflare TURN credential service"))?;
-    if !response.status().is_success() {
-        bail!(
-            "Cloudflare TURN credentials could not be generated (HTTP {})",
-            response.status().as_u16()
-        );
-    }
-    let mut raw = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|_| anyhow::anyhow!("Cannot read Cloudflare response"))?
-    {
-        if raw.len() + chunk.len() > 1048576 {
-            bail!("Cloudflare response exceeds 1 MiB");
-        }
-        raw.extend_from_slice(&chunk);
-    }
+    let raw = cloudflare_api::request(endpoint, token, ttl).await?;
     parse_cloudflare(&raw)
 }
 

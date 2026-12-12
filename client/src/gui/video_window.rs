@@ -1,0 +1,565 @@
+//! UI-thread HWND ownership; video workers only read atomics or post messages.
+fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(Some(0)).collect()
+}
+use crate::{
+    connection_settings::{GpuPreference, PresentationMode},
+    video_output::Snapshot,
+};
+use anyhow::{ensure, Result};
+use std::{
+    ptr::{null, null_mut},
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc, Mutex,
+    },
+};
+use windows_sys::Win32::{
+    Foundation::*,
+    Graphics::Gdi::*,
+    System::{LibraryLoader::*, Threading::GetCurrentThreadId},
+    UI::WindowsAndMessaging::*,
+};
+
+const FULLSCREEN: u32 = WM_APP + 13;
+const READY: u32 = WM_APP + 10;
+const CURSOR_CHANGED: u32 = WM_APP + 12;
+const DESTROY: u32 = WM_APP + 11;
+pub struct Window {
+    pub panel: Arc<evoparseq_host::control::Panel>,
+    pub local: Mutex<String>,
+    pointer_position: Mutex<Option<(i16, i16)>>,
+    thread: u32,
+    handle: AtomicUsize,
+    surface: AtomicUsize,
+    pub closing: AtomicBool,
+    pub display_stream: AtomicUsize,
+    pub video_report: Mutex<Option<Snapshot>>,
+    generation: Mutex<u64>,
+    ready: AtomicBool,
+    fullscreen: AtomicBool,
+    placement: Mutex<WINDOWPLACEMENT>,
+}
+impl Window {
+    pub fn create_native() -> Result<Arc<Self>> {
+        let window = Arc::new(Self {
+            panel: Default::default(),
+            local: Default::default(),
+            pointer_position: Default::default(),
+            thread: unsafe { GetCurrentThreadId() },
+            handle: AtomicUsize::new(0),
+            surface: AtomicUsize::new(0),
+            closing: AtomicBool::new(false),
+            display_stream: AtomicUsize::new(0),
+            video_report: Mutex::new(None),
+            generation: Mutex::new(0),
+            ready: AtomicBool::new(false),
+            fullscreen: AtomicBool::new(false),
+            placement: Mutex::new(unsafe { std::mem::zeroed() }),
+        });
+        unsafe {
+            let class = wide("EvoParseq.Video");
+            RegisterClassW(&WNDCLASSW {
+                lpfnWndProc: Some(proc),
+                hInstance: GetModuleHandleW(null()),
+                hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+                hIcon: crate::branding::icon(),
+                hbrBackground: GetStockObject(BLACK_BRUSH) as HBRUSH,
+                lpszClassName: class.as_ptr(),
+                ..std::mem::zeroed()
+            });
+            let hwnd = CreateWindowExW(
+                0,
+                class.as_ptr(),
+                wide("EvoParseq — Connecting...").as_ptr(),
+                WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+                CW_USEDEFAULT,
+                CW_USEDEFAULT,
+                1280,
+                760,
+                null_mut(),
+                null_mut(),
+                GetModuleHandleW(null()),
+                null(),
+            );
+            ensure!(!hwnd.is_null(), "Cannot create video window");
+            window.handle.store(hwnd as usize, Ordering::Release);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, Arc::into_raw(window.clone()) as isize);
+            let surface_class = wide("EvoParseq.VideoSurface");
+            RegisterClassW(&WNDCLASSW {
+                lpfnWndProc: Some(surface_proc),
+                hInstance: GetModuleHandleW(null()),
+                hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+                lpszClassName: surface_class.as_ptr(),
+                ..std::mem::zeroed()
+            });
+            let surface = CreateWindowExW(
+                0,
+                surface_class.as_ptr(),
+                wide("").as_ptr(),
+                WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS,
+                0,
+                0,
+                1280,
+                720,
+                hwnd,
+                null_mut(),
+                GetModuleHandleW(null()),
+                null(),
+            );
+            if surface.is_null() {
+                DestroyWindow(hwnd);
+                anyhow::bail!("Cannot create video surface");
+            }
+            window.surface.store(surface as usize, Ordering::Release);
+            ShowWindow(hwnd, SW_SHOW);
+            layout(&window);
+        }
+        Ok(window)
+    }
+    pub fn refresh_cursor(&self) {
+        unsafe {
+            PostMessageW(self.handle(), CURSOR_CHANGED, 0, 0);
+        }
+    }
+    unsafe fn select_cursor(&self) {
+        let shape = self
+            .panel
+            .stats
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|s| s.cursor);
+        let id = if self.panel.state().input == 0 {
+            Some(32512)
+        } else {
+            evoparseq_host::cursor::resource(shape)
+        };
+        let cursor = id.map_or(null_mut(), |n| {
+            LoadCursorW(null_mut(), n as usize as *const u16)
+        });
+        SetCursor(cursor);
+    }
+    pub fn handle(&self) -> HWND {
+        self.handle.load(Ordering::Acquire) as HWND
+    }
+    pub fn ensure_video_surface(&self) -> Result<usize> {
+        let surface = self.surface.load(Ordering::Acquire);
+        ensure!(surface != 0, "Video surface is unavailable");
+        Ok(surface)
+    }
+    pub fn begin_video(&self) -> u64 {
+        let mut generation = self.generation.lock().unwrap_or_else(|e| e.into_inner());
+        self.ready.store(false, Ordering::Release);
+        *generation = generation.wrapping_add(1);
+        *generation
+    }
+    pub fn finish_video(&self, generation: u64) {
+        let mut current = self.generation.lock().unwrap_or_else(|e| e.into_inner());
+        if *current == generation {
+            *current = current.wrapping_add(1);
+            self.ready.store(false, Ordering::Release);
+        }
+    }
+    pub fn set_video_ready_for(&self, generation: u64, ready: bool) {
+        let current = self.generation.lock().unwrap_or_else(|e| e.into_inner());
+        if *current == generation && self.ready.swap(ready, Ordering::AcqRel) != ready {
+            unsafe {
+                PostMessageW(self.handle(), READY, usize::from(ready), 0);
+            }
+        }
+    }
+    pub fn presentation_mode(&self) -> PresentationMode {
+        PresentationMode::LowLatency
+    }
+    pub fn video_gpu(&self) -> Option<GpuPreference> {
+        None
+    }
+    pub fn ai_upscale_quality(&self) -> u8 {
+        0
+    }
+    pub fn uses_reference_recovery_queue(&self) -> bool {
+        false
+    }
+    pub fn zero_copy(&self) -> bool {
+        false
+    }
+    pub fn direct_presentation_allowed(&self) -> bool {
+        true
+    }
+    /// Only call after the decoder has released its resources (or without one).
+    pub fn close(&self) {
+        self.panel.release();
+        self.closing.store(true, Ordering::Release);
+        unsafe {
+            if GetCurrentThreadId() == self.thread {
+                DestroyWindow(self.handle());
+            } else {
+                PostMessageW(self.handle(), DESTROY, 0, 0);
+            }
+        }
+    }
+    pub(crate) fn ready(&self) -> bool {
+        self.ready.load(Ordering::Acquire)
+    }
+    pub fn fullscreen(&self) {
+        unsafe {
+            PostMessageW(self.handle(), FULLSCREEN, 0, 0);
+        }
+    }
+    pub fn request_stop(&self) {
+        self.closing.store(true, Ordering::Release);
+    }
+    unsafe fn toggle_fullscreen(&self) {
+        let active = !self.fullscreen.load(Ordering::Acquire);
+        let hwnd = self.handle();
+        if active {
+            let mut placement = self.placement.lock().unwrap_or_else(|e| e.into_inner());
+            placement.length = std::mem::size_of::<WINDOWPLACEMENT>() as u32;
+            if GetWindowPlacement(hwnd, &mut *placement) == 0 {
+                return;
+            }
+            let mut monitor: MONITORINFO = std::mem::zeroed();
+            monitor.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+            if GetMonitorInfoW(
+                MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST),
+                &mut monitor,
+            ) == 0
+            {
+                return;
+            }
+            SetWindowLongPtrW(
+                hwnd,
+                GWL_STYLE,
+                (WS_POPUP | WS_VISIBLE | WS_CLIPCHILDREN) as isize,
+            );
+            let r = monitor.rcMonitor;
+            SetWindowPos(
+                hwnd,
+                HWND_TOP,
+                r.left,
+                r.top,
+                r.right - r.left,
+                r.bottom - r.top,
+                SWP_FRAMECHANGED,
+            );
+        } else {
+            SetWindowLongPtrW(
+                hwnd,
+                GWL_STYLE,
+                (WS_OVERLAPPEDWINDOW | WS_VISIBLE | WS_CLIPCHILDREN) as isize,
+            );
+            SetWindowPlacement(
+                hwnd,
+                &*self.placement.lock().unwrap_or_else(|e| e.into_inner()),
+            );
+            SetWindowPos(
+                hwnd,
+                null_mut(),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED,
+            );
+        }
+        self.fullscreen.store(active, Ordering::Release);
+    }
+}
+unsafe fn layout(window: &Window) {
+    let mut r = std::mem::zeroed();
+    GetClientRect(window.handle(), &mut r);
+    MoveWindow(
+        window.surface.load(Ordering::Acquire) as HWND,
+        0,
+        0,
+        r.right,
+        r.bottom,
+        1,
+    );
+}
+unsafe fn map_pointer_screen(window: &Window, hwnd: HWND, mut p: POINT) -> Option<(u16, u16)> {
+    if ScreenToClient(hwnd, &mut p) == 0 {
+        return None;
+    }
+    if p.x < i16::MIN as i32
+        || p.x > i16::MAX as i32
+        || p.y < i16::MIN as i32
+        || p.y > i16::MAX as i32
+    {
+        return None;
+    }
+    let lp = ((p.y as u16 as usize) << 16) | p.x as u16 as usize;
+    map_pointer(window, hwnd, WM_MOUSEMOVE, lp as isize, false)
+}
+unsafe fn map_pointer(
+    window: &Window,
+    hwnd: HWND,
+    msg: u32,
+    lp: LPARAM,
+    drag: bool,
+) -> Option<(u16, u16)> {
+    let mut p = POINT {
+        x: i32::from(lp as i16),
+        y: i32::from((lp >> 16) as i16),
+    };
+    if msg == WM_MOUSEWHEEL && ScreenToClient(hwnd, &mut p) == 0 {
+        return None;
+    }
+    let mut rect = RECT::default();
+    if GetClientRect(hwnd, &mut rect) == 0 {
+        return None;
+    }
+    let report = window.video_report.lock().unwrap();
+    let snapshot = report.as_ref()?;
+    crate::presentation::absolute_pointer(
+        crate::viewport::Viewport {
+            source: (snapshot.width?, snapshot.height?),
+            client: (rect.right as u32, rect.bottom as u32),
+        },
+        (p.x.try_into().ok()?, p.y.try_into().ok()?),
+        drag,
+    )
+}
+
+unsafe extern "system" fn surface_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if msg == WM_SETCURSOR {
+        return SendMessageW(GetParent(hwnd), msg, wp, lp);
+    }
+    if matches!(
+        msg,
+        WM_MOUSEMOVE
+            | WM_LBUTTONDOWN
+            | WM_LBUTTONUP
+            | WM_RBUTTONDOWN
+            | WM_RBUTTONUP
+            | WM_MBUTTONDOWN
+            | WM_MBUTTONUP
+    ) {
+        return SendMessageW(GetParent(hwnd), msg, wp, lp);
+    }
+    crate::video_surface_windows::proc(hwnd, msg, wp, lp)
+}
+unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let pointer = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Window;
+    if !pointer.is_null() {
+        let window = &*pointer;
+        match msg {
+            WM_SETCURSOR
+                if (lp as u32 & 0xffff) == HTCLIENT
+                    && (wp == hwnd as usize || wp == window.surface.load(Ordering::Acquire)) =>
+            {
+                let mut p = POINT::default();
+                if GetCursorPos(&mut p) != 0 && map_pointer_screen(window, hwnd, p).is_some() {
+                    window.select_cursor();
+                } else {
+                    SetCursor(LoadCursorW(null_mut(), IDC_ARROW));
+                }
+                return 1;
+            }
+            CURSOR_CHANGED => {
+                let mut p = POINT::default();
+                if GetForegroundWindow() == hwnd
+                    && GetCursorPos(&mut p) != 0
+                    && WindowFromPoint(p) == window.surface.load(Ordering::Acquire) as HWND
+                    && map_pointer_screen(window, hwnd, p).is_some()
+                {
+                    window.select_cursor();
+                }
+                return 0;
+            }
+            WM_CLOSE => {
+                window.request_stop();
+                ShowWindow(hwnd, SW_HIDE);
+                return 0;
+            }
+            WM_SIZE | WM_MOVE => layout(window),
+            FULLSCREEN => {
+                window.toggle_fullscreen();
+                return 0;
+            }
+            WM_KEYDOWN if wp == 0x7a => {
+                window.toggle_fullscreen();
+                return 0;
+            }
+            WM_KEYDOWN if wp == 0x1b => {
+                if window.fullscreen.load(Ordering::Acquire) {
+                    window.toggle_fullscreen();
+                } else {
+                    window.request_stop();
+                }
+                return 0;
+            }
+            WM_CAPTURECHANGED => {
+                window.panel.change(|s| s.buttons = 0);
+            }
+            WM_KILLFOCUS | WM_CANCELMODE => {
+                window.panel.release();
+                *window.pointer_position.lock().unwrap() = None;
+            }
+            WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP
+                if wp != 0x7a && wp != 0x1b && window.panel.state().input != 0 =>
+            {
+                let code = ((lp as usize >> 16) & 127) | (((lp as usize >> 24) & 1) << 7);
+                if code != 0 {
+                    window
+                        .panel
+                        .change(|s| s.key(code, matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN)));
+                }
+                return 0;
+            }
+            WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_RBUTTONUP
+            | WM_MBUTTONDOWN | WM_MBUTTONUP | WM_MOUSEWHEEL
+                if window.panel.state().input != 0 && GetForegroundWindow() == hwnd =>
+            {
+                use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+                    GetCapture, ReleaseCapture, SetCapture, SetFocus,
+                };
+                let state = window.panel.state();
+                let absolute = state.input == evoparseq_host::control::ABSOLUTE;
+                let down = matches!(msg, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN);
+                let mut buttons = (wp as u8 & 3) | ((wp as u8 & 16) >> 2);
+                if absolute {
+                    let Some((x, y)) = map_pointer(window, hwnd, msg, lp, state.buttons != 0)
+                    else {
+                        if matches!(msg, WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP) {
+                            window.panel.change(|s| s.buttons &= buttons);
+                            if window.panel.state().buttons == 0 && GetCapture() == hwnd {
+                                ReleaseCapture();
+                            }
+                        }
+                        return 0;
+                    };
+                    // A drag that began in a black bar must not become a click.
+                    if !down {
+                        buttons &= state.buttons;
+                    }
+                    window.panel.change(|s| {
+                        s.x = x;
+                        s.y = y;
+                        if msg != WM_MOUSEWHEEL {
+                            s.buttons = buttons;
+                        }
+                    });
+                }
+                if down {
+                    SetFocus(hwnd);
+                    SetCapture(hwnd);
+                }
+                if msg == WM_MOUSEWHEEL {
+                    window.panel.wheel((wp >> 16) as i16);
+                } else if !absolute {
+                    let point = (lp as i16, (lp >> 16) as i16);
+                    let old = window.pointer_position.lock().unwrap().replace(point);
+                    window.panel.change(|s| {
+                        if let Some((x, y)) = old {
+                            s.x = s.x.wrapping_add_signed(point.0.wrapping_sub(x));
+                            s.y = s.y.wrapping_add_signed(point.1.wrapping_sub(y));
+                        }
+                        s.buttons = buttons;
+                    });
+                }
+                if window.panel.state().buttons == 0 && GetCapture() == hwnd {
+                    ReleaseCapture();
+                }
+                return 0;
+            }
+            READY => {
+                if wp != 0 {
+                    SetWindowTextW(hwnd, wide("EvoParseq").as_ptr());
+                }
+                return 0;
+            }
+            DESTROY => {
+                DestroyWindow(hwnd);
+                return 0;
+            }
+            WM_NCDESTROY => {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                window.handle.store(0, Ordering::Release);
+                window.surface.store(0, Ordering::Release);
+                drop(Arc::from_raw(pointer));
+            }
+            _ => {}
+        }
+    }
+    DefWindowProcW(hwnd, msg, wp, lp)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn native_video_surface_generation_fullscreen_and_close_keep_ui_ownership() {
+        unsafe {
+            let window = Window::create_native().unwrap();
+            let hwnd = window.handle();
+            assert!(!hwnd.is_null());
+            assert!(window.ensure_video_surface().unwrap() != 0);
+            let surface = window.ensure_video_surface().unwrap() as HWND;
+            assert_eq!(SendMessageW(surface, WM_ERASEBKGND, 0, 0), 1);
+            InvalidateRect(surface, null(), 0);
+            UpdateWindow(surface);
+            assert_eq!(GetUpdateRect(surface, null_mut(), 0), 0);
+            assert_eq!(window.presentation_mode(), PresentationMode::LowLatency);
+            assert!(window.video_gpu().is_none());
+            assert_eq!(window.ai_upscale_quality(), 0);
+            assert!(!window.zero_copy());
+            assert!(window.direct_presentation_allowed());
+            assert!(!window.uses_reference_recovery_queue());
+            assert!(map_pointer(&window, hwnd, WM_MOUSEMOVE, 0, false).is_none());
+            *window.video_report.lock().unwrap() = Some(Snapshot {
+                width: Some(1920),
+                height: Some(1080),
+                ..Default::default()
+            });
+            assert_eq!(
+                map_pointer(&window, hwnd, WM_MOUSEMOVE, 0, true),
+                Some((1, 1))
+            );
+            let saved_cursor = GetCursor();
+            window
+                .panel
+                .change(|s| s.input = evoparseq_host::control::ABSOLUTE);
+            for shape in [Some(0), Some(8), Some(9), None] {
+                *window.panel.stats.lock().unwrap() = Some(evoparseq_host::control::Stats {
+                    cursor: shape,
+                    ..Default::default()
+                });
+                window.select_cursor();
+                let expected = evoparseq_host::cursor::resource(shape).map_or(null_mut(), |n| {
+                    LoadCursorW(null_mut(), n as usize as *const u16)
+                });
+                assert_eq!(GetCursor(), expected);
+            }
+            window.panel.change(|s| s.input = 0);
+            window.select_cursor();
+            assert_eq!(GetCursor(), LoadCursorW(null_mut(), IDC_ARROW));
+            SetCursor(saved_cursor);
+            window.panel.change(|s| s.input = 2);
+            SendMessageW(hwnd, WM_KEYDOWN, 65, 30 << 16);
+            assert!(window.panel.state().pressed(30));
+            SendMessageW(hwnd, WM_KILLFOCUS, 0, 0);
+            assert!(!window.panel.state().pressed(30));
+            window.panel.change(|s| s.input = 0);
+            let generation = window.begin_video();
+            window.set_video_ready_for(generation, true);
+            assert!(window.ready());
+            window.finish_video(generation);
+            window.set_video_ready_for(generation, true);
+            assert!(!window.ready());
+            SendMessageW(hwnd, WM_KEYDOWN, 0x7a, 0);
+            assert!(window.fullscreen.load(Ordering::Acquire));
+            SendMessageW(hwnd, WM_KEYDOWN, 0x1b, 0);
+            assert!(!window.fullscreen.load(Ordering::Acquire));
+            SendMessageW(hwnd, WM_SIZE, 0, 0);
+            SendMessageW(hwnd, WM_MOVE, 0, 0);
+            SendMessageW(hwnd, WM_CLOSE, 0, 0);
+            assert!(window.closing.load(Ordering::Acquire));
+            assert_ne!(IsWindow(hwnd), 0, "closing must retain the decoder surface");
+            window.close();
+            assert_eq!(IsWindow(hwnd), 0);
+            assert!(window.ensure_video_surface().is_err());
+        }
+    }
+}

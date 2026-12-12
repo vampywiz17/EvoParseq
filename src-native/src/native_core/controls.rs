@@ -1,7 +1,10 @@
 //! Shared Win32 primitives for the native picker and session panel.
-use std::ptr::null;
+use std::ptr::{null, null_mut};
 use windows_sys::Win32::{
-    Foundation::*, Graphics::Gdi::*, System::LibraryLoader::*, UI::WindowsAndMessaging::*,
+    Foundation::*,
+    Graphics::Gdi::*,
+    System::LibraryLoader::*,
+    UI::{Controls::*, WindowsAndMessaging::*},
 };
 
 pub(super) const BG: u32 = crate::branding::BACKGROUND;
@@ -65,4 +68,54 @@ pub(super) unsafe fn create(
     );
     SendMessageW(hwnd, WM_SETFONT, font as usize, 0);
     hwnd
+}
+pub(crate) unsafe fn draw_button(lp: LPARAM) -> bool {
+    if lp == 0 {
+        return false;
+    }
+    let item = &*(lp as *const DRAWITEMSTRUCT);
+    if item.CtlType != ODT_BUTTON {
+        return false;
+    }
+    let selected = item.itemState & ODS_SELECTED != 0;
+    let disabled = item.itemState & ODS_DISABLED != 0;
+    let bg = CreateSolidBrush(if selected { 0x00674c32 } else { FIELD });
+    FillRect(item.hDC, &item.rcItem, bg);
+    DeleteObject(bg);
+    let edge = CreateSolidBrush(0x00e7bd63);
+    FrameRect(item.hDC, &item.rcItem, edge);
+    DeleteObject(edge);
+    SetBkMode(item.hDC, TRANSPARENT as i32);
+    SetTextColor(item.hDC, if disabled { 0x00888888 } else { FG });
+    let mut r = item.rcItem;
+    if item.CtlID == crate::app_style::session::OPEN_COMMAND as u32 {
+        DrawIconEx(
+            item.hDC,
+            r.left + (r.right - r.left - 32) / 2,
+            r.top + (r.bottom - r.top - 32) / 2,
+            crate::branding::icon(),
+            32,
+            32,
+            0,
+            null_mut(),
+            DI_NORMAL,
+        );
+    } else {
+        let mut label = wide(&text(item.hwndItem, 4096));
+        DrawTextW(
+            item.hDC,
+            label.as_mut_ptr(),
+            -1,
+            &mut r,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+        );
+    }
+    if item.itemState & ODS_FOCUS != 0 {
+        r.left += 3;
+        r.top += 3;
+        r.right -= 3;
+        r.bottom -= 3;
+        DrawFocusRect(item.hDC, &r);
+    }
+    true
 }

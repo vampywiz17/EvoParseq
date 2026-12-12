@@ -91,6 +91,9 @@ pub struct Window {
 }
 
 impl Window {
+    pub fn uses_reference_recovery_queue(&self) -> bool {
+        self.session.phaze.load(Ordering::Acquire)
+    }
     unsafe fn route_shortcut(&self, message: &MSG) -> bool {
         use crate::input::{Shortcut, ShortcutRoute};
         let Some(key) =
@@ -1818,24 +1821,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
     DefWindowProcW(hwnd, message, wp, lp)
 }
 
-// DXGI owns video pixels; do not repaint the child with GDI/static-control text.
-unsafe extern "system" fn video_surface_proc(
-    hwnd: HWND,
-    message: u32,
-    wp: WPARAM,
-    lp: LPARAM,
-) -> LRESULT {
-    match message {
-        WM_ERASEBKGND => 1,
-        WM_PAINT => {
-            let mut paint: PAINTSTRUCT = std::mem::zeroed();
-            BeginPaint(hwnd, &mut paint);
-            EndPaint(hwnd, &paint);
-            0
-        }
-        _ => DefWindowProcW(hwnd, message, wp, lp),
-    }
-}
+use crate::video_surface_windows::proc as video_surface_proc;
 
 #[cfg(test)]
 mod tests {
