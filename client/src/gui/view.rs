@@ -14,7 +14,7 @@ use iced::{
 fn title(value: impl Into<String>, size: impl Into<iced::Pixels>) -> iced::widget::Text<'static> {
     text(value.into()).size(size).font(Font {
         weight: iced::font::Weight::Semibold,
-        ..Font::with_name("Segoe UI Variable Text")
+        ..Font::with_name(crate::desktop::FONT_FAMILY)
     })
 }
 fn action<'a>(

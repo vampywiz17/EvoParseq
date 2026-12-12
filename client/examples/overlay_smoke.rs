@@ -227,6 +227,7 @@ mod windows_test {
             Smoke::update,
             Smoke::view,
         )
+        .default_font(iced::Font::with_name(desktop::FONT_FAMILY))
         .title(|_: &Smoke, _| String::from("EvoParseq isolated overlay test"))
         .subscription(|s: &Smoke| {
             Subscription::batch([

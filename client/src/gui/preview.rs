@@ -108,7 +108,7 @@ pub fn run(directory: &Path) -> anyhow::Result<()> {
         background_color: iced::Color::TRANSPARENT,
         text_color: Palette::new(p.app.book.appearance).fg,
     })
-    .default_font(iced::Font::with_name("Segoe UI Variable Text"))
+    .default_font(iced::Font::with_name(crate::desktop::FONT_FAMILY))
     .antialiasing(true)
     .run()?;
     Ok(())

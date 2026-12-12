@@ -5,6 +5,7 @@ use crate::{
 };
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
+pub const FONT_FAMILY: &str = "Segoe UI";
 pub const WIDTH: f32 = 1240.0;
 pub const HEIGHT: f32 = 520.0;
 pub const SIDEBAR: f32 = 240.0;
