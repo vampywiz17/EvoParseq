@@ -153,9 +153,10 @@ async fn exercise_carrier(directory: &Path, attempt: Attempt) -> Result<()> {
         alloc_close_notify: None,
     })
     .await?;
-    let cert = rustls::pki_types::CertificateDer::from(std::fs::read(directory.join("cert.der"))?);
+    let cert =
+        rustls::pki_types::CertificateDer::from(tokio::fs::read(directory.join("cert.der")).await?);
     let key = rustls::pki_types::PrivateKeyDer::Pkcs8(rustls::pki_types::PrivatePkcs8KeyDer::from(
-        std::fs::read(directory.join("key.der"))?,
+        tokio::fs::read(directory.join("key.der")).await?,
     ));
     let tls = Arc::new(
         rustls::ServerConfig::builder()
