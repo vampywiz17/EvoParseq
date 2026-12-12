@@ -5,15 +5,14 @@ use crate::{
 };
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
-pub const WIDTH: f32 = 1120.0;
-pub const HEIGHT: f32 = 740.0;
-pub const SIDEBAR: f32 = 220.0;
+pub const WIDTH: f32 = 1240.0;
+pub const HEIGHT: f32 = 520.0;
+pub const SIDEBAR: f32 = 240.0;
 pub const BODY: f32 = 15.0;
 pub const HEADING: f32 = 34.0;
-pub const RADIUS: f32 = 20.0;
-pub const OVERLAY_WIDTH: f32 = 640.0;
-pub const OVERLAY_COLLAPSED: f32 = 82.0;
-pub const OVERLAY_EXPANDED: f32 = 430.0;
+pub const OVERLAY_WIDTH: f32 = 700.0;
+pub const OVERLAY_COLLAPSED: f32 = 66.0;
+pub const OVERLAY_EXPANDED: f32 = 370.0;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Appearance {
@@ -40,12 +39,12 @@ pub enum Page {
     Diagnostics,
     Identity,
     Add,
+    Details,
 }
-pub const NAVIGATION: [(Page, &str, &str); 4] = [
-    (Page::Hosts, "▣", "Computers"),
-    (Page::Settings, "⚙", "Settings"),
-    (Page::Diagnostics, "⌁", "Diagnostics"),
-    (Page::Identity, "◇", "My identity"),
+pub const NAVIGATION: [(Page, &str); 3] = [
+    (Page::Hosts, "Hosts"),
+    (Page::Settings, "Settings"),
+    (Page::Diagnostics, "Diagnostics"),
 ];
 pub const INPUTS: [&str; 4] = [
     "Off",
@@ -143,6 +142,20 @@ impl Editor {
         Ok(next)
     }
 }
+pub fn compact_key(key: &str) -> String {
+    if key.chars().count() <= 13 {
+        return key.into();
+    }
+    let end: String = key
+        .chars()
+        .rev()
+        .take(5)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    format!("{}…{end}", key.chars().take(5).collect::<String>())
+}
 pub fn short_key(key: &str) -> String {
     if key.len() <= 26 {
         return key.into();
@@ -168,7 +181,7 @@ pub fn renderer_default(has_override: bool) -> Option<&'static str> {
 }
 pub fn overlay_size(expanded: bool) -> (f32, f32) {
     (
-        OVERLAY_WIDTH,
+        if expanded { 420. } else { OVERLAY_WIDTH },
         if expanded {
             OVERLAY_EXPANDED
         } else {
@@ -191,13 +204,11 @@ mod tests {
             );
             assert!(!t.to_string().is_empty());
         }
-        assert_eq!(overlay_size(false), (640., 82.));
-        assert_eq!(overlay_size(true), (640., 430.));
+        assert_eq!(overlay_size(false), (700., 66.));
+        assert_eq!(overlay_size(true), (420., 370.));
         assert_eq!(short_key("N/A"), "N/A");
         assert!(short_key(&"a".repeat(64)).contains('…'));
-        assert!(NAVIGATION
-            .iter()
-            .all(|(_, a, b)| !a.is_empty() && !b.is_empty()));
+        assert!(NAVIGATION.iter().all(|(_, label)| !label.is_empty()));
     }
     #[test]
     fn edits_validate_and_do_not_mutate_saved_settings_on_failure() {

@@ -1,11 +1,6 @@
 //! Isolated GUI preview. No real profiles, secrets, network or video capture.
-use super::{
-    app::{App, Message},
-    platform,
-    style::Palette,
-    video_window::Window,
-    view,
-};
+pub use super::app::{App, Message};
+use super::{platform, style::Palette, video_window::Window, view};
 use crate::{
     desktop::{Appearance, Page},
     model::{Book, Host},
@@ -41,6 +36,34 @@ fn sample(directory: PathBuf, main: window::Id) -> App {
     app.edit.selected = Some(0);
     app
 }
+pub fn prepare_runtime() {
+    platform::configure_renderer();
+}
+pub fn desktop_view(app: &App, id: window::Id) -> iced::Element<'_, Message> {
+    view::view(app, id)
+}
+pub fn subscription(app: &App) -> Subscription<Message> {
+    app.subscription()
+}
+pub fn empty_smoke_app(directory: PathBuf, id: window::Id) -> App {
+    sample(directory, id)
+}
+pub fn smoke_app(
+    directory: PathBuf,
+    id: window::Id,
+) -> (App, std::sync::Arc<Window>, Task<Message>) {
+    let mut app = sample(directory, id);
+    let window = Window::create_native().expect("isolated video window");
+    *window.panel.stats.lock().unwrap() = Some(evoparseq_host::control::Stats {
+        permissions: [true; 3],
+        ..Default::default()
+    });
+    let fixture = platform::Session::fixture(window.clone());
+    let task = app.update(Message::Started(std::sync::Arc::new(
+        std::sync::Mutex::new(Some(Ok(fixture))),
+    )));
+    (app, window, task)
+}
 pub fn run(directory: &Path) -> anyhow::Result<()> {
     platform::configure_renderer();
     std::fs::create_dir_all(directory)?;
@@ -48,7 +71,7 @@ pub fn run(directory: &Path) -> anyhow::Result<()> {
     iced::daemon(
         move || {
             let (id, open) = window::open(window::Settings {
-                size: iced::Size::new(1120., 740.),
+                size: iced::Size::new(crate::desktop::WIDTH, crate::desktop::HEIGHT),
                 decorations: false,
                 transparent: true,
                 exit_on_close_request: false,
@@ -92,7 +115,11 @@ pub fn run(directory: &Path) -> anyhow::Result<()> {
 }
 impl Preview {
     fn view(&self, id: window::Id) -> iced::Element<'_, Event> {
-        view::view(&self.app, id).map(Event::Ui)
+        if self.app.overlay == Some(id) {
+            view::overlay_preview(&self.app).map(Event::Ui)
+        } else {
+            view::view(&self.app, id).map(Event::Ui)
+        }
     }
 
     fn update(&mut self, event: Event) -> Task<Event> {
@@ -150,7 +177,10 @@ impl Preview {
                         self.app.active = Some(platform::Session::fixture(window));
                         self.app.expanded = true;
                         self.app.book.appearance = Appearance::Dark;
-                        let (w, h) = crate::desktop::overlay_size(true);
+                        let (w, h) = (
+                            crate::desktop::OVERLAY_WIDTH,
+                            crate::desktop::OVERLAY_COLLAPSED + crate::desktop::OVERLAY_EXPANDED,
+                        );
                         let (id, open) = window::open(window::Settings {
                             size: iced::Size::new(w, h),
                             decorations: false,
@@ -261,6 +291,7 @@ mod tests {
                 Page::Identity,
                 Page::Diagnostics,
                 Page::Add,
+                Page::Details,
             ] {
                 app.edit.page = page;
                 let _ = view::view(&app, app.main);

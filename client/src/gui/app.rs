@@ -16,6 +16,7 @@ pub struct App {
     path: PathBuf,
     pub main: window::Id,
     pub overlay: Option<window::Id>,
+    pub flyout: Option<window::Id>,
     pub expanded: bool,
     pub stats: bool,
     pub active: Option<platform::Session>,
@@ -24,7 +25,9 @@ pub struct App {
     starting: bool,
     peer: Option<String>,
     overlay_handle: Option<usize>,
+    flyout_handle: Option<usize>,
     last_anchor: Option<platform::Anchor>,
+    bar_offset: (i32, i32),
 }
 #[derive(Clone)]
 pub enum Message {
@@ -32,6 +35,8 @@ pub enum Message {
     Opened(window::Id),
     Close(window::Id),
     Tick,
+    Moved(window::Id),
+    BarMoved(platform::Anchor),
     Drag(window::Id),
     Minimize,
     Maximize,
@@ -66,7 +71,8 @@ pub enum Message {
     Height(String),
     Fps(String),
     Bitrate(String),
-    OverlayHandle(usize),
+    OverlayHandle(window::Id, usize),
+    Manage(usize),
 }
 impl std::fmt::Debug for Message {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -109,7 +115,7 @@ pub fn run() -> Result<()> {
     let boot = move || {
         let (main, open) = window::open(window::Settings {
             size: iced::Size::new(desktop::WIDTH, desktop::HEIGHT),
-            min_size: Some(iced::Size::new(920., 640.)),
+            min_size: Some(iced::Size::new(1000., 460.)),
             decorations: false,
             transparent: true,
             exit_on_close_request: false,
@@ -123,6 +129,7 @@ pub fn run() -> Result<()> {
             path: path.clone(),
             main,
             overlay: None,
+            flyout: None,
             expanded: false,
             stats: false,
             active: None,
@@ -131,7 +138,9 @@ pub fn run() -> Result<()> {
             starting: false,
             peer: None,
             overlay_handle: None,
+            flyout_handle: None,
             last_anchor: None,
+            bar_offset: (0, 0),
         };
         (app, open.map(Message::Opened))
     };
@@ -166,6 +175,7 @@ impl App {
             path: directory.join("isolated-hosts.json"),
             main,
             overlay: None,
+            flyout: None,
             expanded: false,
             stats: false,
             active: None,
@@ -174,7 +184,9 @@ impl App {
             starting: false,
             peer: None,
             overlay_handle: None,
+            flyout_handle: None,
             last_anchor: None,
+            bar_offset: (0, 0),
         }
     }
     pub fn busy(&self) -> bool {
@@ -199,7 +211,7 @@ impl App {
     }
     fn native_material(&self, id: window::Id) -> Task<Message> {
         let dark = self.book.appearance == Appearance::Dark;
-        let overlay = self.overlay == Some(id);
+        let overlay = self.overlay == Some(id) || self.flyout == Some(id);
         window::run(id, move |w| {
             if let Ok(handle) = w.window_handle() {
                 platform::material(handle.as_raw(), dark, overlay);
@@ -209,10 +221,26 @@ impl App {
     }
     fn resize_overlay(&mut self) -> Task<Message> {
         self.last_anchor = None;
-        self.overlay.map_or_else(Task::none, |id| {
-            let (w, h) = desktop::overlay_size(self.expanded || self.stats);
-            window::resize(id, iced::Size::new(w, h))
-        })
+        if self.expanded || self.stats {
+            if self.flyout.is_none() {
+                let (w, h) = desktop::overlay_size(true);
+                let (id, open) = window::open(window::Settings {
+                    size: iced::Size::new(w, h),
+                    decorations: false,
+                    transparent: true,
+                    resizable: false,
+                    visible: false,
+                    exit_on_close_request: false,
+                    ..Default::default()
+                });
+                self.flyout = Some(id);
+                return open.map(Message::Opened);
+            }
+        } else if let Some(id) = self.flyout.take() {
+            self.flyout_handle = None;
+            return window::close(id);
+        }
+        Task::none()
     }
     fn disconnect(&mut self) {
         if let Some(s) = &self.active {
@@ -261,14 +289,21 @@ impl App {
                 self.active = None;
                 self.peer = None;
                 self.last_anchor = None;
+                self.bar_offset = (0, 0);
                 self.overlay_handle = None;
+                self.flyout_handle = None;
                 if let Err(e) = result {
                     self.error(e)
                 }
                 if self.quitting {
                     return iced::exit();
                 }
-                return self.overlay.take().map_or_else(Task::none, window::close);
+                return Task::batch(
+                    [self.overlay.take(), self.flyout.take()]
+                        .into_iter()
+                        .flatten()
+                        .map(window::close),
+                );
             }
         }
         let Some(active) = &self.active else {
@@ -282,17 +317,35 @@ impl App {
         };
         if let Some(anchor) = platform::anchor(
             &active.window,
-            self.expanded || self.stats,
+            false,
             self.overlay_handle,
+            self.flyout_handle,
         ) {
             if self.last_anchor != Some(anchor) {
                 self.last_anchor = Some(anchor);
-                return window::run(id, move |w| {
+                let anchor = platform::Anchor {
+                    x: anchor.x + self.bar_offset.0,
+                    y: anchor.y + self.bar_offset.1,
+                    ..anchor
+                };
+                let mut tasks = vec![window::run(id, move |w| {
                     if let Ok(h) = w.window_handle() {
                         platform::position(h.as_raw(), anchor);
                     }
                 })
-                .map(|_| Message::Ignore);
+                .map(|_| Message::Ignore)];
+                if let Some(flyout) = self.flyout {
+                    let panel = platform::flyout_anchor(anchor);
+                    tasks.push(
+                        window::run(flyout, move |w| {
+                            if let Ok(h) = w.window_handle() {
+                                platform::position(h.as_raw(), panel);
+                            }
+                        })
+                        .map(|_| Message::Ignore),
+                    );
+                }
+                return Task::batch(tasks);
             }
         }
         Task::none()
@@ -302,7 +355,7 @@ impl App {
             Message::Ignore => {}
             Message::Opened(id) => {
                 let material = self.native_material(id);
-                if self.overlay == Some(id) {
+                if self.overlay == Some(id) || self.flyout == Some(id) {
                     return Task::batch([
                         material,
                         window::run(id, |w| {
@@ -313,18 +366,24 @@ impl App {
                                 _ => None,
                             })
                         })
-                        .map(|h| Message::OverlayHandle(h.unwrap_or(0))),
+                        .map(move |h| Message::OverlayHandle(id, h.unwrap_or(0))),
                     ]);
                 }
                 return material;
             }
-            Message::OverlayHandle(handle) => {
-                self.overlay_handle = Some(handle);
+            Message::OverlayHandle(id, handle) => {
+                if self.flyout == Some(id) {
+                    self.flyout_handle = Some(handle);
+                } else if self.overlay == Some(id) {
+                    self.overlay_handle = Some(handle);
+                } else {
+                    return Task::none();
+                }
                 self.last_anchor = None;
                 return self.tick();
             }
             Message::Close(id) => {
-                if self.overlay == Some(id) {
+                if self.overlay == Some(id) || self.flyout == Some(id) {
                     self.expanded = false;
                     self.stats = false;
                     return self.resize_overlay();
@@ -333,6 +392,29 @@ impl App {
                 self.disconnect();
                 if !self.busy() {
                     return iced::exit();
+                }
+            }
+            Message::Moved(id) if self.overlay == Some(id) => {
+                return window::run(id, |w| {
+                    w.window_handle()
+                        .ok()
+                        .and_then(|h| platform::bounds(h.as_raw()))
+                })
+                .map(|a| a.map_or(Message::Ignore, Message::BarMoved));
+            }
+            Message::Moved(_) => {}
+            Message::BarMoved(anchor) => {
+                if let Some(base) = self.last_anchor {
+                    self.bar_offset = (anchor.x - base.x, anchor.y - base.y);
+                }
+                if let Some(id) = self.flyout {
+                    let panel = platform::flyout_anchor(anchor);
+                    return window::run(id, move |w| {
+                        if let Ok(h) = w.window_handle() {
+                            platform::position(h.as_raw(), panel);
+                        }
+                    })
+                    .map(|_| Message::Ignore);
                 }
             }
             Message::Tick => return self.tick(),
@@ -367,7 +449,10 @@ impl App {
                         .remove(&self.book)
                         .and_then(|next| self.persist(next))
                     {
-                        Ok(()) => self.edit.selected = None,
+                        Ok(()) => {
+                            self.edit.selected = None;
+                            self.edit.page = Page::Hosts;
+                        }
                         Err(e) => self.error(e),
                     }
                 }
@@ -396,7 +481,19 @@ impl App {
                     if let Some(id) = self.overlay {
                         tasks.push(self.native_material(id))
                     }
+                    if let Some(id) = self.flyout {
+                        tasks.push(self.native_material(id))
+                    }
                     return Task::batch(tasks);
+                }
+            }
+            Message::Manage(index) => {
+                if self.book.hosts.get(index).is_some() {
+                    self.edit.selected = Some(index);
+                    self.edit.page = Page::Details;
+                    self.edit.error = None;
+                } else {
+                    self.error("Computer is no longer available");
                 }
             }
             Message::CopyKey => return iced::clipboard::write(self.public.clone()),
@@ -570,11 +667,15 @@ impl App {
         }
         Task::none()
     }
-    fn subscription(&self) -> Subscription<Message> {
+    pub(super) fn subscription(&self) -> Subscription<Message> {
         let windows = window::close_requests().map(Message::Close);
         if self.busy() || self.quitting {
             Subscription::batch([
                 windows,
+                window::events().filter_map(|(id, event)| match event {
+                    window::Event::Moved(_) => Some(Message::Moved(id)),
+                    _ => None,
+                }),
                 iced::time::every(Duration::from_millis(100)).map(|_| Message::Tick),
             ])
         } else {
@@ -654,6 +755,8 @@ mod tests {
         let result = Arc::new(std::sync::Mutex::new(Some(Ok(session))));
         let _ = app.update(Message::Started(result));
         assert!(app.busy());
+        let _ = app.update(Message::OverlayHandle(window::Id::unique(), 999));
+        assert_ne!(app.overlay_handle, Some(999));
         app.peer = Some("fixture".into());
         assert!(app.is_active_host("fixture"));
         assert!(!app.is_active_host("other"));
@@ -679,13 +782,31 @@ mod tests {
         let _ = app.update(Message::Display("Virtual 720p".into()));
         assert_eq!(handle.panel.state().display, 1);
         let _ = app.update(Message::Display("bad".into()));
+        let bar = platform::Anchor {
+            x: 100,
+            y: 100,
+            width: 700,
+            height: 66,
+            visible: true,
+        };
+        app.last_anchor = Some(bar);
+        let _ = app.update(Message::BarMoved(platform::Anchor {
+            x: 125,
+            y: 110,
+            ..bar
+        }));
+        assert_eq!(app.bar_offset, (25, 10));
         let overlay = app.overlay.unwrap();
+        let flyout = window::Id::unique();
+        app.flyout = Some(flyout);
         for theme in Appearance::ALL {
             app.book.appearance = theme;
             for stats in [false, true] {
                 app.expanded = !stats;
                 app.stats = stats;
                 let _ = super::super::view::view(&app, overlay);
+                let _ = super::super::view::view(&app, flyout);
+                let _ = super::super::view::overlay_preview(&app);
             }
             app.edit.page = Page::Diagnostics;
             let _ = super::super::view::view(&app, app.main);
@@ -695,7 +816,7 @@ mod tests {
         assert_eq!(before, app.edit.video.fps);
         for m in [
             Message::Opened(overlay),
-            Message::OverlayHandle(0),
+            Message::OverlayHandle(overlay, 0),
             Message::Expand,
             Message::Stats,
             Message::Fullscreen,

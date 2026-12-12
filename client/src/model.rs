@@ -12,7 +12,7 @@ pub const MAX_HOSTS: usize = 64;
 const MAX_FILE: usize = 64 * 1024;
 pub const TITLE: &str = "EvoParseq";
 pub const HOST_LABEL: &str = "Host public key";
-pub const OWN_LABEL: &str = "My client key";
+pub const OWN_LABEL: &str = "Your client public key";
 pub const ACTIONS: [&str; 4] = ["Add host", "Remove", "Copy client key", "Connect"];
 pub const SUBTITLE: &str = "Your computers, your connection";
 #[derive(Default)]

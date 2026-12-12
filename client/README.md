@@ -162,12 +162,12 @@ isolated regression tests exercise authenticated UDP/TCP/TLS relay traffic.
 ## Light, dark and glass
 
 Choose Light or Dark in Settings → Appearance or use the theme button in the
-title bar. Both themes use the same Rust geometry, text sizes and controls.
+title bar. Theme definitions, text sizes and controls live in shared Rust.\nThe light host view follows the full-width cards of the selected light concept,\nand the dark view includes its selected-host detail card.
 The saved choice lives in the public host book and contains no credentials.
 There is no account login. Existing host keys, client identity and encrypted
 Cloudflare configuration remain in their current files.
 
-The borderless Iced bar expands into session controls or statistics. It follows
+The borderless Iced toolbar opens a separate, narrower Iced window for session\ncontrols or statistics. The panel follows the toolbar while dragging. The\nspace outside these two small windows remains available to the video. It follows
 the video window, hides when the video is minimized or another app is active,
 and is draggable by its left status area. Input controls remain gated by the
 host's explicit permissions. Desired and actual host states can differ.
@@ -197,3 +197,11 @@ publicly documented WGPU_BACKEND override is respected. This is a requested
 UI backend, not proof of hardware rendering. The native video path remains
 D3D11/MF. The isolated preview completed with the default DX12 path, and
 separately with explicit OpenGL and software-renderer overrides.
+The opt-in overlay lifecycle fixture opens a blank native video window and
+exercises the actual Iced toolbar and panel windows without connecting to a
+host. It checks edge alignment after dragging, panel switching, theme changes
+and teardown. It writes PASS.txt only after all steps succeed.
+
+```powershell
+cargo run --locked --manifest-path client/Cargo.toml --features ui-preview --example overlay_smoke -- .host-tools/iced-overlay-smoke
+```

@@ -65,7 +65,12 @@ pub struct Anchor {
     pub height: i32,
     pub visible: bool,
 }
-pub fn anchor(window: &Window, expanded: bool, overlay: Option<usize>) -> Option<Anchor> {
+pub fn anchor(
+    window: &Window,
+    expanded: bool,
+    overlay: Option<usize>,
+    flyout: Option<usize>,
+) -> Option<Anchor> {
     unsafe {
         let hwnd = window.handle();
         if hwnd.is_null() || IsWindow(hwnd) == 0 {
@@ -91,7 +96,40 @@ pub fn anchor(window: &Window, expanded: bool, overlay: Option<usize>) -> Option
             height: h,
             visible: IsWindowVisible(hwnd) != 0
                 && IsIconic(hwnd) == 0
-                && (foreground == hwnd as usize || overlay == Some(foreground)),
+                && (foreground == hwnd as usize
+                    || overlay == Some(foreground)
+                    || flyout == Some(foreground)),
+        })
+    }
+}
+pub fn flyout_anchor(bar: Anchor) -> Anchor {
+    let scale = bar.width as f32 / crate::desktop::OVERLAY_WIDTH;
+    let (w, h) = crate::desktop::overlay_size(true);
+    let width = (w * scale).round() as i32;
+    Anchor {
+        x: bar.x + bar.width - width,
+        y: bar.y + (60. * scale).round() as i32,
+        width,
+        height: (h * scale).round() as i32,
+        visible: bar.visible,
+    }
+}
+pub fn bounds(raw: RawWindowHandle) -> Option<Anchor> {
+    let RawWindowHandle::Win32(raw) = raw else {
+        return None;
+    };
+    unsafe {
+        let hwnd = raw.hwnd.get() as HWND;
+        let mut r = RECT::default();
+        if GetWindowRect(hwnd, &mut r) == 0 {
+            return None;
+        }
+        Some(Anchor {
+            x: r.left,
+            y: r.top,
+            width: r.right - r.left,
+            height: r.bottom - r.top,
+            visible: IsWindowVisible(hwnd) != 0,
         })
     }
 }
@@ -215,6 +253,28 @@ impl Drop for Session {
         self.window.request_stop();
         if let Some(owner) = self.owner.take() {
             let _ = owner.join();
+        }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn flyout_tracks_toolbar_edge_at_physical_dpi_and_preserves_visibility() {
+        for scale in [1., 1.5, 2.] {
+            let bar = Anchor {
+                x: 120,
+                y: 80,
+                width: (crate::desktop::OVERLAY_WIDTH * scale) as i32,
+                height: (crate::desktop::OVERLAY_COLLAPSED * scale) as i32,
+                visible: false,
+            };
+            let panel = flyout_anchor(bar);
+            assert_eq!(panel.x + panel.width, bar.x + bar.width);
+            assert_eq!(panel.y, bar.y + (60. * scale) as i32);
+            assert_eq!(panel.width, (420. * scale) as i32);
+            assert!(!panel.visible);
+            assert!(panel.height > bar.height);
         }
     }
 }

@@ -11,6 +11,7 @@ pub enum Kind {
     Stats,
     Identity,
     Fullscreen,
+    Copy,
 }
 pub struct Icon {
     kind: Kind,
@@ -45,6 +46,14 @@ fn segments(kind: Kind) -> Vec<([f32; 2], [f32; 2])> {
             ([10., 14.], [20., 4.]),
             ([17., 7.], [20., 10.]),
             ([19., 5.], [22., 8.]),
+        ],
+        Kind::Copy => vec![
+            ([4., 7.], [17., 7.]),
+            ([17., 7.], [17., 21.]),
+            ([17., 21.], [4., 21.]),
+            ([4., 21.], [4., 7.]),
+            ([8., 3.], [21., 3.]),
+            ([21., 3.], [21., 17.]),
         ],
         Kind::Fullscreen => vec![
             ([3., 9.], [3., 3.]),
@@ -107,6 +116,7 @@ mod tests {
             Kind::Stats,
             Kind::Identity,
             Kind::Fullscreen,
+            Kind::Copy,
         ] {
             let paths = segments(kind);
             assert!(!paths.is_empty());

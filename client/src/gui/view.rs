@@ -71,27 +71,43 @@ pub fn view(app: &App, id: iced::window::Id) -> Element<'_, Message> {
     if app.overlay == Some(id) {
         return overlay(app, p);
     }
+    if app.flyout == Some(id) {
+        return flyout(app, p);
+    }
     let dots = row![
-        button(text("●").color(iced::Color::from_rgb8(255, 96, 88)))
-            .padding(2)
-            .style(button::text)
-            .on_press(Message::Close(app.main)),
-        button(text("●").color(iced::Color::from_rgb8(255, 191, 47)))
-            .padding(2)
-            .style(button::text)
-            .on_press(Message::Minimize),
-        button(text("●").color(iced::Color::from_rgb8(40, 201, 65)))
-            .padding(2)
-            .style(button::text)
-            .on_press(Message::Maximize)
+        button(
+            text("●")
+                .size(21)
+                .color(iced::Color::from_rgb8(255, 96, 88))
+        )
+        .padding(2)
+        .style(button::text)
+        .on_press(Message::Close(app.main)),
+        button(
+            text("●")
+                .size(21)
+                .color(iced::Color::from_rgb8(255, 191, 47))
+        )
+        .padding(2)
+        .style(button::text)
+        .on_press(Message::Minimize),
+        button(
+            text("●")
+                .size(21)
+                .color(iced::Color::from_rgb8(40, 201, 65))
+        )
+        .padding(2)
+        .style(button::text)
+        .on_press(Message::Maximize)
     ]
-    .spacing(6);
+    .spacing(7);
     let drag = mouse_area(
         container(
             row![
-                title("EvoParseq", 17),
-                Space::new().width(Length::Fill),
-                subtitle("Your computers, your connection", p)
+                title("EvoParseq", 20),
+                Space::new().width(10),
+                subtitle("Remote Desktop Client", p),
+                Space::new().width(Length::Fill)
             ]
             .align_y(Alignment::Center),
         )
@@ -118,13 +134,8 @@ pub fn view(app: &App, id: iced::window::Id) -> Element<'_, Message> {
     .align_y(Alignment::Center)
     .padding([10, 18])
     .spacing(18);
-    let mut nav = column![
-        title("EvoParseq", 22),
-        subtitle("REMOTE DESKTOP", p),
-        Space::new().height(22)
-    ]
-    .spacing(8);
-    for (page, _, label) in desktop::NAVIGATION {
+    let mut nav = column![Space::new().height(2)].spacing(8);
+    for (page, label) in desktop::NAVIGATION {
         let kind = match page {
             Page::Hosts => Kind::Computer,
             Page::Settings => Kind::Settings,
@@ -139,19 +150,48 @@ pub fn view(app: &App, id: iced::window::Id) -> Element<'_, Message> {
             )
             .padding([13, 15])
             .width(Length::Fill)
-            .style(p.button(false, app.edit.page == page))
+            .style(p.button(
+                false,
+                app.edit.page == page
+                    || (page == Page::Hosts && matches!(app.edit.page, Page::Add | Page::Details)),
+            ))
             .on_press(Message::Navigate(page)),
         );
     }
-    let identity_card = column![
-        subtitle("Your client key", p),
-        text(desktop::short_key(&app.public)).size(12),
-        action("Copy key", Some(Message::CopyKey), p, false)
-    ]
-    .spacing(10);
+    let identity_card = container(
+        column![
+            button(text(crate::model::OWN_LABEL).size(12).color(p.muted))
+                .padding(0)
+                .style(button::text)
+                .on_press(Message::Navigate(Page::Identity)),
+            row![
+                container(text(desktop::compact_key(&app.public)).size(12))
+                    .padding([9, 10])
+                    .width(Length::Fill)
+                    .style(move |_| {
+                        let mut s = p.card();
+                        s.border.radius = 10.into();
+                        s.shadow = Default::default();
+                        s
+                    }),
+                button(text("Copy").size(12))
+                    .padding([9, 10])
+                    .style(p.neutral_button())
+                    .on_press(Message::CopyKey)
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center)
+        ]
+        .spacing(12),
+    )
+    .padding(16)
+    .width(Length::Fill)
+    .style(move |_| p.card());
     let side = container(
-        nav.push(Space::new().height(Length::Fill))
-            .push(card(identity_card, p)),
+        nav.push(Space::new().height(24))
+            .push(rule::horizontal(1))
+            .push(Space::new().height(18))
+            .push(identity_card),
     )
     .padding(22)
     .width(desktop::SIDEBAR)
@@ -161,6 +201,7 @@ pub fn view(app: &App, id: iced::window::Id) -> Element<'_, Message> {
         Page::Hosts => hosts(app, p),
         Page::Add => add_host(app, p),
         Page::Identity => identity(app, p),
+        Page::Details => host_details(app, p),
         Page::Settings => settings(app, p),
         Page::Diagnostics => diagnostics(app, p),
     };
@@ -179,37 +220,108 @@ pub fn view(app: &App, id: iced::window::Id) -> Element<'_, Message> {
     let main = row![
         side,
         container(scrollable(body).height(Length::Fill))
-            .padding(30)
+            .padding(26)
             .width(Length::Fill)
     ];
-    container(column![caption, rule::horizontal(1), main].height(Length::Fill))
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .style(move |_| {
-            let mut s = p.card();
-            s.background = Some(p.bg.into());
-            s.border.radius = 22.into();
-            s
-        })
+    container(
+        column![
+            container(caption).style(move |_| {
+                let mut s = p.glass();
+                s.border.radius = iced::border::Radius {
+                    top_left: 22.,
+                    top_right: 22.,
+                    bottom_left: 0.,
+                    bottom_right: 0.,
+                };
+                s.shadow = Default::default();
+                s
+            }),
+            rule::horizontal(1),
+            main
+        ]
+        .height(Length::Fill),
+    )
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .style(move |_| {
+        let mut s = p.card();
+        s.background = Some(p.bg.into());
+        s.border.radius = 22.into();
+        s
+    })
+    .into()
+}
+fn host_menu(index: usize, p: Palette) -> Element<'static, Message> {
+    button(text("•••").size(14))
+        .padding([8, 12])
+        .style(p.neutral_button())
+        .on_press(Message::Manage(index))
         .into()
+}
+fn host_details(app: &App, p: Palette) -> Element<'_, Message> {
+    let Some(host) = app.edit.selected.and_then(|i| app.book.hosts.get(i)) else {
+        return text("Select a saved computer").into();
+    };
+    column![
+        title("Computer details", desktop::HEADING),
+        subtitle(host.name.clone(), p),
+        card(
+            column![
+                subtitle(crate::model::HOST_LABEL, p),
+                text(&host.public_key).size(15),
+                row![
+                    action("Back", Some(Message::Navigate(Page::Hosts)), p, false),
+                    action("Copy key", Some(Message::CopyHost), p, false),
+                    Space::new().width(Length::Fill),
+                    action(
+                        "Remove computer",
+                        (!app.busy()).then_some(Message::Remove),
+                        p,
+                        false
+                    )
+                ]
+            ]
+            .spacing(22),
+            p
+        )
+    ]
+    .spacing(24)
+    .into()
 }
 fn hosts(app: &App, p: Palette) -> Element<'_, Message> {
     let header = row![
         column![
             title("Your computers", desktop::HEADING),
-            subtitle("A direct connection to the places you work.", p)
+            subtitle("Saved remote hosts", p)
         ]
-        .spacing(8),
+        .spacing(7),
         Space::new().width(Length::Fill),
-        action("+  Add host", Some(Message::Navigate(Page::Add)), p, false)
+        button(text("+  Add host").size(14))
+            .padding([10, 16])
+            .style(p.neutral_button())
+            .on_press(Message::Navigate(Page::Add))
     ]
     .align_y(Alignment::Center);
     let mut list = column![].spacing(14);
     for (index, host) in app.book.hosts.iter().enumerate() {
         let selected = app.edit.selected == Some(index);
-        let description = column![
-            title(host.name.clone(), 19),
-            subtitle(desktop::short_key(&host.public_key), p),
+        let color = if index % 2 == 0 {
+            p.accent
+        } else if app.book.appearance == Appearance::Light {
+            iced::Color::from_rgb8(123, 105, 203)
+        } else {
+            p.muted
+        };
+        let glyph = container(icon(Kind::Computer, color))
+            .center_x(56)
+            .center_y(56)
+            .style(move |_| {
+                let mut s = p.well();
+                s.background = Some(iced::Color { a: 0.14, ..color }.into());
+                s
+            });
+        let name = column![
+            title(host.name.clone(), 20),
             subtitle(
                 if app.is_active_host(&host.public_key) {
                     status(app)
@@ -219,45 +331,64 @@ fn hosts(app: &App, p: Palette) -> Element<'_, Message> {
                 p
             )
         ]
-        .spacing(8)
-        .width(Length::Fill);
-        let choose = button(
-            row![
-                container(icon(Kind::Computer, p.accent)).padding(10),
-                description
+        .spacing(7);
+        let identity = if app.book.appearance == Appearance::Dark {
+            column![
+                title(host.name.clone(), 20),
+                subtitle(desktop::short_key(&host.public_key), p)
             ]
-            .spacing(14)
-            .align_y(Alignment::Center),
-        )
-        .padding(0)
-        .width(Length::Fill)
-        .style(p.button(false, false))
-        .on_press(Message::Select(index));
-        list = list.push(
-            container(
-                row![
-                    choose,
-                    row![action(
-                        "Connect",
-                        (!app.busy()).then_some(Message::ConnectTo(index)),
-                        p,
-                        true
-                    )]
-                    .align_y(Alignment::Center)
-                ]
-                .align_y(Alignment::Center)
-                .spacing(12),
-            )
-            .padding(18)
+        } else {
+            name
+        };
+        let select = button(row![glyph, identity].spacing(16).align_y(Alignment::Center))
+            .padding(0)
             .width(Length::Fill)
-            .style(move |_| {
-                let mut s = p.card();
-                if selected {
-                    s.border.color = p.accent;
-                    s.border.width = 1.5;
-                }
-                s
-            }),
+            .style(p.button(false, false))
+            .on_press(Message::Select(index));
+        let connect = action(
+            "Connect",
+            (!app.busy()).then_some(Message::ConnectTo(index)),
+            p,
+            true,
+        );
+        let body: Element<'_, Message> = if app.book.appearance == Appearance::Light {
+            row![
+                container(select).width(Length::FillPortion(3)),
+                container(
+                    column![
+                        subtitle(crate::model::HOST_LABEL, p),
+                        container(text(desktop::short_key(&host.public_key)).size(13))
+                            .padding([9, 11])
+                            .width(Length::Fill)
+                            .style(move |_| p.well())
+                    ]
+                    .spacing(7)
+                )
+                .width(Length::FillPortion(4)),
+                connect,
+                host_menu(index, p)
+            ]
+            .spacing(16)
+            .align_y(Alignment::Center)
+            .into()
+        } else {
+            row![select, connect]
+                .spacing(16)
+                .align_y(Alignment::Center)
+                .into()
+        };
+        list = list.push(
+            container(body)
+                .padding(18)
+                .width(Length::Fill)
+                .style(move |_| {
+                    let mut s = p.card();
+                    if selected && p.appearance == Appearance::Dark {
+                        s.border.color = p.accent;
+                        s.border.width = 1.2;
+                    }
+                    s
+                }),
         );
     }
     if app.book.hosts.is_empty() {
@@ -277,66 +408,88 @@ fn hosts(app: &App, p: Palette) -> Element<'_, Message> {
             p,
         ));
     }
-    let detail: Element<'_, Message> = if let Some(host) =
-        app.edit.selected.and_then(|i| app.book.hosts.get(i))
-    {
-        card(
-            column![
-                icon(Kind::Computer, p.accent),
-                title(host.name.clone(), 23),
-                subtitle(
-                    if app.is_active_host(&host.public_key) {
-                        status(app)
-                    } else {
-                        "Saved computer"
-                    },
-                    p
-                ),
-                rule::horizontal(1),
-                subtitle("Host public key", p),
-                text(desktop::short_key(&host.public_key)).size(13),
-                action("Copy host key", Some(Message::CopyHost), p, false),
-                Space::new().height(10),
-                subtitle("REQUESTED STREAM", p),
-                text(format!(
-                    "{} × {} · {} FPS",
-                    app.book.video.width, app.book.video.height, app.book.video.fps
-                ))
-                .size(14),
-                subtitle(
-                    format!("H.264 · up to {} Mbps", app.book.video.bitrate / 1_000_000),
-                    p
-                ),
-                action(
-                    "Connect",
-                    (!app.busy()).then_some(Message::Connect),
-                    p,
-                    true
-                ),
-                action(
-                    "Remove computer",
-                    (!app.busy()).then_some(Message::Remove),
-                    p,
-                    false
-                )
-            ]
-            .spacing(14),
-            p,
-        )
-    } else {
-        card(column![title("Made for your desktop",21),subtitle("Choose a saved computer to connect.",p),Space::new().height(12),subtitle("Your client key identifies this device. Allow this key on your host before connecting.",p)].spacing(14),p)
-    };
-    column![
-        header,
-        Space::new().height(12),
+    let body: Element<'_, Message> = if app.book.appearance == Appearance::Dark {
+        let detail = if let Some((index, host)) = app
+            .edit
+            .selected
+            .and_then(|i| app.book.hosts.get(i).map(|h| (i, h)))
+        {
+            card(
+                column![
+                    row![
+                        icon(Kind::Computer, p.muted),
+                        column![
+                            title(host.name.clone(), 22),
+                            subtitle(
+                                if app.is_active_host(&host.public_key) {
+                                    status(app)
+                                } else {
+                                    "Saved computer"
+                                },
+                                p
+                            )
+                        ]
+                        .spacing(7),
+                        Space::new().width(Length::Fill),
+                        host_menu(index, p)
+                    ]
+                    .spacing(10)
+                    .align_y(Alignment::Center),
+                    Space::new().height(10),
+                    subtitle(crate::model::HOST_LABEL, p),
+                    container(
+                        row![
+                            text(desktop::short_key(&host.public_key)).size(13),
+                            Space::new().width(Length::Fill),
+                            button(icon(Kind::Copy, p.muted))
+                                .padding(0)
+                                .style(p.button(false, false))
+                                .on_press(Message::CopyHost)
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center)
+                    )
+                    .padding([10, 12])
+                    .style(move |_| p.well()),
+                    button(
+                        row![
+                            icon(Kind::Computer, iced::Color::WHITE),
+                            text("Connect").size(15)
+                        ]
+                        .spacing(10)
+                        .align_y(Alignment::Center)
+                    )
+                    .padding(11)
+                    .width(Length::Fill)
+                    .style(p.button(true, false))
+                    .on_press_maybe((!app.busy()).then_some(Message::Connect))
+                ]
+                .spacing(18),
+                p,
+            )
+        } else {
+            card(
+                column![
+                    title("Choose a computer", 22),
+                    subtitle("Select a saved host to see its key and connect.", p)
+                ]
+                .spacing(16),
+                p,
+            )
+        };
         row![
             container(list).width(Length::Fill),
-            container(detail).width(270)
+            container(detail).width(310)
         ]
         .spacing(22)
-    ]
-    .spacing(14)
-    .into()
+        .into()
+    } else {
+        list.into()
+    };
+    column![header, Space::new().height(10), body]
+        .spacing(16)
+        .width(Length::Fill)
+        .into()
 }
 fn add_host(app: &App, p: Palette) -> Element<'_, Message> {
     column![
@@ -520,33 +673,71 @@ fn device<'a>(
     ]
     .align_y(Alignment::Center)
 }
+fn separator<'a>(p: Palette) -> Element<'a, Message> {
+    container(Space::new().height(20))
+        .width(1)
+        .style(move |_| container::Style {
+            background: Some(p.line.into()),
+            ..Default::default()
+        })
+        .into()
+}
 fn overlay(app: &App, p: Palette) -> Element<'_, Message> {
     let id = app.overlay.unwrap();
-    let pill = row![
-        mouse_area(
-            container(row![icon(Kind::Computer, p.accent), text(status(app)).size(13)].spacing(9))
-                .padding([9, 12])
+    let control = |kind, label: &'static str, message, selected| {
+        button(
+            row![icon(kind, p.fg), text(label).size(13)]
+                .spacing(7)
+                .align_y(Alignment::Center),
         )
-        .on_press(Message::Drag(id)),
+        .padding([7, 10])
+        .style(move |theme, status| {
+            if selected {
+                p.neutral_button()(theme, status)
+            } else {
+                p.button(false, false)(theme, status)
+            }
+        })
+        .on_press(message)
+    };
+    let stream = mouse_area(
+        container(
+            row![icon(Kind::Computer, p.fg), text("Stream").size(13)]
+                .spacing(8)
+                .align_y(Alignment::Center),
+        )
+        .padding([7, 10]),
+    )
+    .on_press(Message::Drag(id));
+    let pill = row![
+        stream,
         Space::new().width(Length::Fill),
-        action("Settings", Some(Message::Expand), p, false),
-        action("Stats", Some(Message::Stats), p, false),
-        button(icon(Kind::Fullscreen, p.fg))
-            .padding(11)
-            .style(p.button(false, false))
-            .on_press(Message::Fullscreen),
+        separator(p),
+        control(Kind::Settings, "Settings", Message::Expand, app.expanded),
+        separator(p),
+        control(Kind::Stats, "Stats", Message::Stats, app.stats),
+        separator(p),
+        control(Kind::Fullscreen, "Fullscreen", Message::Fullscreen, false),
+        separator(p),
         button(
             text("Disconnect")
                 .size(13)
                 .color(iced::Color::from_rgb8(239, 111, 111))
         )
-        .padding([11, 14])
+        .padding([8, 12])
         .style(p.button(false, false))
         .on_press(Message::Disconnect)
     ]
-    .align_y(Alignment::Center)
-    .spacing(3);
-    let mut body = column![container(pill).padding(10).style(move |_| p.glass())].spacing(10);
+    .spacing(6)
+    .align_y(Alignment::Center);
+    container(container(pill).padding(6).style(move |_| p.glass()))
+        .padding(8)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
+}
+fn flyout(app: &App, p: Palette) -> Element<'_, Message> {
+    let mut body = column![];
     if app.expanded {
         if let Some(panel) = app.panel() {
             let state = panel.state();
@@ -631,9 +822,24 @@ fn overlay(app: &App, p: Palette) -> Element<'_, Message> {
             );
         }
     }
+
     container(body)
         .padding(8)
         .width(Length::Fill)
         .height(Length::Fill)
         .into()
+}
+#[cfg(any(test, feature = "ui-preview"))]
+pub(super) fn overlay_preview(app: &App) -> Element<'_, Message> {
+    let p = Palette::new(app.book.appearance);
+    column![
+        container(overlay(app, p)).height(desktop::OVERLAY_COLLAPSED),
+        row![
+            Space::new().width(Length::Fill),
+            container(flyout(app, p))
+                .width(420)
+                .height(desktop::OVERLAY_EXPANDED)
+        ]
+    ]
+    .into()
 }
