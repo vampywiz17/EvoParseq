@@ -100,6 +100,7 @@ pub struct Stats {
 #[derive(Default)]
 pub struct Panel {
     inner: Mutex<(State, VecDeque<State>)>,
+    wheel_remainder: Mutex<i32>,
     wake: tokio::sync::Notify,
     pub stats: Mutex<Option<Stats>>,
     pub route: Mutex<String>,
@@ -131,7 +132,17 @@ impl Panel {
         }
         self.wake.notify_one();
     }
+    pub fn wheel(&self, delta: i16) {
+        let mut remainder = self.wheel_remainder.lock().unwrap();
+        *remainder += i32::from(delta);
+        let steps = (*remainder / 120) as i16;
+        *remainder %= 120;
+        if steps != 0 {
+            self.change(|s| s.wheel = s.wheel.wrapping_add(steps));
+        }
+    }
     pub fn release(&self) {
+        *self.wheel_remainder.lock().unwrap() = 0;
         let mut guard = self.inner.lock().unwrap();
         guard.1.clear();
         guard.0.release();
@@ -150,6 +161,21 @@ impl Panel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn smooth_scroll_preserves_signed_remainder_until_focus_loss() {
+        let panel = Panel::default();
+        for delta in [40, 40, -20, 60] {
+            panel.wheel(delta);
+        }
+        assert_eq!(panel.state().wheel, 1);
+        panel.wheel(-210);
+        assert_eq!(panel.state().wheel, 0);
+        panel.release();
+        panel.wheel(-30);
+        assert_eq!(panel.state().wheel, 0);
+        panel.wheel(-90);
+        assert_eq!(panel.state().wheel, -1);
+    }
     #[tokio::test(start_paused = true)]
     async fn permissions_transitions_and_lost_focus_are_bounded() {
         let panel = Panel::default();

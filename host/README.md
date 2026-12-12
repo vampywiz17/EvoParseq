@@ -13,7 +13,7 @@ account-client commands below describe a separate retained adapter.
 ## Runtime and graphics
 
 An independent Rust executable, with no GUI toolkit, browser, Parsec/Phaze
-account, full lowlat host/SDK, audio stack, decoder or RTP/SCTP engine. Tokio
+account, full lowlat host/SDK, decoder or RTP/SCTP engine. Tokio
 uses its single-thread runtime. A single capture worker owns COM and graphics
 resources; a one-slot compressed-frame handoff bounds capture/network backlog.
 The Media Foundation allocator has a fixed two-sample texture pool. No service,
@@ -185,9 +185,9 @@ or decoder-surface copy is added by this adapter. This does not establish zero
 copy or hardware execution on an untested device. It uses the same experimental
 Nostr pairing, ICE/DTLS implementation and explicit routing policy as the host's
 diagnostic receiver, rather than duplicating protocol logic. Closing the window
-cancels signaling/media and closes the active DTLS/ICE connection. The first
-viewer is view-only; remote settings, audio, input and the remote-control menu
-are not exposed. The existing Parsec/Phaze account flow remains separate.
+cancels signaling/media and closes the active DTLS/ICE connection. The GUI starts in
+view-only mode. See [optional host devices](#optional-host-devices) to
+allow per-session control, system playback capture and virtual displays.
 
 Settings (no secrets):
 
@@ -371,7 +371,8 @@ The client must also enable each device in the session panel. Leave individual
 permissions false to deny those operations. No input, PCM or display commands
 travel through Nostr. Settings and input snapshots use the authenticated DTLS
 session, sequence filtering and a bounded queue. Snapshots repeat every
-150 ms when idle. A lost transition may miss a very short tap. Focus loss
+150 ms when idle. At capacity the host keeps the latest complete state.
+A lost or superseded transition may miss a very short tap. Focus loss
 clears held keys and buttons. A 750 ms input timeout drops the virtual seat.
 Only keyboard, three mouse buttons, vertical wheel and window-relative
 motion are supported. No global keyboard hooks or controller forwarding.

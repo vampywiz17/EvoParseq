@@ -12,8 +12,7 @@ use anyhow::{ensure, Result};
 use std::{
     sync::{
         atomic::{AtomicU8, Ordering},
-        mpsc::{self, RecvTimeoutError},
-        Arc,
+        Arc, Condvar, Mutex,
     },
     thread,
     time::{Duration, Instant},
@@ -91,25 +90,58 @@ impl Drop for Seat {
     }
 }
 
+// Each snapshot includes held keys/buttons and cumulative pointer counters.
+// Under pressure prefer the latest state over replaying a stale backlog.
+struct Pending {
+    queue: Mutex<Option<std::collections::VecDeque<State>>>,
+    wake: Condvar,
+}
+impl Pending {
+    fn new() -> Self {
+        Self {
+            queue: Mutex::new(Some(Default::default())),
+            wake: Condvar::new(),
+        }
+    }
+    fn send(&self, state: State) {
+        if let Some(q) = self.queue.lock().unwrap().as_mut() {
+            if state.input == 0 || q.len() >= 64 {
+                q.clear();
+            }
+            q.push_back(state);
+            self.wake.notify_one();
+        }
+    }
+    fn next(&self, timeout: Duration) -> Option<State> {
+        let (mut guard, _) = self
+            .wake
+            .wait_timeout_while(self.queue.lock().unwrap(), timeout, |queue| {
+                queue.as_ref().is_some_and(|q| q.is_empty())
+            })
+            .unwrap();
+        Some(guard.as_mut()?.pop_front().unwrap_or_default())
+    }
+    fn close(&self) {
+        *self.queue.lock().unwrap() = None;
+        self.wake.notify_one();
+    }
+}
+
 pub struct InputWorker {
-    sender: Option<mpsc::SyncSender<State>>,
+    sender: Arc<Pending>,
     thread: Option<thread::JoinHandle<()>>,
     pub mode: Arc<AtomicU8>,
 }
 impl InputWorker {
     pub fn spawn() -> Self {
-        let (tx, rx) = mpsc::sync_channel::<State>(64);
+        let tx = Arc::new(Pending::new());
+        let rx = tx.clone();
         let mode = Arc::new(AtomicU8::new(0));
         let active = mode.clone();
         let thread = thread::spawn(move || {
             let mut seat = None;
             let mut requested = 0;
-            loop {
-                let s = match rx.recv_timeout(Duration::from_millis(750)) {
-                    Ok(state) => state,
-                    Err(RecvTimeoutError::Disconnected) => break,
-                    Err(RecvTimeoutError::Timeout) => State::default(),
-                };
+            while let Some(s) = rx.next(Duration::from_millis(750)) {
                 if s.input != requested {
                     drop(seat.take());
                     requested = s.input;
@@ -129,20 +161,18 @@ impl InputWorker {
             }
         });
         Self {
-            sender: Some(tx),
+            sender: tx,
             thread: Some(thread),
             mode,
         }
     }
-    pub fn send(&self, s: State) -> bool {
-        self.sender
-            .as_ref()
-            .is_some_and(|tx| tx.try_send(s).is_ok())
+    pub fn send(&self, s: State) {
+        self.sender.send(s);
     }
 }
 impl Drop for InputWorker {
     fn drop(&mut self) {
-        self.sender.take();
+        self.sender.close();
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
@@ -327,7 +357,35 @@ mod tests {
             ]
         );
         let idle = InputWorker::spawn();
-        assert!(idle.send(State::default()));
+        idle.send(State::default());
         drop(idle);
+    }
+
+    #[test]
+    fn backlog_converges_on_latest_state_and_disable_preempts_work() {
+        let queue = Pending::new();
+        for x in 0..=64 {
+            queue.send(State {
+                input: 1,
+                x,
+                ..Default::default()
+            });
+        }
+        assert_eq!(queue.next(Duration::ZERO).unwrap().x, 64);
+        assert_eq!(queue.next(Duration::ZERO), Some(State::default()));
+        queue.send(State {
+            input: 2,
+            buttons: 1,
+            ..Default::default()
+        });
+        queue.send(State::default());
+        assert_eq!(queue.next(Duration::ZERO), Some(State::default()));
+        queue.send(State {
+            input: 1,
+            ..Default::default()
+        });
+        queue.close();
+        queue.send(State::default());
+        assert_eq!(queue.next(Duration::ZERO), None);
     }
 }

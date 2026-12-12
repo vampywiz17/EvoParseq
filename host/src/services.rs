@@ -64,15 +64,10 @@ impl Host {
         let s = State::decode(bytes)?.allowed(worker.permissions);
         self.last = Some(seq);
         #[cfg(feature = "devices")]
-        if s.input == 0 {
-            self.input = None;
-        } else {
-            ensure!(
-                self.input
-                    .get_or_insert_with(crate::devices::InputWorker::spawn)
-                    .send(s),
-                "input backpressure"
-            );
+        if s.input != 0 || self.input.is_some() {
+            self.input
+                .get_or_insert_with(crate::devices::InputWorker::spawn)
+                .send(s);
         }
         worker.meters.desired.store(s.display, Ordering::Relaxed);
         if s.audio {

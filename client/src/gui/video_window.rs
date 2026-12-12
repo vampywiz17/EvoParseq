@@ -327,9 +327,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     SetCapture(hwnd);
                 }
                 if msg == WM_MOUSEWHEEL {
-                    window
-                        .panel
-                        .change(|s| s.wheel = s.wheel.wrapping_add(((wp >> 16) as i16) / 120));
+                    window.panel.wheel((wp >> 16) as i16);
                 } else {
                     let point = (lp as i16, (lp >> 16) as i16);
                     let old = window.pointer_position.lock().unwrap().replace(point);
