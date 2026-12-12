@@ -269,6 +269,31 @@ mod tests {
             let _ = p.card();
             let _ = p.glass();
             let _ = p.sidebar();
+            let palette = Palette::for_theme(if theme == Appearance::Dark {
+                &Theme::Dark
+            } else {
+                &Theme::Light
+            });
+            for status in [
+                iced::widget::text_input::Status::Active,
+                iced::widget::text_input::Status::Hovered,
+                iced::widget::text_input::Status::Focused { is_hovered: false },
+                iced::widget::text_input::Status::Disabled,
+            ] {
+                let style = palette.input(status);
+                assert_eq!(style.border.radius.top_left, 12.);
+                if let iced::Background::Color(bg) = style.background {
+                    assert_ne!(style.value, bg);
+                }
+            }
+            for status in [
+                iced::widget::pick_list::Status::Active,
+                iced::widget::pick_list::Status::Hovered,
+                iced::widget::pick_list::Status::Opened { is_hovered: false },
+            ] {
+                let _ = palette.pick(status);
+            }
+            let _ = palette.menu();
             for status in [
                 iced::widget::button::Status::Active,
                 iced::widget::button::Status::Hovered,

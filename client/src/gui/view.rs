@@ -44,6 +44,7 @@ fn field<'a>(
             .padding(12)
             .size(15)
             .on_input_maybe(enabled.then_some(send))
+            .style(|theme, status| Palette::for_theme(theme).input(status))
     ]
     .spacing(8)
     .into()
@@ -388,6 +389,8 @@ fn settings(app: &App, p: Palette) -> Element<'_, Message> {
             Message::Appearance
         )
         .padding(10)
+        .style(|theme, status| Palette::for_theme(theme).pick(status))
+        .menu_style(|theme| Palette::for_theme(theme).menu())
     ]
     .align_y(Alignment::Center);
     let stream = row![
@@ -431,7 +434,10 @@ fn settings(app: &App, p: Palette) -> Element<'_, Message> {
         row![
             text("Connection route").size(14),
             Space::new().width(Length::Fill),
-            pick_list(desktop::ROUTES, Some(route), |s| Message::Route(s.into())).padding(10)
+            pick_list(desktop::ROUTES, Some(route), |s| Message::Route(s.into()))
+                .padding(10)
+                .style(|theme, status| Palette::for_theme(theme).pick(status))
+                .menu_style(|theme| Palette::for_theme(theme).menu())
         ]
         .align_y(Alignment::Center),
         toggler(draft.enabled)
@@ -448,6 +454,7 @@ fn settings(app: &App, p: Palette) -> Element<'_, Message> {
             text(crate::network::TOKEN_LABEL).size(13),
             text_input("Leave blank to keep your saved token", &draft.token)
                 .secure(true)
+                .style(|theme, status| Palette::for_theme(theme).input(status))
                 .padding(12)
                 .on_input_maybe(enabled.then_some(|s| Message::Token(zeroize::Zeroizing::new(s))))
         ]
@@ -563,6 +570,8 @@ fn overlay(app: &App, p: Palette) -> Element<'_, Message> {
             let input_control: Element<'_, Message> = if permissions[0] {
                 pick_list(desktop::INPUTS, Some(input), |s| Message::Input(s.into()))
                     .padding(10)
+                    .style(|theme, status| Palette::for_theme(theme).pick(status))
+                    .menu_style(|theme| Palette::for_theme(theme).menu())
                     .into()
             } else {
                 text("Not permitted by host").size(13).color(p.muted).into()
@@ -572,6 +581,8 @@ fn overlay(app: &App, p: Palette) -> Element<'_, Message> {
                     Message::Display(s.into())
                 })
                 .padding(10)
+                .style(|theme, status| Palette::for_theme(theme).pick(status))
+                .menu_style(|theme| Palette::for_theme(theme).menu())
                 .into()
             } else {
                 text("Not permitted by host").size(13).color(p.muted).into()

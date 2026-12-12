@@ -15,6 +15,72 @@ pub struct Palette {
     pub accent: Color,
 }
 impl Palette {
+    pub fn for_theme(theme: &Theme) -> Self {
+        Self::new(if matches!(theme, Theme::Light) {
+            Appearance::Light
+        } else {
+            Appearance::Dark
+        })
+    }
+    pub fn input(
+        self,
+        status: iced::widget::text_input::Status,
+    ) -> iced::widget::text_input::Style {
+        use iced::widget::text_input::{Status, Style};
+        let active = matches!(status, Status::Focused { .. } | Status::Hovered);
+        Style {
+            background: self.surface.into(),
+            border: Border {
+                color: if active { self.accent } else { self.line },
+                width: 1.,
+                radius: 12.into(),
+            },
+            icon: self.muted,
+            placeholder: self.muted,
+            value: if matches!(status, Status::Disabled) {
+                self.muted
+            } else {
+                self.fg
+            },
+            selection: Color {
+                a: 0.35,
+                ..self.accent
+            },
+        }
+    }
+    pub fn pick(self, status: iced::widget::pick_list::Status) -> iced::widget::pick_list::Style {
+        use iced::widget::pick_list::{Status, Style};
+        Style {
+            text_color: self.fg,
+            placeholder_color: self.muted,
+            handle_color: self.muted,
+            background: self.surface.into(),
+            border: Border {
+                color: if matches!(status, Status::Active) {
+                    self.line
+                } else {
+                    self.accent
+                },
+                width: 1.,
+                radius: 12.into(),
+            },
+        }
+    }
+    pub fn menu(self) -> iced::widget::overlay::menu::Style {
+        iced::widget::overlay::menu::Style {
+            background: self.bg.into(),
+            border: Border {
+                color: self.line,
+                width: 1.,
+                radius: 12.into(),
+            },
+            text_color: self.fg,
+            selected_text_color: Color::WHITE,
+            selected_background: self.accent.into(),
+            shadow: self.card().shadow,
+        }
+    }
+
     pub fn new(appearance: Appearance) -> Self {
         match appearance {
             Appearance::Dark => Self {
