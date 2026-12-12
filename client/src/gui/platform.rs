@@ -7,6 +7,15 @@ use windows_sys::Win32::{
     Graphics::{Dwm::*, Gdi::*},
     UI::WindowsAndMessaging::*,
 };
+pub fn configure_renderer() {
+    // Called at the executable entry before Iced, logging or session threads.
+    // Backends::from_env is documented in the pinned wgpu public API.
+    if let Some(backend) =
+        crate::desktop::renderer_default(std::env::var_os("WGPU_BACKEND").is_some())
+    {
+        std::env::set_var("WGPU_BACKEND", backend);
+    }
+}
 pub fn fatal(message: &str) {
     unsafe {
         let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<_>>();

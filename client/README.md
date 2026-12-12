@@ -191,3 +191,9 @@ and COMPLETE.txt in the explicitly supplied output directory.
 ```powershell
 cargo run --locked --manifest-path client/Cargo.toml --features ui-preview --example desktop_preview -- .host-tools/iced-preview
 ```
+The Windows GUI defaults to wgpu Direct3D 12, with Iced's software fallback.
+This avoids probing unrelated GPU backends during ordinary startup. The
+publicly documented WGPU_BACKEND override is respected. This is a requested
+UI backend, not proof of hardware rendering. The native video path remains
+D3D11/MF. The isolated preview completed with the default DX12 path, and
+separately with explicit OpenGL and software-renderer overrides.

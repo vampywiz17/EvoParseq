@@ -22,6 +22,7 @@ pub struct App {
     turn: network::Service,
     quitting: bool,
     starting: bool,
+    peer: Option<String>,
     overlay_handle: Option<usize>,
     last_anchor: Option<platform::Anchor>,
 }
@@ -73,6 +74,7 @@ impl std::fmt::Debug for Message {
     }
 }
 pub fn run() -> Result<()> {
+    platform::configure_renderer();
     let options = Options::parse(std::env::args_os().skip(1))?;
     let directory =
         PathBuf::from(std::env::var_os("LOCALAPPDATA").context("LOCALAPPDATA is unavailable")?)
@@ -127,6 +129,7 @@ pub fn run() -> Result<()> {
             turn: Default::default(),
             quitting: false,
             starting: false,
+            peer: None,
             overlay_handle: None,
             last_anchor: None,
         };
@@ -169,12 +172,16 @@ impl App {
             turn: Default::default(),
             quitting: false,
             starting: false,
+            peer: None,
             overlay_handle: None,
             last_anchor: None,
         }
     }
     pub fn busy(&self) -> bool {
         self.starting || self.active.is_some()
+    }
+    pub fn is_active_host(&self, key: &str) -> bool {
+        self.busy() && self.peer.as_deref() == Some(key)
     }
     pub fn panel(&self) -> Option<&evoparseq_host::control::Panel> {
         self.active.as_ref().map(|s| &*s.window.panel)
@@ -230,6 +237,7 @@ impl App {
         };
         settings.validate()?;
         self.book.network.validate()?;
+        self.peer = Some(settings.peer.clone());
         self.starting = true;
         self.edit.error = None;
         let network = self.book.network.clone();
@@ -251,6 +259,7 @@ impl App {
         if let Some(active) = &mut self.active {
             if let Some(result) = active.finished() {
                 self.active = None;
+                self.peer = None;
                 self.last_anchor = None;
                 self.overlay_handle = None;
                 if let Err(e) = result {
@@ -428,7 +437,10 @@ impl App {
                             self.overlay = Some(id);
                             return open.map(Message::Opened);
                         }
-                        Err(e) => self.error(e),
+                        Err(e) => {
+                            self.peer = None;
+                            self.error(e)
+                        }
                     }
                 }
             }
@@ -642,6 +654,9 @@ mod tests {
         let result = Arc::new(std::sync::Mutex::new(Some(Ok(session))));
         let _ = app.update(Message::Started(result));
         assert!(app.busy());
+        app.peer = Some("fixture".into());
+        assert!(app.is_active_host("fixture"));
+        assert!(!app.is_active_host("other"));
         let _ = app.update(Message::Input("Windows absolute".into()));
         let _ = app.update(Message::Audio(true));
         let _ = app.update(Message::Display("Virtual 720p".into()));

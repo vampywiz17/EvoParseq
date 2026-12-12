@@ -42,6 +42,7 @@ fn sample(directory: PathBuf, main: window::Id) -> App {
     app
 }
 pub fn run(directory: &Path) -> anyhow::Result<()> {
+    platform::configure_renderer();
     std::fs::create_dir_all(directory)?;
     let directory = directory.to_path_buf();
     iced::daemon(

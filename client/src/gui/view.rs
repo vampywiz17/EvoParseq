@@ -210,7 +210,7 @@ fn hosts(app: &App, p: Palette) -> Element<'_, Message> {
             title(host.name.clone(), 19),
             subtitle(desktop::short_key(&host.public_key), p),
             subtitle(
-                if selected {
+                if app.is_active_host(&host.public_key) {
                     status(app)
                 } else {
                     "Saved computer"
@@ -283,7 +283,14 @@ fn hosts(app: &App, p: Palette) -> Element<'_, Message> {
             column![
                 icon(Kind::Computer, p.accent),
                 title(host.name.clone(), 23),
-                subtitle(status(app), p),
+                subtitle(
+                    if app.is_active_host(&host.public_key) {
+                        status(app)
+                    } else {
+                        "Saved computer"
+                    },
+                    p
+                ),
                 rule::horizontal(1),
                 subtitle("Host public key", p),
                 text(desktop::short_key(&host.public_key)).size(13),

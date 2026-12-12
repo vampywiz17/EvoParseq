@@ -158,6 +158,14 @@ pub fn short_key(key: &str) -> String {
         .collect();
     format!("{start}…{end}")
 }
+/// Windows UI rendering uses the supported DX12 backend unless explicitly overridden.
+pub fn renderer_default(has_override: bool) -> Option<&'static str> {
+    if has_override {
+        None
+    } else {
+        Some("dx12")
+    }
+}
 pub fn overlay_size(expanded: bool) -> (f32, f32) {
     (
         OVERLAY_WIDTH,
@@ -173,6 +181,8 @@ mod tests {
     use super::*;
     #[test]
     fn themes_geometry_and_unknown_key_are_shared() {
+        assert_eq!(renderer_default(false), Some("dx12"));
+        assert_eq!(renderer_default(true), None);
         assert_eq!(Appearance::default(), Appearance::Dark);
         for t in Appearance::ALL {
             assert_eq!(
