@@ -53,11 +53,15 @@ mod tests {
             assert!(!rows.is_empty());
             for (label, value) in rows {
                 assert!(!label.is_empty() && !value.is_empty());
-                assert!(
-                    !value.contains("Parsec")
-                        && !value.contains("Phaze")
-                        && !value.contains("WebRTC")
-                );
+                assert!(matches!(
+                    value,
+                    "Automatic"
+                        | "H.264"
+                        | "Low latency (one queued presentation)"
+                        | "4:2:0"
+                        | "Disabled"
+                        | "Unavailable"
+                ));
             }
         }
         assert!(tab_rows(4).is_empty());

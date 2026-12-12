@@ -54,7 +54,7 @@ pub struct Controller {
     min_rtt: Option<u64>,
     rtt: u64,
     baseline_at: u64,
-    last_ack: u64,
+    feedback_deadline: Option<u64>,
     last_update: u64,
     pressure: bool,
 }
@@ -73,7 +73,7 @@ impl Controller {
             min_rtt: None,
             rtt: 50_000,
             baseline_at: now,
-            last_ack: now,
+            feedback_deadline: None,
             last_update: now,
             pressure: false,
         })
@@ -104,6 +104,8 @@ impl Controller {
             missing: false,
         });
         self.last_sent = Some(sequence);
+        self.feedback_deadline
+            .get_or_insert(now.saturating_add(500_000));
         Ok(())
     }
     pub fn feedback(&mut self, report: Feedback, now: u64) -> Result<()> {
@@ -147,7 +149,12 @@ impl Controller {
         if !delivered {
             return Ok(());
         }
-        self.last_ack = now;
+        // Old holes in the ACK bitmap do not imply an ongoing outage.
+        self.feedback_deadline = self
+            .pending
+            .back()
+            .filter(|packet| newer(packet.sequence, sequence))
+            .map(|_| now.saturating_add(500_000));
         self.pressure |= pressure;
         if let Some(sample) = sample {
             if self.min_rtt.is_none() || now.saturating_sub(self.baseline_at) > 10_000_000 {
@@ -177,17 +184,19 @@ impl Controller {
         Ok(())
     }
     pub fn tick(&mut self, now: u64) {
-        if !self.pending.is_empty()
-            && now.saturating_sub(self.last_ack) >= 500_000
-            && now.saturating_sub(self.last_update) >= 500_000
+        if self
+            .feedback_deadline
+            .is_some_and(|deadline| now >= deadline)
         {
+            // Only a new transmission can arm another timeout. Otherwise
+            // an idle desktop would keep waking and halving the bitrate.
+            self.feedback_deadline = None;
             self.rate = (self.rate / 2).max(self.min);
             self.last_update = now;
         }
     }
     pub fn next_tick_us(&self) -> Option<u64> {
-        (!self.pending.is_empty())
-            .then_some(self.last_ack.max(self.last_update).saturating_add(500_000))
+        self.feedback_deadline
     }
 }
 /// A bounded serialization/recovery budget for this access unit. Impossible
@@ -317,22 +326,46 @@ mod tests {
         c.tick(1_100_000);
         assert!(c.bitrate() < before);
         for time in 2..20 {
-            c.tick(time * 1_000_000);
+            let at = time * 1_000_000;
+            c.sent(time as u32 + 2, 1000, at - 500_000).unwrap();
+            c.tick(at);
         }
         assert_eq!(c.bitrate(), 1_000_000);
-        c.feedback(report(3), 20_000_000).unwrap();
+        c.feedback(report(21), 20_000_000).unwrap();
         assert!(c.bitrate() > 1_000_000);
         let before = c.bitrate();
-        c.feedback(report(3), 21_000_000).unwrap();
+        c.feedback(report(21), 21_000_000).unwrap();
         assert_eq!(c.bitrate(), before); // duplicate feedback cannot ramp rate
-        for seq in 4..530 {
+        for seq in 22..548 {
             c.sent(seq, 1000, 22_000_000).unwrap();
         }
         assert_eq!(c.pending.len(), 526);
-        c.feedback(report(529), 23_000_000).unwrap();
+        c.feedback(report(547), 23_000_000).unwrap();
         assert!(c.bitrate() <= before); // the RTT-inflation signal still applies
         assert!(Controller::new(0, 0).is_err());
         assert!(Controller::new(200_000_001, 0).is_err());
+    }
+    #[test]
+    fn idle_desktop_neither_lowers_rate_repeatedly_nor_inherits_an_expired_timer() {
+        let mut c = Controller::new(20_000_000, 0).unwrap();
+        c.sent(0, 1000, 10_000_000).unwrap();
+        assert_eq!(c.next_tick_us(), Some(10_500_000));
+        c.tick(10_499_999);
+        assert_eq!(c.bitrate(), 5_000_000);
+        c.tick(10_500_000);
+        assert_eq!(c.next_tick_us(), None);
+        c.tick(25_000_000);
+        assert_eq!(c.bitrate(), 2_500_000);
+        c.sent(1, 1000, 25_000_000).unwrap();
+        c.sent(2, 1000, 25_000_001).unwrap();
+        c.feedback(report(1), 25_001_000).unwrap();
+        assert_eq!(c.next_tick_us(), Some(25_501_000));
+        c.sent(3, 1000, 25_002_000).unwrap();
+        let mut ack = report(3);
+        ack.ack.previous = 0;
+        c.feedback(ack, 25_005_000).unwrap();
+        assert_eq!(c.pending.len(), 1);
+        assert_eq!(c.next_tick_us(), None);
     }
     #[test]
     fn packet_wrap_and_receiver_ack_delay_use_no_cross_machine_clock() {

@@ -96,9 +96,15 @@ credit (or one packet at low rates), accommodating coarse Windows timers.
 Already-due sends are immediately ready; only future pacing deadlines register
 a timer, avoiding an extra Windows timer tick for every fragment. A 256 KiB
 synthetic IDR regression exercises paced delivery and complete DTLS reassembly.
+The pacer checks credit before encoding each fragment header and payload.
 ACKs are emitted after 32 new datagrams or 10 ms, whichever occurs first;
 packets never covered by an ACK report retain unknown delivery status. History
 grows on demand up to 32768 records (768 KiB on 64-bit targets).
+A missing feedback interval backs off once until a new send arms another
+deadline. Idle desktops cannot repeatedly reduce the rate on one stale gap.
+In-order video fragments append to a contiguous encoded buffer. Reordered
+frames use a second bounded buffer for sorting. See the [transport and client
+audit](../docs/evoparseq-session-audit.md) for remaining limits.
 Frame assembly deadlines account for serialization and RTT; frames that cannot
 fit within one second at the operator cap fail explicitly. An already-encoded
 frame that no longer fits after adaptive backoff is dropped and requests an IDR
@@ -322,6 +328,14 @@ and `relay` are explicit test modes; `turn-udp`, `turn-tcp` and `turn-tls` pin o
 carrier without retrying another. The host can wait indefinitely while idle;
 an active signaling transaction has a 30-second response deadline. Unrelated
 relay traffic is processed in bounded batches without terminating the listener.
+
+Leave `serve` running between attempts. One paired client can stream at a
+time. After rejection, setup failure, disconnect or terminal ICE failure,
+the process returns to the same authenticated inbox. Each session gets fresh
+ICE, DTLS, congestion and capture state. The host closes media before accepting
+the next client. If the idle inbox fails, it retries opening after two seconds.
+Initial startup errors are reported to the caller. Use Ctrl+C to stop the
+console process and restart it after changing the settings or paired key.
 
 TURN is allocated only by the receiver. Configure Cloudflare and select UDP,
 TCP or TLS in the [native client Network settings](../client/README.md).

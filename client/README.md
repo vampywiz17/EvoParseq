@@ -1,8 +1,7 @@
 # EvoParseq native client
 
 This is the next EvoParseq client on `codex/experimental-windows-host`. It
-connects only to the independent EvoParseq host. No account login, Parsec/Phaze
-session runtime, lowlat SDK or browser is linked into this executable.
+connects only to the independent EvoParseq host. Pairing uses public keys only.
 
 Run **EvoParseq.exe**, select **Add host**, and enter the host's public key
 (64-character hex or `npub`). The list is saved locally. **My client key** and
@@ -29,8 +28,8 @@ Cloudflare key, credentials or allocation. No manual relay list is required.
 F11 toggles fullscreen. Esc exits fullscreen or disconnects. The draggable,
 translucent session icon opens the session panel. Closing the video window
 requests cancellation; its graphics surface remains alive until the shared
-decoder has released its resources. The current host serve process still
-handles one session; restart it before the next connection.
+decoder has released its resources. The host accepts one session at a time and waits
+for the next client after disconnect. Stop it with Ctrl+C.
 
 H.264 uses the existing Media Foundation/D3D11 decoder and GPU presentation
 backend. Its HEVC/profile/color-format capability code is retained for later
@@ -104,8 +103,8 @@ cargo build --locked --release --manifest-path client/Cargo.toml
 CI publishes `EvoParseq-native-client-win64`. Shared Rust contains host validation,
 storage decisions, presentation copy, bounds and protocol policy. Win32 adapters
 own widgets and OS clipboard operations; existing documented media APIs own
-decoded surfaces. Protocol-specific legacy source remains outside this client's
-dependency graph for retained regression coverage and reusable platform backends.
+decoded surfaces. The shared modules also contain unused settings and framing code.
+See the [source and binary audit](../docs/evoparseq-session-audit.md) for scope.
 
 ## Cloudflare and TURN video tests
 
@@ -122,7 +121,7 @@ For a forced video test choose **TURN test: UDP**, **TURN test: TCP** or
 only its selected relay carrier, with no silent direct or carrier fallback.
 The selected authenticated ICE connection must have a local relay candidate.
 UDP uses port 3478, TCP 3478 and TLS 443. Client and host must both be updated
-for signaling v4; restart the current one-session host before each test.
+for signaling v4. Leave the host running between tests.
 No separate diagnostic receiver or host-side Cloudflare setup is needed.
 
 Credentials are requested lazily only for a TURN attempt. Direct connection

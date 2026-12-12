@@ -1504,3 +1504,137 @@ async fn relay_credentials_precede_connect_and_direct_never_requests_them() {
     assert!(!format!("{error:#}").contains("synthetic credential failure"));
     assert_eq!(provider.calls.len(), 3);
 }
+#[cfg(windows)]
+#[tokio::test]
+async fn host_accepts_two_sessions_after_rejection_and_releases_idle_capture() {
+    use crate::{
+        config::Video,
+        media::{Source, Worker},
+        route::Attempt,
+        transport::Endpoint,
+    };
+    struct Still(bool, tokio::sync::mpsc::UnboundedSender<()>);
+    impl Drop for Still {
+        fn drop(&mut self) {
+            self.1.send(()).unwrap();
+        }
+    }
+    impl Source for Still {
+        fn poll(&mut self) -> Result<Option<Vec<u8>>> {
+            if std::mem::take(&mut self.0) {
+                return Ok(Some(vec![0, 0, 1, 0x65, 7]));
+            }
+            std::thread::sleep(Duration::from_millis(2));
+            Ok(None)
+        }
+        fn request_keyframe(&self) -> Result<()> {
+            Ok(())
+        }
+        fn set_bitrate(&mut self, _: u32) -> Result<()> {
+            Ok(())
+        }
+    }
+    let f = Fixture::new(3).await;
+    let a = Keys::generate();
+    let b = Keys::generate();
+    let mut client = Mailbox::empty(a.clone(), b.public_key(), false);
+    let mut host = Mailbox::empty(b, a.public_key(), false);
+    for m in [&mut client, &mut host] {
+        m.instance = Some(session_id().unwrap());
+        assert!(m.attach(0, f.network.open(&f.urls[0]).await.unwrap()).await);
+    }
+    let mut client = Inbox::Manual(Box::new(client));
+    let (release, mut released) = tokio::sync::mpsc::unbounded_channel();
+    let (stop, wait) = tokio::sync::oneshot::channel();
+    let video = Video {
+        fps: 30,
+        ..Video::default()
+    };
+    let server = crate::session::serve_sessions(
+        video,
+        Inbox::Manual(Box::new(host)),
+        true,
+        |_| {
+            let tx = release.clone();
+            Worker::spawn(move || Ok(Still(true, tx)))
+        },
+        async {
+            wait.await?;
+            Ok(())
+        },
+        || async { panic!("healthy mailbox must be reused") },
+    );
+    let peer = async {
+        for fps in [60, 30, 30] {
+            let id = session_id()?;
+            let requested = Video { fps, ..video };
+            client.request(&id, 0, requested).await?;
+            let offer = client.offer(&id, 0, requested).await?;
+            if fps == 60 {
+                assert!(matches!(offer.body, Body::Reject));
+                continue;
+            }
+            let Body::Offer { description } = offer.body else {
+                panic!("missing offer")
+            };
+            let endpoint = Endpoint::new(Attempt::Direct, None, true).await?;
+            client
+                .send(&Signal::new(
+                    id,
+                    Body::Answer {
+                        description: endpoint.description().await?,
+                    },
+                )?)
+                .await?;
+            let conn = endpoint.establish(&description, true).await?;
+            let mut packet = [0; 1100];
+            let n = conn.read(&mut packet, None).await?;
+            let (header, data) = crate::protocol::Header::decode(&packet[..n])?;
+            assert_eq!((header.sequence, header.frame), (0, 0));
+            assert_eq!(data, [0, 0, 1, 0x65, 7]);
+            conn.close().await?;
+            assert_eq!(released.recv().await, Some(()));
+            endpoint.close().await;
+        }
+        stop.send(()).unwrap();
+        Ok::<_, anyhow::Error>(())
+    };
+    tokio::time::timeout(Duration::from_secs(12), async {
+        tokio::try_join!(server, peer)
+    })
+    .await
+    .unwrap()
+    .unwrap();
+}
+
+#[cfg(windows)]
+#[tokio::test(start_paused = true)]
+async fn lost_idle_inbox_retries_with_delay_and_can_stop_during_backoff() {
+    let keys = Keys::generate();
+    let peer = Keys::generate().public_key();
+    let offline = || {
+        let mut m = Mailbox::empty(keys.clone(), peer, false);
+        m.instance = Some(session_id().unwrap());
+        Inbox::Manual(Box::new(m))
+    };
+    let attempts = std::cell::Cell::new(0);
+    let server = crate::session::serve_sessions(
+        crate::config::Video::default(),
+        offline(),
+        true,
+        |_| panic!("no authenticated request"),
+        async {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            Ok(())
+        },
+        || async {
+            attempts.set(attempts.get() + 1);
+            if attempts.get() == 1 {
+                anyhow::bail!("still offline")
+            }
+            Ok(offline())
+        },
+    );
+    server.await.unwrap();
+    assert_eq!(attempts.get(), 2);
+}

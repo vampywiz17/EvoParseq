@@ -210,73 +210,196 @@ pub(crate) async fn await_request(mailbox: &mut Inbox) -> Result<Signal> {
     }
 }
 pub async fn serve(settings: &Settings) -> Result<()> {
-    let mut mailbox = mailbox(settings).await?;
+    serve_sessions(
+        settings.video,
+        mailbox(settings).await?,
+        false,
+        capture,
+        async { Ok(tokio::signal::ctrl_c().await?) },
+        || mailbox(settings),
+    )
+    .await
+}
+
+fn capture(video: Video) -> Worker {
+    Worker::spawn(move || crate::windows::Capture::open(video))
+}
+
+pub(crate) async fn serve_sessions<F: std::future::Future<Output = Result<Inbox>>>(
+    limit: Video,
+    mut inbox: Inbox,
+    loopback: bool,
+    start: impl Fn(Video) -> Worker,
+    stop: impl std::future::Future<Output = Result<()>>,
+    reopen: impl Fn() -> F,
+) -> Result<()> {
+    tokio::pin!(stop);
     loop {
-        let request = tokio::select! {result=await_request(&mut mailbox)=>result?,_=tokio::signal::ctrl_c()=>return Ok(())};
+        println!("Waiting for a paired EvoParseq client...");
+        let request = tokio::select! { biased;
+            result=&mut stop=>return result,
+            result=await_request(&mut inbox)=>result
+        };
+        let Ok(request) = request else {
+            eprintln!("Signaling unavailable. Reconnecting...");
+            inbox = tokio::select! { result=&mut stop=>return result, inbox=async {
+                loop {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    if let Ok(next)=reopen().await {break next;}
+                }
+            }=>inbox };
+            continue;
+        };
+        // Own both handles outside the cancellable future. Drop the driver
+        // and capture worker before closing DTLS, then the ICE agent.
+        let mut session = HostSession::default();
+        let outcome = tokio::select! { biased;
+            result=&mut stop=>Control::Stop(result),
+            result=session.run(&mut inbox,request,limit,loopback,&start)=>Control::Session(result),
+        };
+        session.close().await;
+        match outcome {
+            Control::Stop(result) => return result,
+            Control::Session(Err(error))
+                if matches!(
+                    error.downcast_ref::<dtls::Error>(),
+                    Some(dtls::Error::ErrAlertFatalOrClose)
+                ) =>
+            {
+                println!("Peer closed the DTLS session or sent a fatal alert.")
+            }
+            Control::Session(Err(error)) => eprintln!("Session ended ({error})."),
+            Control::Session(Ok(())) => println!("Session finished."),
+        }
+    }
+}
+
+#[derive(Default)]
+struct HostSession {
+    transport: Option<Endpoint>,
+    active: Option<DTLSConn>,
+}
+impl HostSession {
+    async fn close(self) {
+        if let Some(connection) = self.active {
+            let _ = connection.close().await;
+        }
+        if let Some(endpoint) = self.transport {
+            endpoint.close().await;
+        }
+    }
+    async fn run(
+        &mut self,
+        mailbox: &mut Inbox,
+        request: Signal,
+        limit: Video,
+        loopback: bool,
+        start: &impl Fn(Video) -> Worker,
+    ) -> Result<()> {
         let Body::Connect {
             route: requested,
             video,
             ..
         } = request.body
         else {
-            continue;
+            bail!("expected connection request")
         };
         let attempt = route(requested)?;
-        if video.width > settings.video.width
-            || video.height > settings.video.height
-            || video.fps > settings.video.fps
-            || video.bitrate > settings.video.bitrate
+        if video.width > limit.width
+            || video.height > limit.height
+            || video.fps > limit.fps
+            || video.bitrate > limit.bitrate
         {
-            mailbox
+            return mailbox
                 .send(&Signal::new(request.session, Body::Reject)?)
-                .await?;
-            continue;
+                .await;
         }
-        // The receiver alone allocates TURN. This full ICE endpoint reaches the
-        // peer's advertised relay using ordinary UDP and needs no TURN secret.
-        let endpoint = Endpoint::new(Attempt::Direct, None, false).await?;
-        let result=async {
-            let mut gathering=endpoint.start_gathering()?;
-            let description=match step("ice_initial_candidates",gathering.initial(&endpoint)).await {
-                Ok(description)=>description,
-                Err(error) if error.is::<Unreachable>()=>{
-                    mailbox.send(&Signal::new(request.session.clone(),Body::Unavailable)?).await?;
-                    return Err(error);
-                }
-                Err(error)=>return Err(error),
-            };
-            let local_candidates=description.candidates.clone();
-            step("nostr_offer_publish",mailbox.send(&Signal::new(request.session.clone(),Body::Offer {description})?)).await?;
-            let (description,pending)=step("nostr_answer_wait",candidates::answer(&mut mailbox,&request.session)).await?;
-            endpoint.prepare_remote(&description)?;
-            let mut remote=crate::candidate_exchange::Remote::new(description.candidates.clone())?;
-            if let Some(snapshot)=pending {let added=remote.accept(&snapshot)?;endpoint.add_candidates(&snapshot.candidates[added])?;}
-            let driver=candidates::Driver {endpoint:&endpoint,mailbox:&mut mailbox,gathering,
-                local:crate::candidate_exchange::Snapshot{candidates:local_candidates,complete:false},remote,session:&request.session};
-            let control=driver.run();tokio::pin!(control);
-            let connection=tokio::select!{result=endpoint.establish_prepared(&description,false)=>result?,_=&mut control=>bail!("candidate driver stopped")};
-            let datagram=crate::negotiation::Hello::implemented().negotiate(&crate::negotiation::Hello::decode(&description.hello)?,crate::negotiation::H264)?.max_datagram;
-            println!("Authenticated EvoParseq H.264; route={}; requested_client_carrier={attempt:?}",crate::route::host_route_evidence(endpoint.selected_route(),attempt));
-            let result=tokio::select! {result=send_video(&connection,video,datagram)=>result,_=&mut control=>bail!("candidate driver stopped"),result=tokio::signal::ctrl_c()=>result.map_err(Into::into)};
-            let _=connection.close().await;result
-        }.await;
-        endpoint.close().await;
-        match result {
-            Err(error) if error.is::<Unreachable>() => continue,
-            other => return other,
+        // TURN allocation belongs to the receiver alone.
+        let endpoint = &*self
+            .transport
+            .insert(Endpoint::new(Attempt::Direct, None, loopback).await?);
+        let failed = ice_failure(endpoint);
+        let mut gathering = endpoint.start_gathering()?;
+        let description = match step("ice_initial_candidates", gathering.initial(endpoint)).await {
+            Ok(description) => description,
+            Err(error) if error.is::<Unreachable>() => {
+                mailbox
+                    .send(&Signal::new(request.session.clone(), Body::Unavailable)?)
+                    .await?;
+                return Err(error);
+            }
+            Err(error) => return Err(error),
+        };
+        let local_candidates = description.candidates.clone();
+        step(
+            "nostr_offer_publish",
+            mailbox.send(&Signal::new(
+                request.session.clone(),
+                Body::Offer { description },
+            )?),
+        )
+        .await?;
+        let (description, pending) = step(
+            "nostr_answer_wait",
+            candidates::answer(mailbox, &request.session),
+        )
+        .await?;
+        endpoint.prepare_remote(&description)?;
+        let mut remote = crate::candidate_exchange::Remote::new(description.candidates.clone())?;
+        if let Some(snapshot) = pending {
+            let added = remote.accept(&snapshot)?;
+            endpoint.add_candidates(&snapshot.candidates[added])?;
+        }
+        let driver = candidates::Driver {
+            endpoint,
+            mailbox,
+            gathering,
+            local: crate::candidate_exchange::Snapshot {
+                candidates: local_candidates,
+                complete: false,
+            },
+            remote,
+            session: &request.session,
+        };
+        let control = driver.run();
+        tokio::pin!(control);
+        let connection=&*self.active.insert(tokio::select!{result=endpoint.establish_prepared(&description,false)=>result?,_=&mut control=>bail!("candidate driver stopped")});
+        let datagram = crate::negotiation::Hello::implemented()
+            .negotiate(
+                &crate::negotiation::Hello::decode(&description.hello)?,
+                crate::negotiation::H264,
+            )?
+            .max_datagram;
+        println!(
+            "Authenticated EvoParseq H.264; route={}; requested_client_carrier={attempt:?}",
+            crate::route::host_route_evidence(endpoint.selected_route(), attempt)
+        );
+        tokio::select! {
+            result=send_worker(connection,video,datagram,start(video))=>result,
+            _=&mut control=>bail!("candidate driver stopped"),
+            _=failed.notified()=>bail!("ICE connection failed"),
         }
     }
 }
-
-async fn send_video(connection: &DTLSConn, video: Video, datagram: u16) -> Result<()> {
-    send_worker(
-        connection,
-        video,
-        datagram,
-        Worker::spawn(move || crate::windows::Capture::open(video)),
-    )
-    .await
+enum Control {
+    Stop(Result<()>),
+    Session(Result<()>),
 }
+
+fn ice_failure(endpoint: &Endpoint) -> std::sync::Arc<tokio::sync::Notify> {
+    let failed = std::sync::Arc::new(tokio::sync::Notify::new());
+    let signal = failed.clone();
+    endpoint
+        .agent
+        .on_connection_state_change(Box::new(move |state| {
+            if state == webrtc_ice::state::ConnectionState::Failed {
+                signal.notify_one();
+            }
+            Box::pin(async {})
+        }));
+    failed
+}
+
 async fn send_worker(
     connection: &DTLSConn,
     video: Video,
@@ -353,10 +476,10 @@ async fn send_worker(
                     pending=None;need_idr=true;worker.force.store(true,Ordering::Relaxed);continue;
                 }
                 let end=(sending.offset+payload_limit).min(sending.bytes.len());
+                let at=pacer.schedule(now,crate::protocol::HEADER+(end-sending.offset)+64)?;
+                if at>now {wake=start+Duration::from_micros(at);continue;}
                 sending.header.sequence=sequence;
                 sending.header.encode(&sending.bytes[sending.offset..end],&mut packet)?;
-                let at=pacer.schedule(now,packet.len()+64)?;
-                if at>now {wake=start+Duration::from_micros(at);continue;}
                 connection.write(&packet,Some(Duration::from_secs(2))).await?;
                 controller.sent(sequence,packet.len()+64,start.elapsed().as_micros().min(u64::MAX as u128) as u64)?;
                 sequence=sequence.wrapping_add(1);sending.offset=end;sending.header.part+=1;
@@ -419,6 +542,30 @@ async fn receive_frames(
             .chain(want_idr.then_some(last_request.saturating_add(100_000)))
             .min();
         tokio::select! {
+        biased;
+        _=async {let deadline=start+Duration::from_micros(next.unwrap_or(0));if deadline>Instant::now(){tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;}},if next.is_some()=>{
+            let now=start.elapsed().as_micros().min(u64::MAX as u128) as u64;
+            if assembly.expire(now){want_idr=true;}
+            let request=want_idr && (last_request==0 || now.saturating_sub(last_request)>=100_000);
+            if cadence.due().is_none() && !request {continue;}
+            Header {
+                channel: Channel::Feedback,
+                keyframe: false,
+                sequence,
+                frame: 0,
+                part: 0,
+                parts: 1,
+                timestamp_us: 0,
+                generation: 0,
+                budget_10ms: 0,
+            }
+            .encode(&Feedback {ack,delay_us:now.saturating_sub(newest_at).min(100_000) as u32,request_idr:request}.encode()?, &mut feedback)?;
+            connection
+                .write(&feedback, Some(Duration::from_secs(2)))
+                .await?;
+            sequence = sequence.wrapping_add(1);
+            cadence.sent();if request {last_request=now;}
+        }
         received=connection.read(&mut packet,None)=>{
         let length = received?;
         ensure!(
@@ -453,29 +600,6 @@ async fn receive_frames(
             }
         }
         if assembly.needs_keyframe() && !header.keyframe {want_idr=true;cadence.force(now);}
-        }
-        _=tokio::time::sleep_until(tokio::time::Instant::from_std(start+Duration::from_micros(next.unwrap_or(0)))),if next.is_some()=>{
-            let now=start.elapsed().as_micros().min(u64::MAX as u128) as u64;
-            if assembly.expire(now){want_idr=true;}
-            let request=want_idr && (last_request==0 || now.saturating_sub(last_request)>=100_000);
-            if cadence.due().is_none() && !request {continue;}
-            Header {
-                channel: Channel::Feedback,
-                keyframe: false,
-                sequence,
-                frame: 0,
-                part: 0,
-                parts: 1,
-                timestamp_us: 0,
-                generation: 0,
-                budget_10ms: 0,
-            }
-            .encode(&Feedback {ack,delay_us:now.saturating_sub(newest_at).min(100_000) as u32,request_idr:request}.encode()?, &mut feedback)?;
-            connection
-                .write(&feedback, Some(Duration::from_secs(2)))
-                .await?;
-            sequence = sequence.wrapping_add(1);
-            cadence.sent();if request {last_request=now;}
         }
         }
     }

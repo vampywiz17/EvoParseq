@@ -1,7 +1,7 @@
 //! EvoParseq v1, independent wire format; only carried inside authenticated encryption.
 //! No BUD/Phaze wire-compatibility or WebRTC application protocol is implied.
 use anyhow::{bail, ensure, Result};
-use std::collections::BTreeMap;
+use std::ops::Range;
 
 pub const VERSION: u8 = 1;
 pub const HEADER: usize = 32;
@@ -110,8 +110,10 @@ pub struct Assembly {
     keyframe: bool,
     timestamp: u64,
     parts: u16,
-    fragments: BTreeMap<u16, Vec<u8>>,
-    bytes: usize,
+    fragments: Vec<Range<usize>>,
+    encoded: Vec<u8>,
+    received: u16,
+    reordered: bool,
     started_us: u64,
     deadline_us: u64,
     active_deadline_us: u64,
@@ -130,8 +132,10 @@ impl Assembly {
             keyframe: false,
             timestamp: 0,
             parts: 0,
-            fragments: BTreeMap::new(),
-            bytes: 0,
+            fragments: Vec::new(),
+            encoded: Vec::new(),
+            received: 0,
+            reordered: false,
             started_us: 0,
             deadline_us,
             active_deadline_us: deadline_us,
@@ -151,7 +155,9 @@ impl Assembly {
             && now_us.saturating_sub(self.started_us) >= self.active_deadline_us
         {
             self.fragments.clear();
-            self.bytes = 0;
+            self.encoded.clear();
+            self.received = 0;
+            self.reordered = false;
             self.needs_keyframe = true;
             return true;
         }
@@ -188,7 +194,9 @@ impl Assembly {
                 self.needs_keyframe = true;
             }
             self.fragments.clear();
-            self.bytes = 0;
+            self.encoded.clear();
+            self.received = 0;
+            self.reordered = false;
             self.generation = Some(h.generation);
             self.frame = Some(h.frame);
             self.keyframe = h.keyframe;
@@ -212,25 +220,53 @@ impl Assembly {
         if self.needs_keyframe && !h.keyframe {
             return Ok(None);
         }
-        if let Some(previous) = self.fragments.get(&h.part) {
-            ensure!(previous == payload, "conflicting duplicate fragment");
+        self.append(h.part, payload)
+    }
+
+    fn append(&mut self, part: u16, payload: &[u8]) -> Result<Option<Vec<u8>>> {
+        // Part counts and non-empty payloads were validated by Header.
+        // Store ranges in arrival order's backing buffer. A zero-length
+        // range marks an absent part, even if a later part arrived first.
+        if self.fragments.is_empty() {
+            self.fragments.resize(usize::from(self.parts), 0..0);
+            let estimate = (payload.len() * usize::from(self.parts)).min(MAX_FRAME);
+            self.encoded.reserve_exact(estimate);
+        }
+        let slot = &mut self.fragments[usize::from(part)];
+        if slot.end != 0 {
+            ensure!(
+                &self.encoded[slot.clone()] == payload,
+                "conflicting duplicate fragment"
+            );
             return Ok(None);
         }
-        ensure!(
-            self.bytes + payload.len() <= MAX_FRAME,
-            "access unit exceeds memory limit"
-        );
-        self.fragments.insert(h.part, payload.to_vec());
-        self.bytes += payload.len();
-        if self.fragments.len() != usize::from(self.parts) {
+        let offset = self.encoded.len();
+        let end = offset + payload.len();
+        ensure!(end <= MAX_FRAME, "access unit exceeds memory limit");
+        if end > self.encoded.capacity() {
+            let target = end
+                .max(self.encoded.capacity().saturating_mul(2))
+                .min(MAX_FRAME);
+            self.encoded.reserve_exact(target - offset);
+        }
+        self.encoded.extend_from_slice(payload);
+        *slot = offset..end;
+        self.reordered |= part != self.received;
+        self.received += 1;
+        if self.received != self.parts {
             return Ok(None);
         }
-        let mut frame = Vec::with_capacity(self.bytes);
-        for fragment in self.fragments.values() {
-            frame.extend_from_slice(fragment);
-        }
+        let frame = if self.reordered {
+            let mut sorted = Vec::with_capacity(end);
+            for range in &self.fragments {
+                sorted.extend_from_slice(&self.encoded[range.clone()]);
+            }
+            self.encoded.clear();
+            sorted
+        } else {
+            std::mem::take(&mut self.encoded)
+        };
         self.fragments.clear();
-        self.bytes = 0;
         self.needs_keyframe = false;
         Ok(Some(frame))
     }
@@ -288,6 +324,41 @@ mod tests {
             };
             control.encode(b"x", &mut b).unwrap();
             assert_eq!(Header::decode(&b).unwrap().0, control);
+        }
+    }
+    #[test]
+    fn ordered_delivery_transfers_the_encoded_buffer_and_reordering_preserves_variable_sizes() {
+        let mut a = Assembly::new(100_000).unwrap();
+        let h = Header {
+            parts: 3,
+            part: 0,
+            keyframe: true,
+            ..header()
+        };
+        assert!(a.push(h, b"abc", 0).unwrap().is_none());
+        let storage = a.encoded.as_ptr();
+        assert!(a.push(h, b"abc", 1).unwrap().is_none());
+        assert!(a.push(h, b"bad", 2).is_err());
+        assert!(a
+            .push(Header { part: 1, ..h }, b"def", 3)
+            .unwrap()
+            .is_none());
+        let data = a.push(Header { part: 2, ..h }, b"g", 4).unwrap().unwrap();
+        assert_eq!(data.as_ptr(), storage);
+        assert_eq!(data, b"abcdefg");
+        for (part, bytes) in [(2, &b"g"[..]), (0, b"abc"), (2, b"g"), (1, b"def")] {
+            let result = a
+                .push(
+                    Header {
+                        frame: h.frame + 1,
+                        part,
+                        ..h
+                    },
+                    bytes,
+                    5,
+                )
+                .unwrap();
+            assert_eq!(result.as_deref(), (part == 1).then_some(data.as_slice()));
         }
     }
     #[test]
