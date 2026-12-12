@@ -1446,3 +1446,61 @@ async fn fresh_catalogue_replaces_old_standbys_and_bounds_health_history() {
     assert_eq!(am.cache.candidates, previous);
     assert_eq!(am.active_urls(), active);
 }
+
+#[cfg(windows)]
+#[tokio::test]
+async fn relay_credentials_precede_connect_and_direct_never_requests_them() {
+    use crate::{
+        route::Attempt,
+        transport::{Turn, TurnProvider},
+    };
+    struct FailingProvider {
+        calls: Vec<Attempt>,
+    }
+    impl TurnProvider for FailingProvider {
+        fn available(&self) -> bool {
+            true
+        }
+        async fn credentials(&mut self, attempt: Attempt) -> Result<Turn> {
+            self.calls.push(attempt);
+            bail!("synthetic credential failure before Connect")
+        }
+    }
+    let mut inbox = Inbox::Manual(Box::new(Mailbox::empty(
+        Keys::generate(),
+        Keys::generate().public_key(),
+        false,
+    )));
+    let mut provider = FailingProvider { calls: Vec::new() };
+    for attempt in [Attempt::TurnUdp, Attempt::TurnTcp, Attempt::TurnTls] {
+        let error = crate::session::request_offer(
+            &mut inbox,
+            &session_id().unwrap(),
+            attempt,
+            crate::config::Video::default(),
+            &mut provider,
+        )
+        .await
+        .err()
+        .unwrap();
+        // An empty inbox cannot send Discover/Connect. The provider's error
+        // must win before signaling starts the remote host's answer window.
+        assert!(format!("{error:#}").contains("synthetic credential failure before Connect"));
+    }
+    assert_eq!(
+        provider.calls,
+        [Attempt::TurnUdp, Attempt::TurnTcp, Attempt::TurnTls]
+    );
+    let error = crate::session::request_offer(
+        &mut inbox,
+        &session_id().unwrap(),
+        Attempt::Direct,
+        crate::config::Video::default(),
+        &mut provider,
+    )
+    .await
+    .err()
+    .unwrap();
+    assert!(!format!("{error:#}").contains("synthetic credential failure"));
+    assert_eq!(provider.calls.len(), 3);
+}

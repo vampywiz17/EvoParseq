@@ -13,7 +13,7 @@ use crate::{
     recovery::{Ack, AckCadence, Pacer},
     route::{Attempt, Failure, Plan},
     signaling::{session_id, Body, Inbox, Signal},
-    transport::{Endpoint, EnvironmentTurn, TurnProvider, Unreachable},
+    transport::{Endpoint, EnvironmentTurn, Turn, TurnProvider, Unreachable},
 };
 use anyhow::{anyhow, bail, ensure, Result};
 use dtls::conn::DTLSConn;
@@ -101,6 +101,31 @@ pub async fn receive_into(
 ) -> Result<()> {
     receive_into_with_turn(settings, sink, stop, &mut EnvironmentTurn).await
 }
+/// Prepare the allocating peer before Connect starts the host's answer deadline.
+pub(crate) async fn request_offer(
+    mailbox: &mut Inbox,
+    id: &str,
+    attempt: Attempt,
+    video: Video,
+    provider: &mut impl TurnProvider,
+) -> Result<(Signal, Option<Turn>)> {
+    let turn = if attempt == Attempt::Direct {
+        None
+    } else {
+        Some(step("turn_credentials", provider.credentials(attempt)).await?)
+    };
+    step(
+        "nostr_connect_request",
+        mailbox.request(id, route_id(attempt), video),
+    )
+    .await?;
+    let offer = step(
+        "nostr_offer_wait",
+        mailbox.offer(id, route_id(attempt), video),
+    )
+    .await?;
+    Ok((offer, turn))
+}
 pub async fn receive_into_with_turn(
     settings: &Settings,
     sink: &mut impl VideoSink,
@@ -114,10 +139,8 @@ pub async fn receive_into_with_turn(
     while let Some(attempt) = plan.current() {
         let id = session_id()?;
         log::info!(target:crate::diagnostics::TARGET,"connect_request=started trace={}",crate::diagnostics::trace(&id));
-        let offer = tokio::select! {result=&mut stop=>return result,result=async {step("nostr_connect_request",mailbox
-            .request(&id,route_id(attempt),settings.video))
-            .await?;
-        step("nostr_offer_wait",mailbox.offer(&id,route_id(attempt),settings.video)).await}=>result?};
+        let (offer, turn) = tokio::select! {result=&mut stop=>return result,
+        result=request_offer(&mut mailbox,&id,attempt,settings.video,provider)=>result?};
         if matches!(offer.body, Body::Unavailable) {
             log::warn!(target:crate::diagnostics::TARGET,"host_reported_route_unavailable=true");
             plan.failed(Failure::Unreachable);
@@ -126,10 +149,8 @@ pub async fn receive_into_with_turn(
         let Body::Offer { description } = offer.body else {
             bail!("host rejected the connection attempt");
         };
-        let endpoint = tokio::select! { result=&mut stop=>return result, result=async {
-            let turn=if attempt==Attempt::Direct {None} else {Some(step("turn_credentials",provider.credentials(attempt)).await?)};
-            step("ice_agent_create",Endpoint::new(attempt,turn.as_ref(),false)).await
-        }=>result?};
+        let endpoint = tokio::select! { result=&mut stop=>return result,
+        result=step("ice_agent_create",Endpoint::new(attempt,turn.as_ref(),false))=>result?};
         let mut active = None;
         let result = tokio::select! {result=&mut stop=>result,result=async {
             let mut gathering=endpoint.start_gathering()?;
