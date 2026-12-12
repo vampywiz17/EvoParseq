@@ -1,5 +1,7 @@
 //! UI-thread HWND ownership; video workers only read atomics or post messages.
-use super::{controls::wide, session_badge};
+fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(Some(0)).collect()
+}
 use crate::{
     connection_settings::{GpuPreference, PresentationMode},
     video_output::Snapshot,
@@ -19,6 +21,7 @@ use windows_sys::Win32::{
     UI::WindowsAndMessaging::*,
 };
 
+const FULLSCREEN: u32 = WM_APP + 13;
 const READY: u32 = WM_APP + 10;
 const CURSOR_CHANGED: u32 = WM_APP + 12;
 const DESTROY: u32 = WM_APP + 11;
@@ -27,13 +30,11 @@ pub struct Window {
     pub local: Mutex<String>,
     pointer_position: Mutex<Option<(i16, i16)>>,
     thread: u32,
-    status_target: AtomicUsize,
     handle: AtomicUsize,
     surface: AtomicUsize,
     pub closing: AtomicBool,
     pub display_stream: AtomicUsize,
     pub video_report: Mutex<Option<Snapshot>>,
-    pub native_session_button: AtomicUsize,
     generation: Mutex<u64>,
     ready: AtomicBool,
     fullscreen: AtomicBool,
@@ -46,13 +47,11 @@ impl Window {
             local: Default::default(),
             pointer_position: Default::default(),
             thread: unsafe { GetCurrentThreadId() },
-            status_target: AtomicUsize::new(0),
             handle: AtomicUsize::new(0),
             surface: AtomicUsize::new(0),
             closing: AtomicBool::new(false),
             display_stream: AtomicUsize::new(0),
             video_report: Mutex::new(None),
-            native_session_button: AtomicUsize::new(0),
             generation: Mutex::new(0),
             ready: AtomicBool::new(false),
             fullscreen: AtomicBool::new(false),
@@ -113,7 +112,6 @@ impl Window {
                 anyhow::bail!("Cannot create video surface");
             }
             window.surface.store(surface as usize, Ordering::Release);
-            session_badge::install(&window);
             ShowWindow(hwnd, SW_SHOW);
             layout(&window);
         }
@@ -204,10 +202,12 @@ impl Window {
     pub(crate) fn ready(&self) -> bool {
         self.ready.load(Ordering::Acquire)
     }
-    pub(super) fn set_status_target(&self, target: HWND) {
-        self.status_target.store(target as usize, Ordering::Release);
+    pub fn fullscreen(&self) {
+        unsafe {
+            PostMessageW(self.handle(), FULLSCREEN, 0, 0);
+        }
     }
-    pub(super) fn request_stop(&self) {
+    pub fn request_stop(&self) {
         self.closing.store(true, Ordering::Release);
     }
     unsafe fn toggle_fullscreen(&self) {
@@ -277,11 +277,6 @@ unsafe fn layout(window: &Window) {
         r.bottom,
         1,
     );
-    let badge = window.native_session_button.load(Ordering::Acquire) as HWND;
-    if !badge.is_null() {
-        session_badge::position(badge, Some(HWND_TOP));
-        ShowWindow(badge, SW_SHOWNOACTIVATE);
-    }
 }
 unsafe fn map_pointer_screen(window: &Window, hwnd: HWND, mut p: POINT) -> Option<(u16, u16)> {
     if ScreenToClient(hwnd, &mut p) == 0 {
@@ -379,6 +374,10 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 return 0;
             }
             WM_SIZE | WM_MOVE => layout(window),
+            FULLSCREEN => {
+                window.toggle_fullscreen();
+                return 0;
+            }
             WM_KEYDOWN if wp == 0x7a => {
                 window.toggle_fullscreen();
                 return 0;
@@ -465,21 +464,9 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 }
                 return 0;
             }
-            WM_COMMAND if wp & 65535 == super::session_ui::OPEN => {
-                // The modal pump can dispatch session completion/WM_NCDESTROY.
-                // Retain this callback's owner until the panel returns.
-                Arc::increment_strong_count(pointer);
-                let keep_alive = Arc::from_raw(pointer);
-                super::session_ui::show(&keep_alive);
-                return 0;
-            }
             READY => {
                 if wp != 0 {
                     SetWindowTextW(hwnd, wide("EvoParseq").as_ptr());
-                    let target = window.status_target.load(Ordering::Acquire) as HWND;
-                    if !target.is_null() {
-                        PostMessageW(target, super::ui::VIDEO_READY, hwnd as usize, 0);
-                    }
                 }
                 return 0;
             }

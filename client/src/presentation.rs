@@ -1,73 +1,11 @@
 //! Canonical product copy/layout. Adapters never invent capability or metrics.
-pub const HOST_ACTIONS: [[i32; 4]; 4] = [
-    [32, 420, 140, 40],
-    [184, 420, 140, 40],
-    [336, 420, 140, 40],
-    [490, 420, 206, 40],
-];
-pub const ADD_TITLE: &str = "Add host";
-pub const HOST_NAME: &str = "Name";
-pub const STATS_TITLE: &str = "Connection stats";
-pub const SETTINGS_TITLE: &str = "Settings";
-pub const MENU: [&str; 5] = [
-    "Settings",
-    "Connection stats",
-    "Help",
-    "About EvoParseq",
-    "Check for updates",
-];
-pub const STATS:&str="NETWORK\r\nRoute: N/A\r\nRTT: N/A\r\nRX: N/A\r\n\r\nVIDEO\r\nCodec: N/A\r\nDecode: N/A\r\nPresentation: N/A\r\n\r\nAUDIO\r\nOutput: N/A";
-pub const SESSION_METRICS: &str =
-    "Decode CPU N/A | Encode N/A\r\nRTT N/A | RX N/A | D/P N/A/N/A fps";
-/// Read-only rows for unwired settings. Network controls use the shared network model.
-pub fn tab_rows(tab: usize) -> Vec<(&'static str, &'static str)> {
-    use crate::app_style::forms as f;
-    match tab {
-        1 => vec![
-            (f::VIDEO_GPU.label, "Automatic"),
-            (f::VIDEO_FORMAT.label, "H.264"),
-            (
-                f::VIDEO_PRESENTATION.label,
-                "Low latency (one queued presentation)",
-            ),
-            (f::CHROMA.label, "4:2:0"),
-            (f::AI_UPSCALING_EXPERIMENTAL.label, "Disabled"),
-            (f::MIRROR_DISPLAY.label, "Disabled"),
-        ],
-        2 => vec![
-            (f::PLAYBACK_BUFFER.label, "Unavailable"),
-            (f::AUDIO_FORMAT.label, "Unavailable"),
-            (f::SPEAKER_LAYOUT.label, "Unavailable"),
-        ],
-        3 => vec![(f::INPUT_MODE.label, "Unavailable")],
-        _ => Vec::new(),
-    }
-}
+pub const SESSION_METRICS: &str = "Decode N/A | Encode N/A | RTT N/A";
+pub const STATS: &str = "Network N/A\nVideo N/A\nAudio N/A";
 pub fn input_mode(index: usize) -> Option<u8> {
     [0, evoparseq_host::control::ABSOLUTE, 2, 1]
         .get(index)
         .copied()
 }
-pub const DEVICES: [(&str, &[&str]); 3] = [
-    (
-        "Keyboard and mouse",
-        &[
-            "Off",
-            "Windows absolute",
-            "Alluno VHID relative",
-            "Windows relative",
-        ],
-    ),
-    ("Host audio", &["Off", "Stereo PCM 48 kHz"]),
-    (
-        "Display",
-        &[
-            "Physical",
-            "Alluno virtual up to 720p",
-            "Alluno virtual at stream size",
-        ],
-    ),
-];
 pub fn local_metrics(snapshot: &crate::video_output::Snapshot) -> String {
     let t = &snapshot.local_timing;
     let ms = |m: &crate::video_output::Timing| {
@@ -167,24 +105,6 @@ mod tests {
     }
     #[test]
     fn product_descriptors_are_protocol_specific_and_unknown_metrics_stay_unknown() {
-        for tab in 1..4 {
-            let rows = tab_rows(tab);
-            assert!(!rows.is_empty());
-            for (label, value) in rows {
-                assert!(!label.is_empty() && !value.is_empty());
-                assert!(matches!(
-                    value,
-                    "Automatic"
-                        | "H.264"
-                        | "Low latency (one queued presentation)"
-                        | "4:2:0"
-                        | "Disabled"
-                        | "Unavailable"
-                ));
-            }
-        }
-        assert!(tab_rows(4).is_empty());
-        assert!(tab_rows(0).is_empty());
         assert!(STATS.contains("N/A"));
         let mut stats = evoparseq_host::control::Stats::default();
         assert!(host_metrics(&stats).contains("RTT N/A"));
@@ -196,6 +116,5 @@ mod tests {
         *p.route.lock().unwrap() = "TURN".into();
         assert!(connection_stats(&p, Some(&stats), "ok").contains("Route: TURN"));
         assert!(local_metrics(&Default::default()).contains("Decode N/A"));
-        assert_eq!(HOST_ACTIONS[3], crate::app_style::desktop::ACTIONS[2]);
     }
 }

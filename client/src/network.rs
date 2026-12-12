@@ -166,18 +166,13 @@ impl Draft {
         }
     }
 }
-pub const PROTOCOL_LABEL: &str = "Protocol";
-pub const PROTOCOL_NAME: &str = "EvoParseq";
-pub const KEY_LABEL: &str = crate::app_style::forms::TURN_KEY_ID.label;
-pub const TOKEN_LABEL: &str = crate::app_style::forms::API_TOKEN.label;
+pub const KEY_LABEL: &str = "Cloudflare TURN Key ID";
+pub const TOKEN_LABEL: &str = "TURN key API token";
 pub const TOKEN_HELP: &str = "The secret for this TURN key. Leave blank to keep your saved token.";
 pub const TTL_LABEL: &str = "Credential lifetime (seconds, 120–86400)";
 pub const ENABLE_LABEL: &str = "Use Cloudflare TURN fallback";
 pub const CACHE_LABEL: &str = "Reuse unexpired credentials until EvoParseq closes";
 pub const FORGET_LABEL: &str = "Forget saved token";
-pub const ROW_Y: [i32; 8] = [242, 314, 386, 458, 538, 650, 730, 786];
-pub const STATUS_RECT: [i32; 4] = [0, 194, 820, 40];
-pub const CONTENT_HEIGHT: i32 = 880;
 
 struct Cached {
     key_id: String,

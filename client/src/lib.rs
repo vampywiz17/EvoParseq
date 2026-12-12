@@ -1,9 +1,6 @@
 //! EvoParseq's native client. UI and platform operations remain adapters;
 //! this crate does not link the legacy streaming/authentication runtimes.
-#[path = "../../src-native/src/app_style.rs"]
-pub mod app_style;
 #[cfg(windows)]
-#[path = "../../src-native/src/branding.rs"]
 pub mod branding;
 #[path = "../../src-native/src/cloudflare_api.rs"]
 mod cloudflare_api;
@@ -11,6 +8,7 @@ mod cloudflare_api;
 pub mod codec_initialization;
 #[path = "../../src-native/src/presentation_settings.rs"]
 pub mod connection_settings;
+pub mod desktop;
 #[path = "../../src-native/src/event_log.rs"]
 pub mod event_log;
 #[path = "../../src-native/src/frame_timing.rs"]

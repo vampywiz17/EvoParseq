@@ -1,0 +1,211 @@
+//! Supported Win32 adapters for DWM material and the retained video HWND.
+use super::video_window::Window;
+use raw_window_handle::RawWindowHandle;
+use std::sync::{Arc, Mutex};
+use windows_sys::Win32::{
+    Foundation::*,
+    Graphics::{Dwm::*, Gdi::*},
+    UI::WindowsAndMessaging::*,
+};
+pub fn fatal(message: &str) {
+    unsafe {
+        let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<_>>();
+        MessageBoxW(
+            std::ptr::null_mut(),
+            wide(message).as_ptr(),
+            wide("EvoParseq").as_ptr(),
+            MB_OK | MB_ICONERROR,
+        );
+    }
+}
+pub fn material(raw: RawWindowHandle, dark: bool, overlay: bool) {
+    if let RawWindowHandle::Win32(raw) = raw {
+        unsafe {
+            let hwnd = raw.hwnd.get() as HWND;
+            let mode = i32::from(dark);
+            let backdrop = if overlay { 3u32 } else { 2u32 };
+            // Windows 11 can supply the native material. Older systems retain
+            // Iced's translucent fill when a documented DWM attribute is rejected.
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
+                (&mode as *const i32).cast(),
+                4,
+            );
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_SYSTEMBACKDROP_TYPE as u32,
+                (&backdrop as *const u32).cast(),
+                4,
+            );
+            let margins = windows_sys::Win32::UI::Controls::MARGINS {
+                cxLeftWidth: -1,
+                cxRightWidth: -1,
+                cyTopHeight: -1,
+                cyBottomHeight: -1,
+            };
+            let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Anchor {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+    pub visible: bool,
+}
+pub fn anchor(window: &Window, expanded: bool, overlay: Option<usize>) -> Option<Anchor> {
+    unsafe {
+        let hwnd = window.handle();
+        if hwnd.is_null() || IsWindow(hwnd) == 0 {
+            return None;
+        }
+        let mut r = RECT::default();
+        if GetClientRect(hwnd, &mut r) == 0 {
+            return None;
+        }
+        let mut p = POINT::default();
+        if ClientToScreen(hwnd, &mut p) == 0 {
+            return None;
+        }
+        let dpi = windows_sys::Win32::UI::HiDpi::GetDpiForWindow(hwnd).max(96) as f32 / 96.;
+        let (width, height) = crate::desktop::overlay_size(expanded);
+        let w = (width * dpi).round() as i32;
+        let h = (height * dpi).round() as i32;
+        let foreground = GetForegroundWindow() as usize;
+        Some(Anchor {
+            x: p.x + (r.right - w) / 2,
+            y: p.y + (18. * dpi) as i32,
+            width: w,
+            height: h,
+            visible: IsWindowVisible(hwnd) != 0
+                && IsIconic(hwnd) == 0
+                && (foreground == hwnd as usize || overlay == Some(foreground)),
+        })
+    }
+}
+pub fn position(raw: RawWindowHandle, anchor: Anchor) {
+    if let RawWindowHandle::Win32(raw) = raw {
+        unsafe {
+            SetWindowPos(
+                raw.hwnd.get() as HWND,
+                HWND_TOPMOST,
+                anchor.x,
+                anchor.y,
+                anchor.width,
+                anchor.height,
+                SWP_NOACTIVATE
+                    | if anchor.visible {
+                        SWP_SHOWWINDOW
+                    } else {
+                        SWP_HIDEWINDOW
+                    },
+            );
+        }
+    }
+}
+pub struct Session {
+    pub window: Arc<Window>,
+    pub result: Arc<Mutex<Option<Result<(), String>>>>,
+    owner: Option<std::thread::JoinHandle<()>>,
+}
+impl Session {
+    #[cfg(any(test, feature = "ui-preview"))]
+    pub(super) fn fixture(window: Arc<Window>) -> Self {
+        Self {
+            window,
+            result: Arc::new(Mutex::new(None)),
+            owner: None,
+        }
+    }
+
+    pub fn start(
+        settings: evoparseq_host::config::Settings,
+        network: crate::network::Settings,
+        turn: crate::network::Service,
+    ) -> anyhow::Result<Self> {
+        let (ready, rx) = std::sync::mpsc::sync_channel(1);
+        let result = Arc::new(Mutex::new(None));
+        let done = result.clone();
+        let owner = std::thread::Builder::new()
+            .name("evoparseq-video-ui".into())
+            .spawn(move || {
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                    || -> anyhow::Result<()> {
+                        let window = Window::create_native()?;
+                        if ready.send(window.clone()).is_err() {
+                            window.close();
+                            return Ok(());
+                        }
+                        let video = window.clone();
+                        let worker = std::thread::Builder::new()
+                            .name("evoparseq-session".into())
+                            .spawn(move || {
+                                let outcome =
+                                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                        crate::session::run(settings, network, turn, video.clone())
+                                    }))
+                                    .unwrap_or_else(|_| {
+                                        Err(anyhow::anyhow!("Session worker failed"))
+                                    });
+                                video.close();
+                                outcome
+                            });
+                        let worker = match worker {
+                            Ok(w) => w,
+                            Err(e) => {
+                                window.close();
+                                return Err(e.into());
+                            }
+                        };
+                        unsafe {
+                            let mut message = std::mem::zeroed();
+                            while !window.handle().is_null() {
+                                let n = GetMessageW(&mut message, std::ptr::null_mut(), 0, 0);
+                                if n <= 0 {
+                                    window.request_stop();
+                                    break;
+                                }
+                                TranslateMessage(&message);
+                                DispatchMessageW(&message);
+                            }
+                        }
+                        let outcome = worker
+                            .join()
+                            .map_err(|_| anyhow::anyhow!("Session worker stopped unexpectedly"))?;
+                        outcome
+                    },
+                ))
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("Video window stopped unexpectedly")));
+                *done.lock().unwrap() = Some(outcome.map_err(|e| format!("{e:#}")));
+            })?;
+        match rx.recv() {
+            Ok(window) => Ok(Self {
+                window,
+                result,
+                owner: Some(owner),
+            }),
+            Err(_) => {
+                let _ = owner.join();
+                anyhow::bail!("Cannot open the native video surface")
+            }
+        }
+    }
+    pub fn finished(&mut self) -> Option<Result<(), String>> {
+        let outcome = self.result.lock().unwrap().take()?;
+        if let Some(owner) = self.owner.take() {
+            let _ = owner.join();
+        }
+        Some(outcome)
+    }
+}
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.window.request_stop();
+        if let Some(owner) = self.owner.take() {
+            let _ = owner.join();
+        }
+    }
+}

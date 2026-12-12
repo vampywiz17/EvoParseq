@@ -1,8 +1,13 @@
-#[path = "../../../src-native/src/native_core/controls.rs"]
-mod controls;
-#[path = "../../../src-native/src/native_core/session_badge.rs"]
-mod session_badge;
-mod session_ui;
-mod ui;
+//! Iced owns every application widget. Native code only adapts Windows media.
+mod app;
+mod icons;
+mod platform;
+mod style;
 pub mod video_window;
-pub use ui::{run, show_error};
+mod view;
+pub use app::run;
+pub fn show_error(message: &str) {
+    platform::fatal(message);
+}
+#[cfg(any(test, feature = "ui-preview"))]
+pub mod preview;

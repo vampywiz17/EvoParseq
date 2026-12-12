@@ -1,0 +1,314 @@
+//! Isolated GUI preview. No real profiles, secrets, network or video capture.
+use super::{
+    app::{App, Message},
+    platform,
+    style::Palette,
+    video_window::Window,
+    view,
+};
+use crate::{
+    desktop::{Appearance, Page},
+    model::{Book, Host},
+};
+use iced::{window, Subscription, Task, Theme};
+use std::path::{Path, PathBuf};
+#[derive(Clone, Debug)]
+enum Event {
+    Open(window::Id),
+    Next,
+    Shot(window::Screenshot),
+    Ui(Message),
+}
+struct Preview {
+    app: App,
+    output: PathBuf,
+    stage: usize,
+    waiting: bool,
+}
+fn sample(directory: PathBuf, main: window::Id) -> App {
+    let mut book = Book::default();
+    for name in ["Studio PC", "Living room"] {
+        book.add(
+            Host::new(
+                name,
+                &nostr::prelude::Keys::generate().public_key().to_hex(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    }
+    let mut app = App::fixture(directory, book, main);
+    app.edit.selected = Some(0);
+    app
+}
+pub fn run(directory: &Path) -> anyhow::Result<()> {
+    std::fs::create_dir_all(directory)?;
+    let directory = directory.to_path_buf();
+    iced::daemon(
+        move || {
+            let (id, open) = window::open(window::Settings {
+                size: iced::Size::new(1120., 740.),
+                decorations: false,
+                transparent: true,
+                exit_on_close_request: false,
+                ..Default::default()
+            });
+            (
+                Preview {
+                    app: sample(directory.clone(), id),
+                    output: directory.clone(),
+                    stage: 0,
+                    waiting: false,
+                },
+                open.map(Event::Open),
+            )
+        },
+        Preview::update,
+        Preview::view,
+    )
+    .title(|_: &Preview, _| String::from("EvoParseq isolated GUI preview"))
+    .subscription(|_| {
+        Subscription::batch([
+            iced::time::every(std::time::Duration::from_secs(2)).map(|_| Event::Next),
+            window::close_requests().map(|_| Event::Ui(Message::Close(window::Id::unique()))),
+        ])
+    })
+    .theme(|p: &Preview, _| {
+        if p.app.book.appearance == Appearance::Dark {
+            Theme::Dark
+        } else {
+            Theme::Light
+        }
+    })
+    .style(|p: &Preview, _| iced::theme::Style {
+        background_color: iced::Color::TRANSPARENT,
+        text_color: Palette::new(p.app.book.appearance).fg,
+    })
+    .default_font(iced::Font::with_name("Segoe UI Variable Text"))
+    .antialiasing(true)
+    .run()?;
+    Ok(())
+}
+impl Preview {
+    fn view(&self, id: window::Id) -> iced::Element<'_, Event> {
+        view::view(&self.app, id).map(Event::Ui)
+    }
+
+    fn update(&mut self, event: Event) -> Task<Event> {
+        match event {
+            Event::Open(id) => return self.app.update(Message::Opened(id)).map(Event::Ui),
+            Event::Ui(message) => {
+                if matches!(message, Message::Close(_)) {
+                    return iced::exit();
+                }
+            }
+            Event::Next if !self.waiting => {
+                self.waiting = true;
+                return window::screenshot(self.app.overlay.unwrap_or(self.app.main))
+                    .map(Event::Shot);
+            }
+            Event::Next => {}
+            Event::Shot(shot) => {
+                let name = [
+                    "dark-main",
+                    "light-main",
+                    "dark-settings",
+                    "light-identity",
+                    "dark-overlay",
+                    "light-overlay",
+                    "light-stats",
+                    "dark-add",
+                ][self.stage];
+                write_bmp(&self.output.join(format!("{name}.bmp")), &shot)
+                    .expect("write isolated screenshot");
+                self.waiting = false;
+                self.stage += 1;
+                match self.stage {
+                    1 => self.app.book.appearance = Appearance::Light,
+                    2 => {
+                        self.app.book.appearance = Appearance::Dark;
+                        self.app.edit.page = Page::Settings;
+                    }
+                    3 => {
+                        self.app.book.appearance = Appearance::Light;
+                        self.app.edit.page = Page::Identity;
+                    }
+                    4 => {
+                        let window = Window::create_native().expect("isolated video HWND");
+                        unsafe {
+                            windows_sys::Win32::UI::WindowsAndMessaging::ShowWindow(
+                                window.handle(),
+                                windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE,
+                            );
+                        }
+                        *window.panel.stats.lock().unwrap() =
+                            Some(evoparseq_host::control::Stats {
+                                permissions: [true; 3],
+                                ..Default::default()
+                            });
+                        self.app.active = Some(platform::Session::fixture(window));
+                        self.app.expanded = true;
+                        self.app.book.appearance = Appearance::Dark;
+                        let (w, h) = crate::desktop::overlay_size(true);
+                        let (id, open) = window::open(window::Settings {
+                            size: iced::Size::new(w, h),
+                            decorations: false,
+                            transparent: true,
+                            exit_on_close_request: false,
+                            ..Default::default()
+                        });
+                        self.app.overlay = Some(id);
+                        return open.map(Event::Open);
+                    }
+                    5 => self.app.book.appearance = Appearance::Light,
+                    6 => {
+                        self.app.stats = true;
+                        self.app.expanded = false;
+                    }
+                    7 => {
+                        if let Some(active) = self.app.active.take() {
+                            active.window.close();
+                        }
+                        self.app.edit.page = Page::Add;
+                        self.app.book.appearance = Appearance::Dark;
+                        return self
+                            .app
+                            .overlay
+                            .take()
+                            .map_or_else(Task::none, window::close);
+                    }
+                    _ => {
+                        std::fs::write(
+                            self.output.join("COMPLETE.txt"),
+                            "8 isolated Iced screenshots captured",
+                        )
+                        .unwrap();
+                        return iced::exit();
+                    }
+                }
+            }
+        }
+        Task::none()
+    }
+}
+fn write_bmp(path: &Path, shot: &window::Screenshot) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut file = std::fs::File::create(path)?;
+    let size = 54 + shot.rgba.len() as u32;
+    file.write_all(b"BM")?;
+    file.write_all(&size.to_le_bytes())?;
+    file.write_all(&[0; 4])?;
+    file.write_all(&54u32.to_le_bytes())?;
+    file.write_all(&40u32.to_le_bytes())?;
+    file.write_all(&(shot.size.width as i32).to_le_bytes())?;
+    file.write_all(&(-(shot.size.height as i32)).to_le_bytes())?;
+    file.write_all(&1u16.to_le_bytes())?;
+    file.write_all(&32u16.to_le_bytes())?;
+    file.write_all(&[0; 24])?;
+    for rgba in shot.rgba.as_chunks::<4>().0 {
+        file.write_all(&[rgba[2], rgba[1], rgba[0], 255])?;
+    }
+    Ok(())
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn preview_writes_only_isolated_ui_frames_and_exits_after_all_states() {
+        let directory = std::env::temp_dir().join(format!(
+            "evo-iced-preview-test-{}",
+            evoparseq_host::signaling::session_id().unwrap()
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        let app = sample(directory.clone(), window::Id::unique());
+        let mut preview = Preview {
+            app,
+            output: directory.clone(),
+            stage: 0,
+            waiting: false,
+        };
+        let _ = preview.update(Event::Open(window::Id::unique()));
+        let _ = preview.update(Event::Next);
+        assert!(preview.waiting);
+        let _ = preview.update(Event::Next);
+        let shot = window::Screenshot::new(vec![100; 16], iced::Size::new(2, 2), 1.);
+        for _ in 0..8 {
+            let _ = preview.update(Event::Shot(shot.clone()));
+        }
+        assert!(directory.join("COMPLETE.txt").exists());
+        assert_eq!(
+            &std::fs::read(directory.join("dark-main.bmp")).unwrap()[..2],
+            b"BM"
+        );
+        let _ = preview.update(Event::Ui(Message::Ignore));
+        let _ = preview.update(Event::Ui(Message::Close(window::Id::unique())));
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+    #[test]
+    fn both_themes_all_pages_and_overlay_views_construct_without_profiles() {
+        let directory = std::env::temp_dir().join(format!(
+            "evo-iced-test-{}",
+            evoparseq_host::signaling::session_id().unwrap()
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        let mut app = sample(directory.clone(), window::Id::unique());
+        for theme in Appearance::ALL {
+            app.book.appearance = theme;
+            for page in [
+                Page::Hosts,
+                Page::Settings,
+                Page::Identity,
+                Page::Diagnostics,
+                Page::Add,
+            ] {
+                app.edit.page = page;
+                let _ = view::view(&app, app.main);
+            }
+            let p = Palette::new(theme);
+            let _ = p.card();
+            let _ = p.glass();
+            let _ = p.sidebar();
+            for status in [
+                iced::widget::button::Status::Active,
+                iced::widget::button::Status::Hovered,
+                iced::widget::button::Status::Pressed,
+                iced::widget::button::Status::Disabled,
+            ] {
+                let _ = p.button(true, false)(&Theme::Dark, status);
+                let _ = p.button(false, true)(&Theme::Dark, status);
+            }
+        }
+        app.book.hosts.clear();
+        let _ = view::view(&app, app.main);
+        app = sample(directory.clone(), app.main);
+        for message in [
+            Message::Name("Work".into()),
+            Message::Key(nostr::prelude::Keys::generate().public_key().to_hex()),
+            Message::Add,
+            Message::Select(0),
+            Message::CopyHost,
+            Message::CopyKey,
+            Message::Navigate(Page::Identity),
+            Message::Appearance(Appearance::Light),
+        ] {
+            let _ = app.update(message);
+        }
+        assert_eq!(app.book.hosts.len(), 3);
+        assert_eq!(
+            Book::load(&app.path_for_test()).unwrap().appearance,
+            Appearance::Light
+        );
+        let _ = app.update(Message::Width("1280".into()));
+        let _ = app.update(Message::Height("720".into()));
+        let _ = app.update(Message::Fps("30".into()));
+        let _ = app.update(Message::Bitrate("10".into()));
+        let _ = app.update(Message::Save);
+        assert_eq!(app.book.video.width, 1280);
+        let _ = app.update(Message::Remove);
+        assert_eq!(app.book.hosts.len(), 2);
+        let _ = app.update(Message::Connect);
+        assert!(app.edit.error.is_some());
+        let _ = view::view(&app, app.main);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+}

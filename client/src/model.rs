@@ -79,6 +79,8 @@ impl Host {
 #[serde(deny_unknown_fields)]
 pub struct Book {
     pub version: u8,
+    #[serde(default)]
+    pub appearance: crate::desktop::Appearance,
     pub hosts: Vec<Host>,
     pub video: evoparseq_host::config::Video,
     #[serde(default)]
@@ -88,6 +90,7 @@ impl Default for Book {
     fn default() -> Self {
         Self {
             version: 1,
+            appearance: Default::default(),
             hosts: Vec::new(),
             video: Default::default(),
             network: Default::default(),

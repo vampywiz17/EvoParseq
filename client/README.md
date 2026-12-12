@@ -1,4 +1,4 @@
-# EvoParseq native client
+# EvoParseq Iced client
 
 This is the next EvoParseq client on `codex/experimental-windows-host`. It
 connects only to the independent EvoParseq host. Pairing uses public keys only.
@@ -26,7 +26,8 @@ Cloudflare is configured only on the client (see below). The host needs no
 Cloudflare key, credentials or allocation. No manual relay list is required.
 
 F11 toggles fullscreen. Esc exits fullscreen or disconnects. The draggable,
-translucent session icon opens the session panel. Closing the video window
+translucent Iced session bar floats above the video. Settings expands the
+session controls and Stats opens live diagnostics. Closing the video window
 requests cancellation; its graphics surface remains alive until the shared
 decoder has released its resources. The host accepts one session at a time and waits
 for the next client after disconnect. Stop it with Ctrl+C.
@@ -41,8 +42,8 @@ required session channels.
 ## Live session controls
 
 Enable the desired [host permissions](../host/README.md#optional-host-devices)
-and restart the host. Connect and open the draggable session icon. Below
-the stream settings, choose Keyboard and mouse, Host audio or Display.
+and restart the host. Connect and choose Settings on the floating session
+bar, then choose Keyboard and mouse, Host audio or Display.
 The controls remain disabled until the host grants the matching permission.
 Changes apply immediately to this session. The telemetry below the controls
 shows effective host state, which may differ from the requested state.
@@ -127,14 +128,16 @@ cargo build --locked --release --manifest-path client/Cargo.toml
 ```
 
 CI publishes `EvoParseq-native-client-win64`. Shared Rust contains host validation,
-storage decisions, presentation copy, bounds and protocol policy. Win32 adapters
-own widgets and OS clipboard operations; existing documented media APIs own
-decoded surfaces. The shared modules also contain unused settings and framing code.
+storage decisions, presentation copy, bounds and protocol policy. Iced 0.14 owns
+all application widgets and the OS clipboard adapter. The former Win32 host
+manager, widget factory, dialog message loops, button painting and session badge
+are removed from this client. The retained native video adapter owns its HWND
+and documented MF/D3D11 resources. Live decoded surfaces stay in that backend.
 See the [source and binary audit](../docs/evoparseq-session-audit.md) for scope.
 
 ## Cloudflare and TURN video tests
 
-Before connecting, open **Settings → Network**. Leave **Automatic (direct
+Before connecting, open **Settings**, then the **Network** section. Leave **Automatic (direct
 preferred)** selected for normal use. To enable fallback, enable Cloudflare,
 enter the TURN Key ID and its TURN key secret in **API token**, and save.
 This is the TURN key secret, not an account-wide Cloudflare API token.
@@ -156,3 +159,35 @@ bound and can increase TURN startup time. Secrets are not sent through Nostr
 or to the host. Settings are editable before connecting, not during a session.
 Real Cloudflare routes and image presentation still need live user validation;
 isolated regression tests exercise authenticated UDP/TCP/TLS relay traffic.
+## Light, dark and glass
+
+Choose Light or Dark in Settings → Appearance or use the theme button in the
+title bar. Both themes use the same Rust geometry, text sizes and controls.
+The saved choice lives in the public host book and contains no credentials.
+There is no account login. Existing host keys, client identity and encrypted
+Cloudflare configuration remain in their current files.
+
+The borderless Iced bar expands into session controls or statistics. It follows
+the video window, hides when the video is minimized or another app is active,
+and is draggable by its left status area. Input controls remain gated by the
+host's explicit permissions. Desired and actual host states can differ.
+
+Iced renders the application and overlay with a transparent background. Windows
+11 may provide its documented DWM main-window and transient-window materials.
+If these attributes are unsupported, Iced's translucent fill and border remain.
+The UI is inspired by the selected light and dark concepts. Backdrop effects
+depend on Windows/compositor support. No private composition API is required.
+
+The native video window retains a dedicated Windows message pump so the shared
+D3D11/MF decoder and presentation ownership stays intact. Iced adds its own UI
+renderer. This change adds one native UI thread during a session and does not
+claim a memory or latency improvement. It adds no decoded-frame CPU readback or
+application-side decoded-frame copy for the UI.
+
+For isolated UI screenshots with synthetic hosts and no network or profile
+access, build the opt-in diagnostic example. It writes eight BMP screenshots
+and COMPLETE.txt in the explicitly supplied output directory.
+
+```powershell
+cargo run --locked --manifest-path client/Cargo.toml --features ui-preview --example desktop_preview -- .host-tools/iced-preview
+```
