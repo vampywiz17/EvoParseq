@@ -222,6 +222,11 @@ pub fn view(app: &App, id: iced::window::Id) -> Element<'_, Message> {
         container(scrollable(body).height(Length::Fill))
             .padding(26)
             .width(Length::Fill)
+            .style(move |_| container::Style {
+                background: Some(iced::Color { a: 0.94, ..p.bg }.into()),
+                text_color: Some(p.fg),
+                ..Default::default()
+            })
     ];
     container(
         column![
@@ -578,6 +583,18 @@ fn settings(app: &App, p: Palette) -> Element<'_, Message> {
     ]
     .spacing(14);
     let route = desktop::ROUTES[draft.route.index()];
+    let route_control: Element<'_, Message> = if enabled {
+        pick_list(desktop::ROUTES, Some(route), |s| Message::Route(s.into()))
+            .padding(10)
+            .style(|theme, status| Palette::for_theme(theme).pick(status))
+            .menu_style(|theme| Palette::for_theme(theme).menu())
+            .into()
+    } else {
+        container(text(route).size(15).color(p.muted))
+            .padding(10)
+            .style(move |_| p.well())
+            .into()
+    };
     let network = column![
         title("Network", 21),
         subtitle(
@@ -587,10 +604,7 @@ fn settings(app: &App, p: Palette) -> Element<'_, Message> {
         row![
             text("Connection route").size(14),
             Space::new().width(Length::Fill),
-            pick_list(desktop::ROUTES, Some(route), |s| Message::Route(s.into()))
-                .padding(10)
-                .style(|theme, status| Palette::for_theme(theme).pick(status))
-                .menu_style(|theme| Palette::for_theme(theme).menu())
+            route_control
         ]
         .align_y(Alignment::Center),
         toggler(draft.enabled)

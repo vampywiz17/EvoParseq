@@ -811,6 +811,11 @@ mod tests {
             app.edit.page = Page::Diagnostics;
             let _ = super::super::view::view(&app, app.main);
         }
+        app.edit.page = Page::Settings;
+        let _ = super::super::view::view(&app, app.main);
+        let saved_route = app.edit.network.route;
+        let _ = app.update(Message::Route(desktop::ROUTES[3].into()));
+        assert_eq!(app.edit.network.route.index(), saved_route.index());
         let before = app.edit.video.fps.clone();
         let _ = app.update(Message::Fps("240".into()));
         assert_eq!(before, app.edit.video.fps);
