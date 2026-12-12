@@ -30,7 +30,31 @@ fn physical(rect: [i32; 4], x: u16, y: u16) -> Option<(i32, i32)> {
     Some((axis(rect[0], rect[2], x)?, axis(rect[1], rect[3], y)?))
 }
 
+#[derive(Default)]
+struct PointerGuard {
+    output: Option<[i32; 4]>,
+    blocked: u8,
+}
+
+impl PointerGuard {
+    // An interrupted drag must not turn into a fresh press on another display.
+    fn filter(&mut self, output: Option<[i32; 4]>, state: &mut State, previous: State) {
+        self.blocked &= state.buttons;
+        if output.is_none() || (self.output.is_some() && self.output != output) {
+            self.blocked |= state.buttons;
+        }
+        self.output = output;
+        if output.is_none() || self.blocked != 0 {
+            state.x = 0;
+            state.y = 0;
+            state.buttons = 0;
+            state.wheel = previous.wheel;
+        }
+    }
+}
+
 struct Seat {
+    guard: PointerGuard,
     keyboard: Box<dyn Keyboard>,
     mouse: Box<dyn Mouse>,
     previous: State,
@@ -46,6 +70,7 @@ impl Seat {
         let mut previous = state;
         previous.release();
         Ok(Self {
+            guard: Default::default(),
             keyboard,
             mouse,
             previous,
@@ -65,29 +90,27 @@ impl Seat {
                 }
             }
         }
-        let dx = state.x.wrapping_sub(self.previous.x) as i16;
-        let dy = state.y.wrapping_sub(self.previous.y) as i16;
         if state.input == ABSOLUTE {
+            let output = *meters.output.lock().unwrap();
+            self.guard.filter(output, &mut state, self.previous);
             let press = state.buttons & !self.previous.buttons != 0;
-            if (dx != 0 || dy != 0 || press || state.wheel != self.previous.wheel)
-                && state.x != 0
-                && state.y != 0
+            if state.x != self.previous.x
+                || state.y != self.previous.y
+                || press
+                || state.wheel != self.previous.wheel
             {
-                let output = *meters.output.lock().unwrap();
                 if let Some((x, y)) = output.and_then(|r| physical(r, state.x, state.y)) {
                     unsafe {
                         windows::Win32::UI::WindowsAndMessaging::SetPhysicalCursorPos(x, y)?;
                     }
-                } else {
-                    // A monitor switch must still release any held buttons.
-                    state.x = 0;
-                    state.y = 0;
-                    state.buttons = 0;
-                    state.wheel = self.previous.wheel;
                 }
             }
-        } else if dx != 0 || dy != 0 {
-            self.mouse.move_rel(i32::from(dx), i32::from(dy))?;
+        } else {
+            let dx = state.x.wrapping_sub(self.previous.x) as i16;
+            let dy = state.y.wrapping_sub(self.previous.y) as i16;
+            if dx != 0 || dy != 0 {
+                self.mouse.move_rel(i32::from(dx), i32::from(dy))?;
+            }
         }
         for (i, &button) in MouseButton::ALL[..3].iter().enumerate() {
             let mask = 1 << i;
@@ -333,6 +356,29 @@ mod tests {
         assert_eq!(physical([0; 4], 1, 1), None);
     }
     #[test]
+    fn switching_outputs_requires_release_before_a_new_drag() {
+        let mut guard = PointerGuard::default();
+        let mut filter = |output, buttons| {
+            let mut s = State {
+                input: ABSOLUTE,
+                x: 1,
+                y: 2,
+                buttons,
+                ..Default::default()
+            };
+            guard.filter(output, &mut s, State::default());
+            (s.x, s.buttons)
+        };
+        let a = Some([0, 0, 800, 600]);
+        let b = Some([800, 0, 1600, 600]);
+        assert_eq!(filter(a, 1), (1, 1));
+        assert_eq!(filter(None, 1), (0, 0));
+        assert_eq!(filter(b, 1), (0, 0));
+        assert_eq!(filter(b, 0), (1, 0));
+        assert_eq!(filter(b, 1), (1, 1));
+        assert_eq!(filter(a, 1), (0, 0));
+    }
+    #[test]
     fn bounded_display_profiles_and_physical_keys() {
         assert_eq!(dimensions(Video::default(), 1), (1280, 720, 60));
         assert_eq!(dimensions(Video::default(), 2), (1920, 1080, 60));
@@ -371,6 +417,7 @@ mod tests {
         }
         let f = Fake::default();
         let mut seat = Seat {
+            guard: Default::default(),
             keyboard: Box::new(f.clone()),
             mouse: Box::new(f.clone()),
             previous: Default::default(),
@@ -399,6 +446,7 @@ mod tests {
         );
         let g = Fake::default();
         let mut switching = Seat {
+            guard: Default::default(),
             keyboard: Box::new(g.clone()),
             mouse: Box::new(g.clone()),
             previous: State {
