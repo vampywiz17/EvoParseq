@@ -14,6 +14,7 @@ pub trait Source {
 #[derive(Default)]
 pub struct Meters {
     pub slice_rows: u32,
+    pub output: std::sync::Mutex<Option<[i32; 4]>>,
     pub desired: std::sync::atomic::AtomicU8,
     pub active: std::sync::atomic::AtomicU8,
     pub capture: AtomicU32,

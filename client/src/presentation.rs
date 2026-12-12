@@ -46,7 +46,12 @@ pub fn tab_rows(tab: usize) -> Vec<(&'static str, &'static str)> {
 pub const DEVICES: [(&str, &[&str]); 3] = [
     (
         "Keyboard and mouse",
-        &["Off", "Windows relative", "Alluno VHID relative"],
+        &[
+            "Off",
+            "Windows relative",
+            "Alluno VHID relative",
+            "Windows absolute",
+        ],
     ),
     ("Host audio", &["Off", "Stereo PCM 48 kHz"]),
     (
@@ -98,11 +103,54 @@ pub fn host_metrics(stats: &evoparseq_host::control::Stats) -> String {
             |n| format!("{:.2} ms", n as f64 / 1000.0),
         )
     };
-    format!("Capture {} | Encode {}\r\nRTT {} | Jitter {}\r\n{:.1} Mbps | Retries {} | Parity {}\r\nInput {} | Audio {} | Display {}",ms(stats.capture_us),ms(stats.encode_us),ms(stats.rtt_us),ms(stats.jitter_us),stats.bitrate as f64/1e6,stats.retries,stats.parity,["off","Windows","HID"].get(stats.input as usize).unwrap_or(&"N/A"),if stats.audio{"on"}else{"off"},if stats.display==0{"physical"}else{"virtual"})
+    format!("Capture {} | Encode {}\r\nRTT {} | Jitter {}\r\n{:.1} Mbps | Retries {} | Parity {}\r\nInput {} | Audio {} | Display {}",ms(stats.capture_us),ms(stats.encode_us),ms(stats.rtt_us),ms(stats.jitter_us),stats.bitrate as f64/1e6,stats.retries,stats.parity,["off","Windows relative","HID","absolute"].get(stats.input as usize).unwrap_or(&"N/A"),if stats.audio{"on"}else{"off"},if stats.display==0{"physical"}else{"virtual"})
 }
+/// Use the same letterbox as the GPU. Zero is reserved for no pointer.
+pub fn absolute_pointer(
+    view: crate::viewport::Viewport,
+    point: (i16, i16),
+    drag: bool,
+) -> Option<(u16, u16)> {
+    let [l, t, r, b] = view.rect()?;
+    let (x, y) = (i32::from(point.0), i32::from(point.1));
+    if !drag && (!(l..r).contains(&x) || !(t..b).contains(&y)) {
+        return None;
+    }
+    let axis = |v: i32, lo: i32, hi: i32| {
+        let span = (hi - lo - 1).max(1);
+        (1 + ((v.clamp(lo, hi - 1) - lo) * 65534 + span / 2) / span) as u16
+    };
+    Some((axis(x, l, r), axis(y, t, b)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn desktop_pointer_excludes_bars_and_clamps_drags() {
+        let v = crate::viewport::Viewport {
+            source: (1920, 1080),
+            client: (1024, 768),
+        };
+        assert_eq!(absolute_pointer(v, (0, 96), false), Some((1, 1)));
+        assert_eq!(
+            absolute_pointer(v, (1023, 671), false),
+            Some((65535, 65535))
+        );
+        assert_eq!(absolute_pointer(v, (30, 95), false), None);
+        assert_eq!(absolute_pointer(v, (-10, 900), true), Some((1, 65535)));
+        assert_eq!(
+            absolute_pointer(
+                crate::viewport::Viewport {
+                    client: (0, 0),
+                    ..v
+                },
+                (0, 0),
+                false
+            ),
+            None
+        );
+    }
     #[test]
     fn product_descriptors_are_protocol_specific_and_unknown_metrics_stay_unknown() {
         for tab in 1..4 {

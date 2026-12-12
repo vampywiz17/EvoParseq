@@ -512,6 +512,10 @@ impl Drop for Acquired<'_> {
     }
 }
 
+fn pointer_only(present: i64, refresh: bool, pending: usize) -> bool {
+    present == 0 && !refresh && pending == 0
+}
+
 /// All COM and GPU ownership stays on the creating thread; no unsafe Send impl.
 pub struct Capture {
     meters: Arc<crate::media::Meters>,
@@ -525,6 +529,7 @@ pub struct Capture {
     allocator: IMFVideoSampleAllocatorEx,
     video: Video,
     frames: u64,
+    refresh: std::cell::Cell<bool>,
     started: Instant,
     next_frame: Instant,
     input_ready: bool,
@@ -608,7 +613,21 @@ impl Capture {
                 }
                 index += 1;
             };
-            let output_desc = output.GetDesc()?;
+            // GetDesc may return DPI-virtualized bounds. Match the physical
+            // duplication surface and SetPhysicalCursorPos, restoring the
+            // caller's thread context before propagating a DXGI error.
+            use windows::Win32::UI::HiDpi::{
+                SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE,
+            };
+            let previous = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE);
+            ensure!(
+                !previous.0.is_null(),
+                "cannot obtain physical display coordinates"
+            );
+            let description = output.GetDesc();
+            let restored = SetThreadDpiAwarenessContext(previous);
+            ensure!(!restored.0.is_null(), "cannot restore thread DPI context");
+            let output_desc = description?;
             let rect = output_desc.DesktopCoordinates;
             ensure!(
                 output_desc.Rotation == DXGI_MODE_ROTATION_IDENTITY,
@@ -713,6 +732,7 @@ impl Capture {
             )?;
             let encoder =
                 Encoder::create(video, &manager, adapter_desc.AdapterLuid, meters.slice_rows)?;
+            *meters.output.lock().unwrap() = Some([rect.left, rect.top, rect.right, rect.bottom]);
             Ok(Self {
                 meters,
                 submitted: Default::default(),
@@ -725,6 +745,7 @@ impl Capture {
                 allocator,
                 video,
                 frames: 0,
+                refresh: std::cell::Cell::new(true),
                 started: Instant::now(),
                 next_frame: Instant::now(),
                 input_ready: false,
@@ -784,6 +805,16 @@ impl Capture {
                         }
                         let captured = Instant::now();
                         let _acquired = Acquired(&self.duplication);
+                        // A hardware pointer update alone does not change desktop pixels.
+                        // Preserve the first sample, recovery and pending encoder work.
+                        if pointer_only(
+                            info.LastPresentTime,
+                            self.refresh.get(),
+                            self.submitted.len(),
+                        ) {
+                            self.next_frame = Instant::now();
+                            return Ok(None);
+                        }
                         let desktop: ID3D11Texture2D =
                             desktop.context("desktop texture missing")?.cast()?;
                         let sample = self.allocator.AllocateSample()?;
@@ -840,6 +871,7 @@ impl Capture {
                         ensure!(self.submitted.len() < 32, "excessive MFT backlog");
                         self.submitted.push_back(Instant::now());
                         self.input_ready = false;
+                        self.refresh.set(false);
                         self.frames += 1;
                     }
                     event if event == METransformHaveOutput.0 as u32 => {
@@ -867,6 +899,7 @@ impl Capture {
         unsafe {
             let codec: ICodecAPI = self.encoder.transform.cast()?;
             request_keyframe_with(|property, value| codec_set_value(&codec, property, value))?;
+            self.refresh.set(true);
         }
         Ok(())
     }
@@ -875,6 +908,13 @@ impl Capture {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn skip_unchanged_pixels_only_after_encoder_output() {
+        assert!(pointer_only(0, false, 0));
+        assert!(!pointer_only(1, false, 0));
+        assert!(!pointer_only(0, true, 0));
+        assert!(!pointer_only(0, false, 1));
+    }
     #[test]
     fn bitrate_query_unavailability_is_not_read_only_and_writes_need_s_ok() {
         use windows::Win32::Foundation::{E_ACCESSDENIED, E_FAIL, E_NOTIMPL, S_FALSE, S_OK};

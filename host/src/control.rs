@@ -21,8 +21,13 @@ pub struct State {
     pub y: u16,
     pub wheel: i16,
 }
+pub const ABSOLUTE: u8 = 3;
 impl State {
     pub fn release(&mut self) {
+        if self.input == ABSOLUTE {
+            self.x = 0;
+            self.y = 0;
+        }
         self.keys = [0; 32];
         self.buttons = 0;
     }
@@ -51,17 +56,25 @@ impl State {
     }
     pub fn decode(b: &[u8]) -> Result<Self> {
         ensure!(
-            b.len() == 42 && b[0] <= 2 && b[1] <= 2 && b[2] <= 1 && b[3] < 8,
+            b.len() == 42 && b[0] <= ABSOLUTE && b[1] <= 2 && b[2] <= 1 && b[3] < 8,
             "invalid controls"
         );
+        let x = u16::from_be_bytes(b[36..38].try_into()?);
+        let y = u16::from_be_bytes(b[38..40].try_into()?);
+        if b[0] == ABSOLUTE {
+            ensure!(
+                (x != 0 && y != 0) || (x == 0 && y == 0 && b[3] == 0),
+                "invalid pointer position"
+            );
+        }
         Ok(Self {
             input: b[0],
             display: b[1],
             audio: b[2] != 0,
             buttons: b[3],
             keys: b[4..36].try_into()?,
-            x: u16::from_be_bytes(b[36..38].try_into()?),
-            y: u16::from_be_bytes(b[38..40].try_into()?),
+            x,
+            y,
             wheel: i16::from_be_bytes(b[40..].try_into()?),
         })
     }
@@ -99,6 +112,7 @@ pub struct Stats {
 }
 #[derive(Default)]
 pub struct Panel {
+    pub absolute: std::sync::atomic::AtomicBool,
     inner: Mutex<(State, VecDeque<State>)>,
     wheel_remainder: Mutex<i32>,
     wake: tokio::sync::Notify,
@@ -212,6 +226,17 @@ mod tests {
         panel.release();
         assert_eq!(panel.next().await.keys, [0; 32]);
         assert_eq!(panel.next().await, panel.state());
+        let mut absolute = State {
+            input: ABSOLUTE,
+            x: 1,
+            y: u16::MAX,
+            ..Default::default()
+        };
+        assert_eq!(State::decode(&absolute.encode()).unwrap(), absolute);
+        absolute.release();
+        assert_eq!((absolute.x, absolute.y), (0, 0));
+        absolute.buttons = 1;
+        assert!(State::decode(&absolute.encode()).is_err());
         assert!(State::decode(&[0; 25]).is_err());
         assert!(State::decode(&[3; 42]).is_err());
     }

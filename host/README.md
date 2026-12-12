@@ -374,8 +374,11 @@ session, sequence filtering and a bounded queue. Snapshots repeat every
 150 ms when idle. At capacity the host keeps the latest complete state.
 A lost or superseded transition may miss a very short tap. Focus loss
 clears held keys and buttons. A 750 ms input timeout drops the virtual seat.
-Only keyboard, three mouse buttons, vertical wheel and window-relative
-motion are supported. No global keyboard hooks or controller forwarding.
+The desktop mode negotiates optional feature 5 (Windows absolute). Each axis
+uses 1–65535 across the captured output, with (0,0) reserved for no position.
+Keyboard, three mouse buttons, vertical wheel and relative motion remain
+available. Hardware pointer-only DXGI updates skip encoding when no initial
+sample, pending encoder work or recovery frame requires it. No global keyboard hooks or controller forwarding.
 
 Virtual profiles request one monitor up to 1280×720 at 60 Hz or the current
 stream dimensions and rate. The output must appear on the existing physical

@@ -167,7 +167,9 @@ pub async fn receive_into_with_turn(
             let control=driver.run();tokio::pin!(control);
             active=Some(tokio::select!{result=endpoint.establish_prepared(&description,true)=>result?,_=&mut control=>bail!("candidate driver stopped")});
             endpoint.require_receiver_route(attempt)?;
-            let datagram=crate::negotiation::Hello::implemented().negotiate(&crate::negotiation::Hello::decode(&description.hello)?,crate::negotiation::H264)?.max_datagram;
+            let agreed=crate::negotiation::Hello::implemented().negotiate(&crate::negotiation::Hello::decode(&description.hello)?,crate::negotiation::H264)?;
+            let datagram=agreed.max_datagram;
+            if let Some(p)=sink.panel(){p.absolute.store(agreed.features.contains(&crate::negotiation::FEATURE_ABSOLUTE),std::sync::atomic::Ordering::Relaxed);}
             plan.selected(attempt)?;
             println!("Authenticated EvoParseq H.264; route={}",endpoint.selected_route().unwrap_or("Unknown"));
             if let Some(p)=sink.panel(){*p.route.lock().unwrap()=format!("{} ({attempt:?})",endpoint.selected_route().unwrap_or("Unknown"));}

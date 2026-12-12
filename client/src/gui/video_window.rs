@@ -259,6 +259,36 @@ unsafe fn layout(window: &Window) {
         ShowWindow(badge, SW_SHOWNOACTIVATE);
     }
 }
+unsafe fn map_pointer(
+    window: &Window,
+    hwnd: HWND,
+    msg: u32,
+    lp: LPARAM,
+    drag: bool,
+) -> Option<(u16, u16)> {
+    let mut p = POINT {
+        x: i32::from(lp as i16),
+        y: i32::from((lp >> 16) as i16),
+    };
+    if msg == WM_MOUSEWHEEL && ScreenToClient(hwnd, &mut p) == 0 {
+        return None;
+    }
+    let mut rect = RECT::default();
+    if GetClientRect(hwnd, &mut rect) == 0 {
+        return None;
+    }
+    let report = window.video_report.lock().unwrap();
+    let snapshot = report.as_ref()?;
+    crate::presentation::absolute_pointer(
+        crate::viewport::Viewport {
+            source: (snapshot.width?, snapshot.height?),
+            client: (rect.right as u32, rect.bottom as u32),
+        },
+        (p.x.try_into().ok()?, p.y.try_into().ok()?),
+        drag,
+    )
+}
+
 unsafe extern "system" fn surface_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if matches!(
         msg,
@@ -322,13 +352,40 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
                     GetCapture, ReleaseCapture, SetCapture, SetFocus,
                 };
-                if matches!(msg, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN) {
+                let state = window.panel.state();
+                let absolute = state.input == evoparseq_host::control::ABSOLUTE;
+                let down = matches!(msg, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN);
+                let mut buttons = (wp as u8 & 3) | ((wp as u8 & 16) >> 2);
+                if absolute {
+                    let Some((x, y)) = map_pointer(window, hwnd, msg, lp, state.buttons != 0)
+                    else {
+                        if matches!(msg, WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP) {
+                            window.panel.change(|s| s.buttons &= buttons);
+                            if window.panel.state().buttons == 0 && GetCapture() == hwnd {
+                                ReleaseCapture();
+                            }
+                        }
+                        return 0;
+                    };
+                    // A drag that began in a black bar must not become a click.
+                    if !down {
+                        buttons &= state.buttons;
+                    }
+                    window.panel.change(|s| {
+                        s.x = x;
+                        s.y = y;
+                        if msg != WM_MOUSEWHEEL {
+                            s.buttons = buttons;
+                        }
+                    });
+                }
+                if down {
                     SetFocus(hwnd);
                     SetCapture(hwnd);
                 }
                 if msg == WM_MOUSEWHEEL {
                     window.panel.wheel((wp >> 16) as i16);
-                } else {
+                } else if !absolute {
                     let point = (lp as i16, (lp >> 16) as i16);
                     let old = window.pointer_position.lock().unwrap().replace(point);
                     window.panel.change(|s| {
@@ -336,11 +393,11 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                             s.x = s.x.wrapping_add_signed(point.0.wrapping_sub(x));
                             s.y = s.y.wrapping_add_signed(point.1.wrapping_sub(y));
                         }
-                        s.buttons = (wp as u8 & 3) | ((wp as u8 & 16) >> 2);
+                        s.buttons = buttons;
                     });
-                    if window.panel.state().buttons == 0 && GetCapture() == hwnd {
-                        ReleaseCapture();
-                    }
+                }
+                if window.panel.state().buttons == 0 && GetCapture() == hwnd {
+                    ReleaseCapture();
                 }
                 return 0;
             }
@@ -399,6 +456,16 @@ mod tests {
             assert!(!window.zero_copy());
             assert!(window.direct_presentation_allowed());
             assert!(!window.uses_reference_recovery_queue());
+            assert!(map_pointer(&window, hwnd, WM_MOUSEMOVE, 0, false).is_none());
+            *window.video_report.lock().unwrap() = Some(Snapshot {
+                width: Some(1920),
+                height: Some(1080),
+                ..Default::default()
+            });
+            assert_eq!(
+                map_pointer(&window, hwnd, WM_MOUSEMOVE, 0, true),
+                Some((1, 1))
+            );
             window.panel.change(|s| s.input = 2);
             SendMessageW(hwnd, WM_KEYDOWN, 65, 30 << 16);
             assert!(window.panel.state().pressed(30));

@@ -10,6 +10,7 @@ pub const FEATURE_SUBFRAME_HEVC: u16 = 1;
 pub const FEATURE_ADAPTIVE: u16 = 2;
 pub const FEATURE_TRICKLE: u16 = 3;
 pub const FEATURE_SESSION_CHANNELS: u16 = 4;
+pub const FEATURE_ABSOLUTE: u16 = 5;
 const MAX_ITEMS: usize = 32;
 const MAX_HELLO: usize = 1024;
 
@@ -38,7 +39,7 @@ impl Hello {
     pub fn implemented() -> Self {
         Self {
             major: 1,
-            minor: 3,
+            minor: 4,
             codecs: vec![H264],
             features: vec![
                 Feature {
@@ -52,6 +53,10 @@ impl Hello {
                 Feature {
                     id: FEATURE_SESSION_CHANNELS,
                     required: true,
+                },
+                Feature {
+                    id: FEATURE_ABSOLUTE,
+                    required: false,
                 },
             ],
             max_datagram: crate::protocol::MAX_DATAGRAM as u16,
@@ -231,7 +236,12 @@ mod tests {
             future.negotiate(&old, H264).unwrap(),
             Agreed {
                 codec: H264,
-                features: vec![FEATURE_ADAPTIVE, FEATURE_TRICKLE, FEATURE_SESSION_CHANNELS],
+                features: vec![
+                    FEATURE_ADAPTIVE,
+                    FEATURE_TRICKLE,
+                    FEATURE_SESSION_CHANNELS,
+                    FEATURE_ABSOLUTE
+                ],
                 max_datagram: 1100
             }
         );
@@ -253,6 +263,7 @@ mod tests {
                 FEATURE_ADAPTIVE,
                 FEATURE_TRICKLE,
                 FEATURE_SESSION_CHANNELS,
+                FEATURE_ABSOLUTE,
                 700
             ]
         );
@@ -264,9 +275,13 @@ mod tests {
         let wire = h.encode().unwrap();
         assert_eq!(Hello::decode(&wire).unwrap(), h);
         for length in 0..wire.len() {
-            // Whole TLV prefixes parse, but cannot negotiate without all
-            // mandatory capabilities. Partial fields must always fail.
-            if matches!(length, 14 | 21 | 28) {
+            // The final optional pointer feature can be omitted by older peers.
+            if length == 35 {
+                let prefix = Hello::decode(&wire[..length]).unwrap();
+                let negotiated = h.negotiate(&prefix, H264).unwrap();
+                assert!(!negotiated.features.contains(&FEATURE_ABSOLUTE));
+                assert_eq!(prefix.negotiate(&h, H264).unwrap(), negotiated);
+            } else if matches!(length, 14 | 21 | 28) {
                 let prefix = Hello::decode(&wire[..length]).unwrap();
                 assert!(h.negotiate(&prefix, H264).is_err());
             } else {

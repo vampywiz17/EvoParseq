@@ -906,7 +906,15 @@ impl Dialog {
                         [24, y + 23, 368, 140],
                         false,
                     );
-                    for choice in *choices {
+                    for (index, choice) in choices.iter().enumerate() {
+                        if i == 0
+                            && index == usize::from(evoparseq_host::control::ABSOLUTE)
+                            && !self.live.as_ref().is_some_and(|w| {
+                                w.panel.absolute.load(std::sync::atomic::Ordering::Relaxed)
+                            })
+                        {
+                            continue;
+                        }
                         SendMessageW(combo, CB_ADDSTRING, 0, wide(choice).as_ptr() as isize);
                     }
                     let selected = self.live.as_ref().map_or(0, |w| {
@@ -1271,6 +1279,8 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                                 window.panel.change(|s| match id {
                                     440 => {
                                         s.release();
+                                        s.x = 0;
+                                        s.y = 0;
                                         s.input = selected as u8;
                                     }
                                     441 => s.audio = selected != 0,
@@ -1485,6 +1495,9 @@ mod tests {
             });
             assert_eq!(Dialog::session(null_mut(), None), Some(DISCONNECT));
             let w = Window::create_native().unwrap();
+            w.panel
+                .absolute
+                .store(true, std::sync::atomic::Ordering::Relaxed);
             *w.panel.stats.lock().unwrap() = Some(evoparseq_host::control::Stats {
                 permissions: [true, true, false],
                 rtt_us: Some(1234),
@@ -1495,6 +1508,7 @@ mod tests {
                 SendMessageW(hwnd, WM_TIMER, 1, 0);
                 assert!(controls::text(GetDlgItem(hwnd, 450), 512).contains("1.23 ms"));
                 assert_eq!(IsWindowEnabled(GetDlgItem(hwnd, 442)), 0);
+                assert_eq!(SendDlgItemMessageW(hwnd, 440, CB_GETCOUNT, 0, 0), 4);
                 for i in [440, 441] {
                     assert_ne!(IsWindowEnabled(GetDlgItem(hwnd, i)), 0);
                     SendDlgItemMessageW(hwnd, i, CB_SETCURSEL, 1, 0);

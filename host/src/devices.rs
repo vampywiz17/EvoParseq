@@ -1,7 +1,7 @@
 //! Alluno user-mode APIs. Only open devices selected by an authorized session.
 use crate::{
     config::Video,
-    control::State,
+    control::{State, ABSOLUTE},
     media::{Meters, Source},
     windows::Capture,
 };
@@ -18,6 +18,18 @@ use std::{
     time::{Duration, Instant},
 };
 
+// 0 is reserved for an invalid position (focus loss or no pointer yet).
+fn physical(rect: [i32; 4], x: u16, y: u16) -> Option<(i32, i32)> {
+    let axis = |start: i32, end: i32, n: u16| {
+        if start >= end || n == 0 {
+            return None;
+        }
+        let span = i64::from(end) - i64::from(start) - 1;
+        Some((i64::from(start) + (i64::from(n - 1) * span + 32767) / 65534) as i32)
+    };
+    Some((axis(rect[0], rect[2], x)?, axis(rect[1], rect[3], y)?))
+}
+
 struct Seat {
     keyboard: Box<dyn Keyboard>,
     mouse: Box<dyn Mouse>,
@@ -27,7 +39,7 @@ impl Seat {
     fn open(state: State) -> Result<Self> {
         let host = Input::open(Default::default())?;
         let (keyboard, mouse) = match state.input {
-            1 => (host.user_keyboard()?, host.user_mouse()?),
+            1 | ABSOLUTE => (host.user_keyboard()?, host.user_mouse()?),
             2 => (host.bus_keyboard()?, host.bus_mouse()?),
             _ => anyhow::bail!("unknown input mode"),
         };
@@ -39,7 +51,7 @@ impl Seat {
             previous,
         })
     }
-    fn sync(&mut self, state: State) -> Result<()> {
+    fn sync(&mut self, mut state: State, meters: &Meters) -> Result<()> {
         if state.keys != self.previous.keys {
             for &key in Key::ALL {
                 let Some((code, extended)) = scan::of(key) else {
@@ -55,7 +67,26 @@ impl Seat {
         }
         let dx = state.x.wrapping_sub(self.previous.x) as i16;
         let dy = state.y.wrapping_sub(self.previous.y) as i16;
-        if dx != 0 || dy != 0 {
+        if state.input == ABSOLUTE {
+            let press = state.buttons & !self.previous.buttons != 0;
+            if (dx != 0 || dy != 0 || press || state.wheel != self.previous.wheel)
+                && state.x != 0
+                && state.y != 0
+            {
+                let output = *meters.output.lock().unwrap();
+                if let Some((x, y)) = output.and_then(|r| physical(r, state.x, state.y)) {
+                    unsafe {
+                        windows::Win32::UI::WindowsAndMessaging::SetPhysicalCursorPos(x, y)?;
+                    }
+                } else {
+                    // A monitor switch must still release any held buttons.
+                    state.x = 0;
+                    state.y = 0;
+                    state.buttons = 0;
+                    state.wheel = self.previous.wheel;
+                }
+            }
+        } else if dx != 0 || dy != 0 {
             self.mouse.move_rel(i32::from(dx), i32::from(dy))?;
         }
         for (i, &button) in MouseButton::ALL[..3].iter().enumerate() {
@@ -133,7 +164,7 @@ pub struct InputWorker {
     pub mode: Arc<AtomicU8>,
 }
 impl InputWorker {
-    pub fn spawn() -> Self {
+    pub fn spawn(meters: Arc<Meters>) -> Self {
         let tx = Arc::new(Pending::new());
         let rx = tx.clone();
         let mode = Arc::new(AtomicU8::new(0));
@@ -150,7 +181,7 @@ impl InputWorker {
                     }
                 }
                 if let Some(device) = seat.as_mut() {
-                    if device.sync(s).is_err() {
+                    if device.sync(s, &meters).is_err() {
                         seat = None;
                     }
                 }
@@ -237,6 +268,7 @@ impl Desktop {
     fn switch(&mut self, mode: u8) -> Result<()> {
         self.requested = mode;
         self.meters.active.store(0, Ordering::Relaxed);
+        *self.meters.output.lock().unwrap() = None;
         self.capture.take();
         self.monitor.take();
         if mode != 0 {
@@ -292,6 +324,15 @@ impl Source for Desktop {
 mod tests {
     use super::*;
     #[test]
+    fn absolute_position_respects_capture_origin_and_both_edges() {
+        let r = [-1920, 200, 0, 1280];
+        assert_eq!(physical(r, 1, 1), Some((-1920, 200)));
+        assert_eq!(physical(r, 32768, 32768), Some((-960, 740)));
+        assert_eq!(physical(r, 65535, 65535), Some((-1, 1279)));
+        assert_eq!(physical(r, 0, 100), None);
+        assert_eq!(physical([0; 4], 1, 1), None);
+    }
+    #[test]
     fn bounded_display_profiles_and_physical_keys() {
         assert_eq!(dimensions(Video::default(), 1), (1280, 720, 60));
         assert_eq!(dimensions(Video::default(), 2), (1920, 1080, 60));
@@ -342,8 +383,8 @@ mod tests {
             ..Default::default()
         };
         state.key(30, true);
-        seat.sync(state).unwrap();
-        seat.sync(state).unwrap();
+        seat.sync(state, &Meters::default()).unwrap();
+        seat.sync(state, &Meters::default()).unwrap();
         drop(seat);
         assert_eq!(
             *f.0.borrow(),
@@ -356,7 +397,26 @@ mod tests {
                 "Left false"
             ]
         );
-        let idle = InputWorker::spawn();
+        let g = Fake::default();
+        let mut switching = Seat {
+            keyboard: Box::new(g.clone()),
+            mouse: Box::new(g.clone()),
+            previous: State {
+                input: ABSOLUTE,
+                buttons: 1,
+                ..Default::default()
+            },
+        };
+        let absolute = State {
+            x: 1,
+            y: 1,
+            wheel: 53,
+            ..switching.previous
+        };
+        switching.sync(absolute, &Meters::default()).unwrap();
+        assert_eq!(switching.previous.buttons, 0);
+        assert_eq!(*g.0.borrow(), ["Left false"]);
+        let idle = InputWorker::spawn(Default::default());
         idle.send(State::default());
         drop(idle);
     }

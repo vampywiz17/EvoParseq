@@ -66,7 +66,7 @@ impl Host {
         #[cfg(feature = "devices")]
         if s.input != 0 || self.input.is_some() {
             self.input
-                .get_or_insert_with(crate::devices::InputWorker::spawn)
+                .get_or_insert_with(|| crate::devices::InputWorker::spawn(worker.meters.clone()))
                 .send(s);
         }
         worker.meters.desired.store(s.display, Ordering::Relaxed);
@@ -140,7 +140,7 @@ impl Receiver {
                     if !report.audio || !panel.state().audio {
                         self.playback = None;
                     }
-                    log::info!(target:crate::diagnostics::TARGET,"host_stats bitrate={} capture_us={:?} encode_us={:?} rtt_us={:?} jitter_us={:?} retries={} parity={} input={} audio={} display={}",report.bitrate,report.capture_us,report.encode_us,report.rtt_us,report.jitter_us,report.retries,report.parity,report.input,report.audio,report.display);
+                    log::info!(target:crate::diagnostics::TARGET,"host_stats bitrate={} capture_us={:?} encode_us={:?} rtt_us={:?} jitter_us={:?} retries={} parity={} input={} audio={} display={} requested_input={} input_allowed={}",report.bitrate,report.capture_us,report.encode_us,report.rtt_us,report.jitter_us,report.retries,report.parity,report.input,report.audio,report.display,panel.state().input,report.permissions[0]);
                     panel.playback.store(
                         self.playback
                             .as_ref()
