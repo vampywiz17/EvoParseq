@@ -130,7 +130,12 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'EvoParseq client regressions failed' }
           $tree = cargo tree --locked --manifest-path client/Cargo.toml --edges normal,build --prefix none
           if ($LASTEXITCODE -ne 0) { throw 'EvoParseq client dependency audit failed' }
-          if ($tree | Select-String '^(webrtc |lowlat-|evoparseq-(lowlat|host-interop|video) |libopus_sys |reqwest |eframe |egui )') { throw 'Legacy protocol/account/SDK runtime leaked into the EvoParseq client' }
+          # reqwest is now the deliberate async Cloudflare credential adapter;
+          # it does not bring the legacy streaming/account runtimes below.
+          if ($tree | Select-String '^(webrtc |lowlat-|evoparseq-(lowlat|host-interop|video) |libopus_sys |eframe |egui )') { throw 'Legacy protocol/account/SDK runtime leaked into the EvoParseq client' }
+          $httpFeatures = cargo tree --locked --manifest-path client/Cargo.toml --edges features --invert reqwest
+          if ($LASTEXITCODE -ne 0) { throw 'Cloudflare HTTP feature audit failed' }
+          if ($httpFeatures | Select-String 'reqwest feature "blocking"') { throw 'Blocking HTTP runtime leaked into the EvoParseq client' }
           cargo build --locked --release --manifest-path client/Cargo.toml
           if ($LASTEXITCODE -ne 0) { throw 'EvoParseq client release build failed' }
           & ./client/target/x86_64-pc-windows-msvc/release/evoparseq-client.exe --version
