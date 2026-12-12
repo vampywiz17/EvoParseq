@@ -38,7 +38,7 @@ struct PointerGuard {
 
 impl PointerGuard {
     // An interrupted drag must not turn into a fresh press on another display.
-    fn filter(&mut self, output: Option<[i32; 4]>, state: &mut State, previous: State) {
+    fn filter(&mut self, output: Option<[i32; 4]>, state: &mut State) {
         self.blocked &= state.buttons;
         if output.is_none() || (self.output.is_some() && self.output != output) {
             self.blocked |= state.buttons;
@@ -48,7 +48,6 @@ impl PointerGuard {
             state.x = 0;
             state.y = 0;
             state.buttons = 0;
-            state.wheel = previous.wheel;
         }
     }
 }
@@ -92,7 +91,12 @@ impl Seat {
         }
         if state.input == ABSOLUTE {
             let output = *meters.output.lock().unwrap();
-            self.guard.filter(output, &mut state, self.previous);
+            self.guard.filter(output, &mut state);
+            // Consume cumulative wheel updates without injecting them while
+            // the pointer has no valid destination, including focus loss.
+            if state.x == 0 {
+                self.previous.wheel = state.wheel;
+            }
             let press = state.buttons & !self.previous.buttons != 0;
             if state.x != self.previous.x
                 || state.y != self.previous.y
@@ -366,7 +370,7 @@ mod tests {
                 buttons,
                 ..Default::default()
             };
-            guard.filter(output, &mut s, State::default());
+            guard.filter(output, &mut s);
             (s.x, s.buttons)
         };
         let a = Some([0, 0, 800, 600]);
@@ -463,6 +467,31 @@ mod tests {
         };
         switching.sync(absolute, &Meters::default()).unwrap();
         assert_eq!(switching.previous.buttons, 0);
+        assert_eq!(switching.previous.wheel, 53);
+        let ready = Meters::default();
+        *ready.output.lock().unwrap() = Some([0, 0, 800, 600]);
+        switching
+            .sync(
+                State {
+                    wheel: 55,
+                    ..absolute
+                },
+                &ready,
+            )
+            .unwrap();
+        switching
+            .sync(
+                State {
+                    buttons: 0,
+                    x: 0,
+                    y: 0,
+                    wheel: 55,
+                    ..absolute
+                },
+                &ready,
+            )
+            .unwrap();
+        assert_eq!(switching.previous.wheel, 55);
         assert_eq!(*g.0.borrow(), ["Left false"]);
         let idle = InputWorker::spawn(Default::default());
         idle.send(State::default());
