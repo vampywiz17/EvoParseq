@@ -50,7 +50,7 @@ opt-level = "s"
 rtrb = "=0.4.1"
 
 [target.'cfg(windows)'.dependencies]
-evoparseq-host = { path = "../host", optional = true }
+evoparseq-host = { path = "../host", optional = true, default-features = false }
 rustls-native-certs = "0.8"
 evoparseq-host-interop = { path = "crates/host-interop" }
 # Required by windows::core::implement(IMMNotificationClient) macro expansion.

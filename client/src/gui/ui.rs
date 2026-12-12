@@ -350,6 +350,8 @@ unsafe fn connect(hwnd: HWND) -> Result<()> {
         .get(selected as usize)
         .context("Select a host first")?;
     let settings = evoparseq_host::config::Settings {
+        slice_rows: 0,
+        permissions: Default::default(),
         identity: f.identity.clone(),
         peer: host.public_key.clone(),
         relays: None,
@@ -434,7 +436,10 @@ unsafe fn command(hwnd: HWND, id: usize) -> Result<()> {
             }
         }
         201 => {
-            Dialog::stats(hwnd);
+            Dialog::stats(
+                hwnd,
+                (*form(hwnd)).active.as_ref().map(|a| a.window.clone()),
+            );
         }
         202 => {
             MessageBoxW(hwnd,wide("Add the host public key here. Add My client key to the host's permitted peer setting. Both identities stay on their own machines.\r\n\r\nF11: Fullscreen\r\nEsc: Exit fullscreen or disconnect").as_ptr(),wide("Help").as_ptr(),MB_OK);
@@ -576,6 +581,7 @@ enum Page {
 }
 pub(super) struct Dialog {
     page: Page,
+    live: Option<Arc<Window>>,
     hwnd: HWND,
     palette: Palette,
     children: Vec<HWND>,
@@ -589,13 +595,14 @@ pub(super) struct Dialog {
 }
 impl Dialog {
     unsafe fn open(parent: HWND, page: Page, title: &str) -> Self {
-        Self::open_with_network(parent, page, title, Default::default())
+        Self::open_with_network(parent, page, title, Default::default(), None)
     }
     unsafe fn open_with_network(
         parent: HWND,
         page: Page,
         title: &str,
         network: crate::network::Settings,
+        live: Option<Arc<Window>>,
     ) -> Self {
         let palette = if matches!(page, Page::Settings(_)) {
             Palette::sized(
@@ -607,6 +614,7 @@ impl Dialog {
         };
         let mut state = Self {
             page,
+            live,
             hwnd: null_mut(),
             palette,
             children: Vec::new(),
@@ -710,14 +718,21 @@ impl Dialog {
             Page::Settings(0),
             copy::SETTINGS_TITLE,
             network.clone(),
+            None,
         )
         .saved_network
     }
-    pub(super) unsafe fn stats(parent: HWND) {
-        Self::open(parent, Page::Stats, copy::STATS_TITLE);
+    pub(super) unsafe fn stats(parent: HWND, live: Option<Arc<Window>>) {
+        Self::open_with_network(
+            parent,
+            Page::Stats,
+            copy::STATS_TITLE,
+            Default::default(),
+            live,
+        );
     }
-    pub(super) unsafe fn session(parent: HWND) -> Option<usize> {
-        Self::open(parent, Page::Session, "EvoParseq").result
+    pub(super) unsafe fn session(parent: HWND, live: Option<Arc<Window>>) -> Option<usize> {
+        Self::open_with_network(parent, Page::Session, "EvoParseq", Default::default(), live).result
     }
     unsafe fn create(
         &mut self,
@@ -845,13 +860,17 @@ impl Dialog {
                 );
             }
             Page::Stats => {
-                self.create("STATIC", copy::STATS, 0, 0, [32, 32, 640, 400], true);
+                self.create("STATIC", copy::STATS, 450, 0, [32, 32, 640, 400], true);
+                if self.live.is_some() {
+                    self.telemetry();
+                    SetTimer(hwnd, 1, 500, None);
+                }
             }
             Page::Session => {
                 self.create(
                     "STATIC",
                     copy::SESSION_METRICS,
-                    0,
+                    451,
                     0,
                     [24, 24, 368, 48],
                     true,
@@ -868,6 +887,38 @@ impl Dialog {
                         false,
                     );
                 }
+                self.create(
+                    "STATIC",
+                    "Host telemetry N/A",
+                    450,
+                    0,
+                    [24, 714, 378, 116],
+                    true,
+                );
+                for (i, (name, choices)) in copy::DEVICES.iter().enumerate() {
+                    let y = 510 + i as i32 * 66;
+                    self.create("STATIC", name, 0, 0, [24, y, 368, 22], true);
+                    let combo = self.create(
+                        "COMBOBOX",
+                        "",
+                        440 + i,
+                        CBS_DROPDOWNLIST as u32 | WS_TABSTOP,
+                        [24, y + 23, 368, 140],
+                        false,
+                    );
+                    for choice in *choices {
+                        SendMessageW(combo, CB_ADDSTRING, 0, wide(choice).as_ptr() as isize);
+                    }
+                    let selected = self.live.as_ref().map_or(0, |w| {
+                        let state = w.panel.state();
+                        [state.input, u8::from(state.audio), state.display][i]
+                    });
+                    SendMessageW(combo, CB_SETCURSEL, selected as usize, 0);
+                }
+                if self.live.is_some() {
+                    self.telemetry();
+                    SetTimer(hwnd, 1, 500, None);
+                }
                 for (i, (text, rect)) in crate::app_style::forms::SESSION_ACTIONS.iter().enumerate()
                 {
                     self.create(
@@ -880,6 +931,34 @@ impl Dialog {
                     );
                 }
             }
+        }
+    }
+    unsafe fn telemetry(&self) {
+        let Some(window) = &self.live else {
+            return;
+        };
+        let report = window.panel.stats.lock().unwrap().clone();
+        if matches!(self.page, Page::Stats) {
+            let text = copy::connection_stats(
+                &window.panel,
+                report.as_ref(),
+                &window.local.lock().unwrap(),
+            );
+            SetWindowTextW(GetDlgItem(self.hwnd, 450), wide(&text).as_ptr());
+            return;
+        }
+        if let Some(stats) = report {
+            SetWindowTextW(
+                GetDlgItem(self.hwnd, 450),
+                wide(&copy::host_metrics(&stats)).as_ptr(),
+            );
+            for (i, enabled) in stats.permissions.iter().enumerate() {
+                EnableWindow(GetDlgItem(self.hwnd, 440 + i as i32), i32::from(*enabled));
+            }
+        }
+        let local = window.local.lock().unwrap().clone();
+        if !local.is_empty() {
+            SetWindowTextW(GetDlgItem(self.hwnd, 451), wide(&local).as_ptr());
         }
     }
     unsafe fn build_network(&mut self) {
@@ -1087,6 +1166,10 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 (*pointer).scroll_to(hwnd, (*pointer).scroll - delta / 120 * 48);
                 return 0;
             }
+            WM_TIMER if wp == 1 => {
+                (*pointer).telemetry();
+                return 0;
+            }
             WM_VSCROLL => {
                 let current = (*pointer).scroll;
                 let requested = match wp as i32 & 65535 {
@@ -1177,6 +1260,24 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                         }
                         (*pointer).page = Page::Settings(id - TAB);
                         (*pointer).build(hwnd);
+                    }
+                    Page::Session
+                        if (440..443).contains(&id) && wp >> 16 == CBN_SELCHANGE as usize =>
+                    {
+                        if let Some(window) = &(*pointer).live {
+                            let selected =
+                                SendDlgItemMessageW(hwnd, id as i32, CB_GETCURSEL, 0, 0) as usize;
+                            if selected < copy::DEVICES[id - 440].1.len() {
+                                window.panel.change(|s| match id {
+                                    440 => {
+                                        s.release();
+                                        s.input = selected as u8;
+                                    }
+                                    441 => s.audio = selected != 0,
+                                    _ => s.display = selected as u8,
+                                });
+                            }
+                        }
                     }
                     Page::Session if id == DISCONNECT => {}
                     Page::Session if id == DISCONNECT + 2 => {
@@ -1370,7 +1471,7 @@ mod tests {
                     .any(|child| controls::text(*child, 1024).contains("RTT: N/A")));
                 PostMessageW(hwnd, WM_CLOSE, 0, 0);
             });
-            Dialog::stats(null_mut());
+            Dialog::stats(null_mut(), None);
             hook(|hwnd| {
                 assert_eq!(
                     IsWindowEnabled(GetDlgItem(hwnd, (DISCONNECT + 1) as i32)),
@@ -1382,7 +1483,34 @@ mod tests {
                 );
                 PostMessageW(hwnd, WM_COMMAND, DISCONNECT + 2, 0);
             });
-            assert_eq!(Dialog::session(null_mut()), Some(DISCONNECT));
+            assert_eq!(Dialog::session(null_mut(), None), Some(DISCONNECT));
+            let w = Window::create_native().unwrap();
+            *w.panel.stats.lock().unwrap() = Some(evoparseq_host::control::Stats {
+                permissions: [true, true, false],
+                rtt_us: Some(1234),
+                ..Default::default()
+            });
+            *w.local.lock().unwrap() = "Decode N/A".to_string();
+            hook(|hwnd| {
+                SendMessageW(hwnd, WM_TIMER, 1, 0);
+                assert!(controls::text(GetDlgItem(hwnd, 450), 512).contains("1.23 ms"));
+                assert_eq!(IsWindowEnabled(GetDlgItem(hwnd, 442)), 0);
+                for i in [440, 441] {
+                    assert_ne!(IsWindowEnabled(GetDlgItem(hwnd, i)), 0);
+                    SendDlgItemMessageW(hwnd, i, CB_SETCURSEL, 1, 0);
+                    SendMessageW(
+                        hwnd,
+                        WM_COMMAND,
+                        i as usize | ((CBN_SELCHANGE as usize) << 16),
+                        0,
+                    );
+                }
+                PostMessageW(hwnd, WM_CLOSE, 0, 0);
+            });
+            Dialog::session(w.handle(), Some(w.clone()));
+            assert!(w.panel.state().audio);
+            assert_eq!(w.panel.state().input, 1);
+            w.close();
             pump();
         }
     }

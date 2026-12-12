@@ -35,11 +35,31 @@ H.264 uses the existing Media Foundation/D3D11 decoder and GPU presentation
 backend. Its HEVC/profile/color-format capability code is retained for later
 protocol integration. Live decoded frames are not read back to the CPU. The
 current presentation path includes GPU processing and is **not** the application's
-Zero copy mode. Audio and remote input are not wired into EvoParseq sessions
-yet. Their reusable platform implementations remain in the repository; the
-GUI leaves unsupported controls disabled and unmeasured statistics at N/A.
-Settings, menus and session controls are a native desktop skeleton; disabled
-settings do not affect a connection.
+Zero copy mode. Use matching host and client builds. Earlier session formats lack the
+required session channels.
+
+## Live session controls
+
+Enable the desired [host permissions](../host/README.md#optional-host-devices)
+and restart the host. Connect and open the draggable session icon. Below
+the stream settings, choose Keyboard and mouse, Host audio or Display.
+The controls remain disabled until the host grants the matching permission.
+Changes apply immediately to this session. The telemetry below the controls
+shows effective host state, which may differ from the requested state.
+
+* Windows relative uses the Alluno user API. Alluno VHID relative requires
+  a compatible signed bus driver. Relative motion uses window coordinates
+  and stops at desktop edges. F11 and Escape stay local.
+* Stereo PCM relays the host default render endpoint via WASAPI loopback.
+  It includes other applications playing on that endpoint. The format is
+  48 kHz, stereo, 16-bit, about 1.54 Mbps before transport overhead. Audio
+  is best effort with bounded queues and no retransmission. No microphone.
+* Virtual modes require AllunoVDD. Choosing Physical releases the session
+  monitor. Virtual mode failure may return to physical capture.
+* Connection stats shows selected-route evidence, host values and the
+  client's latest decoder residence, Present call time and dropped frames.
+  Missing timing samples remain N/A. These samples are asynchronous.
+  Do not sum them as a glass-to-glass measurement.
 
 For controlled, bounded diagnostics (disabled by default):
 

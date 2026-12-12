@@ -43,6 +43,63 @@ pub fn tab_rows(tab: usize) -> Vec<(&'static str, &'static str)> {
         _ => Vec::new(),
     }
 }
+pub const DEVICES: [(&str, &[&str]); 3] = [
+    (
+        "Keyboard and mouse",
+        &["Off", "Windows relative", "Alluno VHID relative"],
+    ),
+    ("Host audio", &["Off", "Stereo PCM 48 kHz"]),
+    (
+        "Display",
+        &[
+            "Physical",
+            "Alluno virtual up to 720p",
+            "Alluno virtual at stream size",
+        ],
+    ),
+];
+pub fn local_metrics(snapshot: &crate::video_output::Snapshot) -> String {
+    let t = &snapshot.local_timing;
+    let ms = |m: &crate::video_output::Timing| {
+        if m.count > 0 {
+            format!("{:.2} ms", m.latest_ms)
+        } else {
+            "N/A".into()
+        }
+    };
+    format!(
+        "Decode {} | Present {} | Drops {}",
+        ms(&t.decoder_residence),
+        ms(&t.present_call),
+        snapshot.frames_dropped
+    )
+}
+pub fn connection_stats(
+    panel: &evoparseq_host::control::Panel,
+    report: Option<&evoparseq_host::control::Stats>,
+    local: &str,
+) -> String {
+    use std::sync::atomic::Ordering;
+    let Some(report) = report else {
+        return STATS.into();
+    };
+    let route = panel.route.lock().unwrap();
+    let route = if route.is_empty() {
+        "N/A"
+    } else {
+        route.as_str()
+    };
+    format!("NETWORK\r\nRoute: {route}\r\nRecovered: {}\r\n\r\nHOST\r\n{}\r\n\r\nCLIENT\r\n{}\r\nAudio playback: {}",panel.recovered.load(Ordering::Relaxed),host_metrics(report),if local.is_empty(){SESSION_METRICS}else{local},if panel.playback.load(Ordering::Relaxed){"running"}else{"inactive"})
+}
+pub fn host_metrics(stats: &evoparseq_host::control::Stats) -> String {
+    let ms = |v: Option<u64>| {
+        v.map_or_else(
+            || "N/A".to_string(),
+            |n| format!("{:.2} ms", n as f64 / 1000.0),
+        )
+    };
+    format!("Capture {} | Encode {}\r\nRTT {} | Jitter {}\r\n{:.1} Mbps | Retries {} | Parity {}\r\nInput {} | Audio {} | Display {}",ms(stats.capture_us),ms(stats.encode_us),ms(stats.rtt_us),ms(stats.jitter_us),stats.bitrate as f64/1e6,stats.retries,stats.parity,["off","Windows","HID"].get(stats.input as usize).unwrap_or(&"N/A"),if stats.audio{"on"}else{"off"},if stats.display==0{"physical"}else{"virtual"})
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -67,6 +124,16 @@ mod tests {
         assert!(tab_rows(4).is_empty());
         assert!(tab_rows(0).is_empty());
         assert!(STATS.contains("N/A"));
+        let mut stats = evoparseq_host::control::Stats::default();
+        assert!(host_metrics(&stats).contains("RTT N/A"));
+        stats.rtt_us = Some(4250);
+        assert!(host_metrics(&stats).contains("4.25 ms"));
+        let p = evoparseq_host::control::Panel::default();
+        assert_eq!(connection_stats(&p, None, ""), STATS);
+        assert!(connection_stats(&p, Some(&stats), "").contains("Route: N/A"));
+        *p.route.lock().unwrap() = "TURN".into();
+        assert!(connection_stats(&p, Some(&stats), "ok").contains("Route: TURN"));
+        assert!(local_metrics(&Default::default()).contains("Decode N/A"));
         assert_eq!(HOST_ACTIONS[3], crate::app_style::desktop::ACTIONS[2]);
     }
 }

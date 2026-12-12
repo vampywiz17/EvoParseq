@@ -1,5 +1,5 @@
-//! Opt-in setup diagnostics only. Never log addresses, identities, credentials,
-//! event IDs, relay text, SDP/candidates or media. No per-frame work is added.
+//! Opt-in setup and aggregate session diagnostics. Never log addresses, identities, credentials,
+//! event IDs, relay text, SDP/candidates or media.
 use anyhow::Result;
 use std::{future::Future, time::Instant};
 

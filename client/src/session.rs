@@ -13,12 +13,16 @@ struct Video<S, R> {
     submit: S,
     request: R,
     inspector: Inspector,
+    panel: Option<Arc<evoparseq_host::control::Panel>>,
 }
 impl<S, R> VideoSink for Video<S, R>
 where
     S: FnMut(&[u8], crate::video_stream::PacketInfo) -> bool,
     R: FnMut() -> bool,
 {
+    fn panel(&self) -> Option<Arc<evoparseq_host::control::Panel>> {
+        self.panel.clone()
+    }
     async fn frame(&mut self, bytes: &[u8]) -> Result<bool> {
         let info = self
             .inspector
@@ -48,13 +52,20 @@ pub fn run(
     );
     let start = Instant::now();
     let result=runtime.block_on(async {
-        let mut video=Video{submit:|bytes:&[u8],info|pipeline.submit(bytes,info),request:||pipeline.take_keyframe_request().is_some(),inspector:Inspector::default()};
+        let mut video=Video{submit:|bytes:&[u8],info|pipeline.submit(bytes,info),request:||pipeline.take_keyframe_request().is_some(),inspector:Inspector::default(),panel:Some(window.panel.clone())};
         let stop=async {
             if window.closing.load(Ordering::Acquire){return Ok(())}
-            let mut tick=tokio::time::interval(Duration::from_millis(50));let mut reported=false;
+            let mut tick=tokio::time::interval(Duration::from_millis(50));let mut reported=false;let mut last=Instant::now();
             loop{tick.tick().await;
                 if window.closing.load(Ordering::Acquire){return Ok(())}
                 if let Some(stage)=pipeline.failure(){anyhow::bail!("EvoParseq video failed: {stage}");}
+                if last.elapsed()>=Duration::from_secs(1){
+                    let snapshot=pipeline.snapshot();
+                    let text=crate::presentation::local_metrics(&snapshot);
+                    log::info!(target:evoparseq_host::diagnostics::TARGET,"client_timing {text}");
+                    *window.local.lock().unwrap()=text;
+                    last=Instant::now();
+                }
                 if !reported && window.ready(){reported=true;log::info!(target:evoparseq_host::diagnostics::TARGET,"first_presentation_elapsed_ms={}",start.elapsed().as_millis());}
             }
         };
@@ -90,6 +101,7 @@ mod tests {
                 },
                 request: || true,
                 inspector: Inspector::default(),
+                panel: None,
             };
             assert!(runtime
                 .block_on(video.frame(&[0, 0, 1, 0x65, 0x88, 0x84]))
@@ -109,6 +121,8 @@ mod tests {
         let window = Window::create_native().unwrap();
         window.closing.store(true, Ordering::Release);
         let settings = Settings {
+            slice_rows: 0,
+            permissions: Default::default(),
             identity: "absent-isolated-fixture.dpapi".into(),
             peer: nostr::prelude::Keys::generate().public_key().to_hex(),
             relays: None,

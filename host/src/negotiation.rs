@@ -9,6 +9,7 @@ pub const HEVC: u16 = 2;
 pub const FEATURE_SUBFRAME_HEVC: u16 = 1;
 pub const FEATURE_ADAPTIVE: u16 = 2;
 pub const FEATURE_TRICKLE: u16 = 3;
+pub const FEATURE_SESSION_CHANNELS: u16 = 4;
 const MAX_ITEMS: usize = 32;
 const MAX_HELLO: usize = 1024;
 
@@ -37,7 +38,7 @@ impl Hello {
     pub fn implemented() -> Self {
         Self {
             major: 1,
-            minor: 2,
+            minor: 3,
             codecs: vec![H264],
             features: vec![
                 Feature {
@@ -46,6 +47,10 @@ impl Hello {
                 },
                 Feature {
                     id: FEATURE_TRICKLE,
+                    required: true,
+                },
+                Feature {
+                    id: FEATURE_SESSION_CHANNELS,
                     required: true,
                 },
             ],
@@ -226,7 +231,7 @@ mod tests {
             future.negotiate(&old, H264).unwrap(),
             Agreed {
                 codec: H264,
-                features: vec![FEATURE_ADAPTIVE, FEATURE_TRICKLE],
+                features: vec![FEATURE_ADAPTIVE, FEATURE_TRICKLE, FEATURE_SESSION_CHANNELS],
                 max_datagram: 1100
             }
         );
@@ -244,7 +249,12 @@ mod tests {
         peer.max_datagram = 576;
         assert_eq!(
             future.negotiate(&peer, H264).unwrap().features,
-            vec![FEATURE_ADAPTIVE, FEATURE_TRICKLE, 700]
+            vec![
+                FEATURE_ADAPTIVE,
+                FEATURE_TRICKLE,
+                FEATURE_SESSION_CHANNELS,
+                700
+            ]
         );
         assert_eq!(future.negotiate(&peer, H264).unwrap().max_datagram, 576);
     }
@@ -256,7 +266,7 @@ mod tests {
         for length in 0..wire.len() {
             // Whole TLV prefixes parse, but cannot negotiate without all
             // mandatory capabilities. Partial fields must always fail.
-            if matches!(length, 14 | 21) {
+            if matches!(length, 14 | 21 | 28) {
                 let prefix = Hello::decode(&wire[..length]).unwrap();
                 assert!(h.negotiate(&prefix, H264).is_err());
             } else {

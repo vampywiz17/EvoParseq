@@ -8,6 +8,10 @@ use std::{
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Settings {
+    #[serde(default)]
+    pub slice_rows: u32,
+    #[serde(default)]
+    pub permissions: crate::control::Permissions,
     pub identity: PathBuf,
     pub peer: String,
     #[serde(default)]
@@ -47,6 +51,10 @@ impl Settings {
     }
     pub fn validate(&self) -> Result<()> {
         self.video.validate()?;
+        ensure!(
+            self.slice_rows <= self.video.height.div_ceil(16),
+            "too many macroblock rows"
+        );
         self.mode()?;
         nostr::prelude::PublicKey::from_hex(&self.peer)?;
         if let Some(relays) = &self.relays {
@@ -133,6 +141,13 @@ mod tests {
         let defaulted: Settings = serde_json::from_value(no_route).unwrap();
         assert_eq!(defaulted.route, "automatic");
         defaulted.validate().unwrap();
+        assert_eq!(defaulted.permissions, Default::default());
+        let mut consent = data.clone();
+        consent["permissions"] = serde_json::json!({"input":true,"audio":true});
+        let mut v: Settings = serde_json::from_value(consent).unwrap();
+        assert!(v.permissions.input && v.permissions.audio && !v.permissions.display);
+        v.slice_rows = 999;
+        assert!(v.validate().is_err());
         for route in [
             "automatic",
             "direct",

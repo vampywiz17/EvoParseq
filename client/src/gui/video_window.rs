@@ -22,6 +22,9 @@ use windows_sys::Win32::{
 const READY: u32 = WM_APP + 10;
 const DESTROY: u32 = WM_APP + 11;
 pub struct Window {
+    pub panel: Arc<evoparseq_host::control::Panel>,
+    pub local: Mutex<String>,
+    pointer_position: Mutex<Option<(i16, i16)>>,
     thread: u32,
     status_target: AtomicUsize,
     handle: AtomicUsize,
@@ -38,6 +41,9 @@ pub struct Window {
 impl Window {
     pub fn create_native() -> Result<Arc<Self>> {
         let window = Arc::new(Self {
+            panel: Default::default(),
+            local: Default::default(),
+            pointer_position: Default::default(),
             thread: unsafe { GetCurrentThreadId() },
             status_target: AtomicUsize::new(0),
             handle: AtomicUsize::new(0),
@@ -81,7 +87,7 @@ impl Window {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, Arc::into_raw(window.clone()) as isize);
             let surface_class = wide("EvoParseq.VideoSurface");
             RegisterClassW(&WNDCLASSW {
-                lpfnWndProc: Some(crate::video_surface_windows::proc),
+                lpfnWndProc: Some(surface_proc),
                 hInstance: GetModuleHandleW(null()),
                 hCursor: LoadCursorW(null_mut(), IDC_ARROW),
                 lpszClassName: surface_class.as_ptr(),
@@ -161,6 +167,7 @@ impl Window {
     }
     /// Only call after the decoder has released its resources (or without one).
     pub fn close(&self) {
+        self.panel.release();
         self.closing.store(true, Ordering::Release);
         unsafe {
             if GetCurrentThreadId() == self.thread {
@@ -252,6 +259,21 @@ unsafe fn layout(window: &Window) {
         ShowWindow(badge, SW_SHOWNOACTIVATE);
     }
 }
+unsafe extern "system" fn surface_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if matches!(
+        msg,
+        WM_MOUSEMOVE
+            | WM_LBUTTONDOWN
+            | WM_LBUTTONUP
+            | WM_RBUTTONDOWN
+            | WM_RBUTTONUP
+            | WM_MBUTTONDOWN
+            | WM_MBUTTONUP
+    ) {
+        return SendMessageW(GetParent(hwnd), msg, wp, lp);
+    }
+    crate::video_surface_windows::proc(hwnd, msg, wp, lp)
+}
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let pointer = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Window;
     if !pointer.is_null() {
@@ -272,6 +294,55 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     window.toggle_fullscreen();
                 } else {
                     window.request_stop();
+                }
+                return 0;
+            }
+            WM_CAPTURECHANGED => {
+                window.panel.change(|s| s.buttons = 0);
+            }
+            WM_KILLFOCUS | WM_CANCELMODE => {
+                window.panel.release();
+                *window.pointer_position.lock().unwrap() = None;
+            }
+            WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP
+                if wp != 0x7a && wp != 0x1b && window.panel.state().input != 0 =>
+            {
+                let code = ((lp as usize >> 16) & 127) | (((lp as usize >> 24) & 1) << 7);
+                if code != 0 {
+                    window
+                        .panel
+                        .change(|s| s.key(code, matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN)));
+                }
+                return 0;
+            }
+            WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_RBUTTONUP
+            | WM_MBUTTONDOWN | WM_MBUTTONUP | WM_MOUSEWHEEL
+                if window.panel.state().input != 0 && GetForegroundWindow() == hwnd =>
+            {
+                use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+                    GetCapture, ReleaseCapture, SetCapture, SetFocus,
+                };
+                if matches!(msg, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN) {
+                    SetFocus(hwnd);
+                    SetCapture(hwnd);
+                }
+                if msg == WM_MOUSEWHEEL {
+                    window
+                        .panel
+                        .change(|s| s.wheel = s.wheel.wrapping_add(((wp >> 16) as i16) / 120));
+                } else {
+                    let point = (lp as i16, (lp >> 16) as i16);
+                    let old = window.pointer_position.lock().unwrap().replace(point);
+                    window.panel.change(|s| {
+                        if let Some((x, y)) = old {
+                            s.x = s.x.wrapping_add_signed(point.0.wrapping_sub(x));
+                            s.y = s.y.wrapping_add_signed(point.1.wrapping_sub(y));
+                        }
+                        s.buttons = (wp as u8 & 3) | ((wp as u8 & 16) >> 2);
+                    });
+                    if window.panel.state().buttons == 0 && GetCapture() == hwnd {
+                        ReleaseCapture();
+                    }
                 }
                 return 0;
             }
@@ -330,6 +401,12 @@ mod tests {
             assert!(!window.zero_copy());
             assert!(window.direct_presentation_allowed());
             assert!(!window.uses_reference_recovery_queue());
+            window.panel.change(|s| s.input = 2);
+            SendMessageW(hwnd, WM_KEYDOWN, 65, 30 << 16);
+            assert!(window.panel.state().pressed(30));
+            SendMessageW(hwnd, WM_KILLFOCUS, 0, 0);
+            assert!(!window.panel.state().pressed(30));
+            window.panel.change(|s| s.input = 0);
             let generation = window.begin_video();
             window.set_video_ready_for(generation, true);
             assert!(window.ready());

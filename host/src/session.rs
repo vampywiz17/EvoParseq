@@ -1,4 +1,4 @@
-//! Experimental video-only session, separate from all existing client sessions.
+//! Authenticated EvoParseq media, controls and session diagnostics.
 #[path = "session_candidates.rs"]
 pub(crate) mod candidates;
 #[cfg(test)]
@@ -79,6 +79,9 @@ pub async fn receive(settings: &Settings, output: &Path) -> Result<()> {
 /// A complete encoded access unit, borrowed until submission finishes. Native
 /// clients feed their existing decoder; no decoded pixels cross this boundary.
 pub trait VideoSink {
+    fn panel(&self) -> Option<std::sync::Arc<crate::control::Panel>> {
+        None
+    }
     fn frame(&mut self, bytes: &[u8]) -> impl std::future::Future<Output = Result<bool>>;
     fn request_idr(&mut self) -> bool {
         false
@@ -167,6 +170,7 @@ pub async fn receive_into_with_turn(
             let datagram=crate::negotiation::Hello::implemented().negotiate(&crate::negotiation::Hello::decode(&description.hello)?,crate::negotiation::H264)?.max_datagram;
             plan.selected(attempt)?;
             println!("Authenticated EvoParseq H.264; route={}",endpoint.selected_route().unwrap_or("Unknown"));
+            if let Some(p)=sink.panel(){*p.route.lock().unwrap()=format!("{} ({attempt:?})",endpoint.selected_route().unwrap_or("Unknown"));}
             log::info!(target:crate::diagnostics::TARGET,"authenticated_route={} carrier={attempt:?}",endpoint.selected_route().unwrap_or("Unknown"));
             tokio::select! { result=step("video_receive",receive_frames(active.as_ref().unwrap(),sink,datagram))=>result,_=&mut control=>bail!("candidate driver stopped") }
         }=>result};
@@ -214,15 +218,29 @@ pub async fn serve(settings: &Settings) -> Result<()> {
         settings.video,
         mailbox(settings).await?,
         false,
-        capture,
+        |video| {
+            let mut worker = capture(video, settings.slice_rows);
+            worker.permissions = settings.permissions;
+            worker
+        },
         async { Ok(tokio::signal::ctrl_c().await?) },
         || mailbox(settings),
     )
     .await
 }
 
-fn capture(video: Video) -> Worker {
-    Worker::spawn(move || crate::windows::Capture::open(video))
+fn capture(video: Video, slice_rows: u32) -> Worker {
+    let meters = std::sync::Arc::new(crate::media::Meters {
+        slice_rows,
+        ..Default::default()
+    });
+    let data = meters.clone();
+    #[cfg(feature = "devices")]
+    let mut worker = Worker::spawn(move || crate::devices::Desktop::open(video, data));
+    #[cfg(not(feature = "devices"))]
+    let mut worker = Worker::spawn(move || crate::windows::Capture::target(video, None, data));
+    worker.meters = meters;
+    worker
 }
 
 pub(crate) async fn serve_sessions<F: std::future::Future<Output = Result<Inbox>>>(
@@ -419,11 +437,12 @@ async fn send_worker(
         .bitrate
         .store(controller.bitrate(), Ordering::Relaxed);
     let mut pacer = Pacer::new(controller.wire_budget())?;
-    struct Sending {
-        bytes: Vec<u8>,
-        header: Header,
-        offset: usize,
-    }
+    use crate::repair::{Repair, Sending};
+    let mut repair = Repair::default();
+    let mut extra = Vec::with_capacity(1100);
+    let mut services = crate::services::Host::default();
+    let (audio_tx, mut audio_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(12);
+    let mut audio_seq = 0u32;
     let mut pending: Option<Sending> = None;
     let mut wake = Instant::now();
     let mut need_idr = false;
@@ -431,7 +450,7 @@ async fn send_worker(
     let mut first_sent = true;
     let mut first_expired = true;
     let mut feedback = [0u8; 1100];
-    let payload_limit = usize::from(datagram) - crate::protocol::HEADER;
+    let payload_limit = usize::from(datagram) - crate::protocol::HEADER - crate::repair::OVERHEAD;
     loop {
         let now = start.elapsed().as_micros().min(u64::MAX as u128) as u64;
         let old = controller.bitrate();
@@ -444,21 +463,26 @@ async fn send_worker(
         }
         let tick = controller.next_tick_us();
         tokio::select! {
+            Some(audio)=audio_rx.recv()=>{
+                crate::services::send(connection,Channel::Audio,audio_seq,&audio).await?;
+                audio_seq=audio_seq.wrapping_add(1);
+            }
             next=worker.frames.recv(),if pending.is_none()=>{
                 let bytes=next.ok_or_else(||anyhow!("capture worker stopped"))??;
-                let keyframe=crate::h264::idr(&bytes)?;
+                let (keyframe,ends)=crate::h264::layout(&bytes,payload_limit)?;
                 if first_encoded {
-                    log::info!(target:crate::diagnostics::TARGET,"first_encoded_frame bytes={} keyframe={keyframe}",bytes.len());
+                    log::info!(target:crate::diagnostics::TARGET,"first_encoded_frame bytes={} keyframe={keyframe} slice_aligned={}",bytes.len(),!ends.is_empty());
                     first_encoded=false;
                 }
                 if need_idr && !keyframe {continue;}
                 if keyframe {need_idr=false;}
-                let parts=bytes.len().div_ceil(payload_limit);ensure!(bytes.len()<=MAX_FRAME && parts<=crate::protocol::MAX_PARTS,"encoded frame exceeds negotiated fragment budget");
+                let parts=if ends.is_empty(){bytes.len().div_ceil(payload_limit)}else{ends.len()};ensure!(bytes.len()<=MAX_FRAME && parts<=crate::protocol::MAX_PARTS,"encoded frame exceeds negotiated fragment budget");
                 let timestamp_us=start.elapsed().as_micros().min(u64::MAX as u128) as u64;
-                let Some(budget_10ms)=adaptive_frame_budget(bytes.len(),payload_limit,controller.wire_budget(),u64::from(video.bitrate)*12/10,controller.rtt_us().unwrap_or(50_000))? else {
+                let charged=bytes.len()+(parts-bytes.len().div_ceil(payload_limit))*96;
+                let Some(budget_10ms)=adaptive_frame_budget(charged,payload_limit,controller.wire_budget(),u64::from(video.bitrate)*12/10,controller.rtt_us().unwrap_or(50_000))? else {
                     need_idr=true;worker.force.store(true,Ordering::Relaxed);continue;
                 };
-                pending=Some(Sending {bytes,header:Header {channel:Channel::Video,keyframe,sequence,frame,part:0,parts:parts as u16,timestamp_us,generation:0,budget_10ms},offset:0});
+                pending=Some(Sending {bytes,ends,header:Header {channel:Channel::Video,keyframe,sequence,frame,part:0,parts:parts as u16,timestamp_us,generation:0,budget_10ms},offset:0});
                 wake=Instant::now();
                 frame=frame.wrapping_add(1);
             }
@@ -475,7 +499,7 @@ async fn send_worker(
                     }
                     pending=None;need_idr=true;worker.force.store(true,Ordering::Relaxed);continue;
                 }
-                let end=(sending.offset+payload_limit).min(sending.bytes.len());
+                let end=sending.ends.get(usize::from(sending.header.part)).copied().unwrap_or_else(||(sending.offset+payload_limit).min(sending.bytes.len()));
                 let at=pacer.schedule(now,crate::protocol::HEADER+(end-sending.offset)+64)?;
                 if at>now {wake=start+Duration::from_micros(at);continue;}
                 sending.header.sequence=sequence;
@@ -483,22 +507,40 @@ async fn send_worker(
                 connection.write(&packet,Some(Duration::from_secs(2))).await?;
                 controller.sent(sequence,packet.len()+64,start.elapsed().as_micros().min(u64::MAX as u128) as u64)?;
                 sequence=sequence.wrapping_add(1);sending.offset=end;sending.header.part+=1;
+                if repair.parity_packet(sending,payload_limit,now,&mut extra)? && pacer.schedule(now,extra.len()+64)?==now {
+                    connection.write(&extra,Some(Duration::from_secs(2))).await?;
+                    repair.parity+=1;
+                }
                 if end==sending.bytes.len(){
                     if first_sent {
                         log::info!(target:crate::diagnostics::TARGET,"first_frame_sent bytes={} keyframe={}",sending.bytes.len(),sending.header.keyframe);
                         first_sent=false;
                     }
-                    pending=None;
+                    repair.finish(pending.take().unwrap());
                 }
                 wake=Instant::now();
             }
             _=tokio::time::sleep_until(tokio::time::Instant::from_std(start+Duration::from_micros(tick.unwrap_or(0)))),if tick.is_some()=>{}
             received=connection.read(&mut feedback,None)=>{
                 let length=received?;let (header,payload)=Header::decode(&feedback[..length])?;
+                ensure!(length<=usize::from(datagram),"oversized feedback");
+                if header.channel==Channel::Control{
+                    services.apply(&worker,header.sequence,payload,&audio_tx)?;
+                    if let Some((seq,report))=services.report(start.elapsed().as_micros() as u64,&worker,&controller,&repair){
+                        crate::services::send(connection,Channel::Control,seq,&serde_json::to_vec(&report)?).await?;
+                    }
+                    continue;
+                }
                 ensure!(header.channel==Channel::Feedback,"unexpected session feedback channel");
                 if payload==[1] {worker.force.store(true,Ordering::Relaxed);continue;}
                 let report=Feedback::decode(payload)?;let old=controller.bitrate();
                 controller.feedback(report,start.elapsed().as_micros().min(u64::MAX as u128) as u64)?;
+                let now=start.elapsed().as_micros() as u64;
+                if report.request_idr {repair.protect(now);}
+                if !report.request_idr && repair.retry(pending.as_ref(),report.ack,payload_limit,now,controller.rtt_us().unwrap_or(50_000),&mut extra)? && pacer.schedule(now,extra.len()+64)?==now {
+                    connection.write(&extra,Some(Duration::from_secs(2))).await?;
+                    repair.retries+=1;
+                }
                 if report.request_idr {worker.force.store(true,Ordering::Relaxed);}
                 if old!=controller.bitrate(){worker.bitrate.store(controller.bitrate(),Ordering::Relaxed);pacer.set_bitrate(controller.wire_budget())?;wake=Instant::now();}
             }
@@ -523,6 +565,10 @@ async fn receive_frames(
     datagram: u16,
 ) -> Result<()> {
     let start = Instant::now();
+    let mut services = crate::services::Receiver::default();
+    services.panel = sink.panel();
+    let controls = crate::services::controls(connection, services.panel.clone());
+    tokio::pin!(controls);
     let mut assembly = Assembly::new(100_000)?;
     let mut packet = [0u8; 1100];
     let mut feedback = Vec::with_capacity(33);
@@ -566,6 +612,7 @@ async fn receive_frames(
             sequence = sequence.wrapping_add(1);
             cadence.sent();if request {last_request=now;}
         }
+        result=&mut controls=>return result,
         received=connection.read(&mut packet,None)=>{
         let length = received?;
         ensure!(
@@ -574,6 +621,14 @@ async fn receive_frames(
         );
         let (header, payload) = Header::decode(&packet[..length])?;
         let now=start.elapsed().as_micros().min(u64::MAX as u128) as u64;
+        if matches!(header.channel,Channel::Control|Channel::Audio){services.receive(header,payload)?;continue;}
+        let recovered;
+        let (header,payload)=if header.channel==Channel::Parity {
+            let Some((fixed,bytes))=assembly.repair(header,payload,now)? else{continue};
+            if let Some(panel)=&services.panel {panel.recovered.fetch_add(1,Ordering::Relaxed);}
+            recovered=bytes;
+            (fixed,recovered.as_slice())
+        }else{(header,payload)};
         ensure!(header.channel==Channel::Video,"unexpected video channel");
         if first_packet {
             log::info!(target:crate::diagnostics::TARGET,"first_video_datagram parts={} keyframe={} budget_ms={}",header.parts,header.keyframe,u64::from(header.budget_10ms)*10);
@@ -583,6 +638,7 @@ async fn receive_frames(
         if fresh {
             if ack.newest==Some(header.sequence){newest_at=now;}
             cadence.packet(now);
+            if ack.previous&3==1 && header.part>=2{cadence.force(now);}
         }
         if let Some(frame) = assembly.push(
             header,

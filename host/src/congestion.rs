@@ -53,6 +53,7 @@ pub struct Controller {
     last_sent: Option<u32>,
     min_rtt: Option<u64>,
     rtt: u64,
+    variation: u64,
     baseline_at: u64,
     feedback_deadline: Option<u64>,
     last_update: u64,
@@ -72,6 +73,7 @@ impl Controller {
             last_sent: None,
             min_rtt: None,
             rtt: 50_000,
+            variation: 0,
             baseline_at: now,
             feedback_deadline: None,
             last_update: now,
@@ -86,6 +88,9 @@ impl Controller {
     }
     pub fn rtt_us(&self) -> Option<u64> {
         self.min_rtt.map(|_| self.rtt)
+    }
+    pub fn jitter_us(&self) -> Option<u64> {
+        self.min_rtt.map(|_| self.variation)
     }
     pub fn sent(&mut self, sequence: u32, bytes: usize, now: u64) -> Result<()> {
         ensure!(bytes > 0 && bytes <= 1500, "invalid accounted packet size");
@@ -161,15 +166,23 @@ impl Controller {
                 self.min_rtt = Some(sample);
                 self.baseline_at = now;
                 self.rtt = sample;
+                self.variation = 0;
             } else {
                 self.min_rtt = Some(self.min_rtt.unwrap().min(sample));
-                self.rtt = (self.rtt.saturating_mul(7) + sample) / 8;
+                self.variation = self
+                    .variation
+                    .saturating_mul(3)
+                    .saturating_add(sample.abs_diff(self.rtt))
+                    / 4;
+                self.rtt = self.rtt.saturating_mul(7).saturating_add(sample) / 8;
             }
         }
         if now.saturating_sub(self.last_update) >= 200_000 {
-            let queued = self
-                .min_rtt
-                .is_some_and(|base| self.rtt > base.saturating_add((base / 4).max(5_000)));
+            let queued = self.min_rtt.is_some_and(|base| {
+                self.rtt
+                    > base
+                        .saturating_add((base / 4).max(5_000).max((self.variation / 4).min(10_000)))
+            });
             self.rate = if self.pressure {
                 (u64::from(self.rate) * 7 / 10) as u32
             } else if queued {
@@ -321,6 +334,7 @@ mod tests {
         c.sent(2, 1000, 300_000).unwrap();
         c.feedback(report(2), 500_000).unwrap();
         assert!(c.bitrate() < grown);
+        assert_eq!(c.jitter_us(), Some(47_500));
         c.sent(3, 1000, 600_000).unwrap();
         let before = c.bitrate();
         c.tick(1_100_000);

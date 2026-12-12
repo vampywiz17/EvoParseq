@@ -316,7 +316,12 @@ impl Drop for Encoder {
     }
 }
 impl Encoder {
-    unsafe fn create(video: Video, manager: &IMFDXGIDeviceManager, luid: LUID) -> Result<Self> {
+    unsafe fn create(
+        video: Video,
+        manager: &IMFDXGIDeviceManager,
+        luid: LUID,
+        rows: u32,
+    ) -> Result<Self> {
         let input = MFT_REGISTER_TYPE_INFO {
             guidMajorType: MFMediaType_Video,
             guidSubtype: MFVideoFormat_NV12,
@@ -346,7 +351,15 @@ impl Encoder {
         if !list.list.is_null() {
             for index in 0..list.count {
                 if let Some(activation) = &*list.list.add(index as usize) {
-                    match Self::activate(activation, video, manager) {
+                    if rows != 0 && rows <= video.height.div_ceil(16) {
+                        if let Ok(encoder) = Self::activate(activation, video, manager, rows) {
+                            log::info!(target:crate::diagnostics::TARGET,"h264_slice_rows_requested={rows} accepted=true");
+                            return Ok(encoder);
+                        }
+                        let _ = activation.ShutdownObject();
+                        log::warn!(target:crate::diagnostics::TARGET,"h264_slice_rows_requested={rows} fallback=encoder_default");
+                    }
+                    match Self::activate(activation, video, manager, 0) {
                         Ok(encoder) => {
                             log::info!(target:crate::diagnostics::TARGET,"mft_candidate={index} accepted=true");
                             return Ok(encoder);
@@ -369,6 +382,7 @@ impl Encoder {
         activation: &IMFActivate,
         video: Video,
         manager: &IMFDXGIDeviceManager,
+        rows: u32,
     ) -> Result<Self> {
         use crate::diagnostics::sync_step;
         let transform: IMFTransform =
@@ -412,6 +426,19 @@ impl Encoder {
         sync_step("mft_initial_bitrate", || {
             Ok(codec.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &uint(video.bitrate))?)
         })?;
+        if rows != 0 {
+            // Mode 2 counts macroblock rows. Recreate with defaults on failure.
+            codec_write_result(codec_set_value(
+                &codec,
+                &CODECAPI_AVEncSliceControlMode,
+                &uint(2),
+            ))?;
+            codec_write_result(codec_set_value(
+                &codec,
+                &CODECAPI_AVEncSliceControlSize,
+                &uint(rows),
+            ))?;
+        }
         let mut input_id = [0];
         let mut output_id = [0];
         sync_step("mft_stream_ids", || {
@@ -487,6 +514,8 @@ impl Drop for Acquired<'_> {
 
 /// All COM and GPU ownership stays on the creating thread; no unsafe Send impl.
 pub struct Capture {
+    meters: Arc<crate::media::Meters>,
+    submitted: std::collections::VecDeque<Instant>,
     encoder: Encoder,
     duplication: IDXGIOutputDuplication,
     video_device: ID3D11VideoDevice,
@@ -542,6 +571,13 @@ impl crate::media::Source for Capture {
 }
 impl Capture {
     pub fn open(video: Video) -> Result<Self> {
+        Self::target(video, None, Default::default())
+    }
+    pub(crate) fn target(
+        video: Video,
+        name: Option<&str>,
+        meters: Arc<crate::media::Meters>,
+    ) -> Result<Self> {
         let video = video.validate()?;
         unsafe {
             let runtime = Runtime::start()?;
@@ -557,7 +593,21 @@ impl Capture {
             if log::log_enabled!(target:crate::diagnostics::TARGET,log::Level::Info) {
                 log::info!(target:crate::diagnostics::TARGET,"capture_adapter=0 vendor_id=0x{:04X} device_id=0x{:04X}",adapter_desc.VendorId,adapter_desc.DeviceId);
             }
-            let output: IDXGIOutput1 = adapter.EnumOutputs(0)?.cast()?;
+            let mut index = 0;
+            let output: IDXGIOutput1 = loop {
+                let out = adapter.EnumOutputs(index)?;
+                let desc = out.GetDesc()?;
+                if name.is_none_or(|n| {
+                    desc.DeviceName
+                        .iter()
+                        .copied()
+                        .take_while(|v| *v != 0)
+                        .eq(n.encode_utf16())
+                }) {
+                    break out.cast()?;
+                }
+                index += 1;
+            };
             let output_desc = output.GetDesc()?;
             let rect = output_desc.DesktopCoordinates;
             ensure!(
@@ -661,8 +711,11 @@ impl Capture {
                 &attributes,
                 &media_type(video, &MFVideoFormat_NV12)?,
             )?;
-            let encoder = Encoder::create(video, &manager, adapter_desc.AdapterLuid)?;
+            let encoder =
+                Encoder::create(video, &manager, adapter_desc.AdapterLuid, meters.slice_rows)?;
             Ok(Self {
+                meters,
+                submitted: Default::default(),
                 encoder,
                 duplication,
                 video_device,
@@ -729,6 +782,7 @@ impl Capture {
                             }
                             result => result?,
                         }
+                        let captured = Instant::now();
                         let _acquired = Acquired(&self.duplication);
                         let desktop: ID3D11Texture2D =
                             desktop.context("desktop texture missing")?.cast()?;
@@ -779,11 +833,24 @@ impl Capture {
                         self.encoder
                             .transform
                             .ProcessInput(self.encoder.input, &sample, 0)?;
+                        self.meters.capture.store(
+                            captured.elapsed().as_micros().max(1) as u32,
+                            std::sync::atomic::Ordering::Relaxed,
+                        );
+                        ensure!(self.submitted.len() < 32, "excessive MFT backlog");
+                        self.submitted.push_back(Instant::now());
                         self.input_ready = false;
                         self.frames += 1;
                     }
                     event if event == METransformHaveOutput.0 as u32 => {
-                        return self.encoder.output().map(Some)
+                        let bytes = self.encoder.output()?;
+                        if let Some(submitted) = self.submitted.pop_front() {
+                            self.meters.encode.store(
+                                submitted.elapsed().as_micros().max(1) as u32,
+                                std::sync::atomic::Ordering::Relaxed,
+                            );
+                        }
+                        return Ok(Some(bytes));
                     }
                     event if event == MEError.0 as u32 => {
                         bail!("encoder reported an asynchronous error")

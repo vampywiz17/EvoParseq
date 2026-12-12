@@ -14,7 +14,7 @@ log = "0.4"
 zeroize = { version = "1", features = ["derive"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 nostr = { version = "=0.45.10", default-features = false, features = ["std", "os-rng"] }
-evoparseq-host = { path = "../host" }
+evoparseq-host = { path = "../host", default-features = false }
 tokio = { version = "1", features = ["rt", "macros", "sync", "time", "net", "fs", "io-util"] }
 
 [target.'cfg(windows)'.dependencies]

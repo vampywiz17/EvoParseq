@@ -18,6 +18,8 @@ pub enum Channel {
     Control = 0,
     Video = 1,
     Feedback = 2,
+    Parity = 3,
+    Audio = 4,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,7 +47,8 @@ impl Header {
             "invalid fragment indices"
         );
         ensure!(
-            self.channel == Channel::Video || (!self.keyframe && self.parts == 1 && self.part == 0),
+            matches!(self.channel, Channel::Video | Channel::Parity)
+                || (!self.keyframe && self.parts == 1 && self.part == 0),
             "non-video fragmentation or keyframe flag"
         );
         Ok(())
@@ -83,6 +86,8 @@ impl Header {
             0 => Channel::Control,
             1 => Channel::Video,
             2 => Channel::Feedback,
+            3 => Channel::Parity,
+            4 => Channel::Audio,
             _ => bail!("unknown channel"),
         };
         let read32 = |at| u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap());
@@ -221,6 +226,70 @@ impl Assembly {
             return Ok(None);
         }
         self.append(h.part, payload)
+    }
+
+    pub fn repair(
+        &mut self,
+        h: Header,
+        payload: &[u8],
+        now: u64,
+    ) -> Result<Option<(Header, Vec<u8>)>> {
+        use crate::repair::{GROUP, OVERHEAD};
+        ensure!(
+            h.channel == Channel::Parity
+                && payload.len() > OVERHEAD
+                && payload.len() <= MAX_PAYLOAD,
+            "invalid parity packet"
+        );
+        let count = u16::from(payload[0]);
+        ensure!(
+            (2..=GROUP).contains(&count)
+                && h.part.checked_add(count).is_some_and(|end| end <= h.parts),
+            "invalid parity range"
+        );
+        if self.next_deadline_us().is_none_or(|d| now >= d)
+            || self.frame != Some(h.frame)
+            || self.generation != Some(h.generation)
+            || self.parts != h.parts
+            || self.timestamp != h.timestamp_us
+            || self.keyframe != h.keyframe
+            || self.frame_budget != h.budget_10ms
+        {
+            return Ok(None);
+        }
+        let mut missing = None;
+        let mut len = u16::from_be_bytes([payload[1], payload[2]]);
+        let mut data = payload[OVERHEAD..].to_vec();
+        for part in h.part..h.part + count {
+            let range = &self.fragments[usize::from(part)];
+            if range.is_empty() {
+                if missing.replace(part).is_some() {
+                    return Ok(None);
+                }
+            } else {
+                let bytes = &self.encoded[range.clone()];
+                ensure!(bytes.len() <= data.len(), "invalid parity width");
+                len ^= bytes.len() as u16;
+                for (d, b) in data.iter_mut().zip(bytes) {
+                    *d ^= *b;
+                }
+            }
+        }
+        let Some(part) = missing else { return Ok(None) };
+        ensure!(
+            len > 0 && usize::from(len) <= data.len(),
+            "invalid parity length"
+        );
+        data.truncate(usize::from(len));
+        Ok(Some((
+            Header {
+                channel: Channel::Video,
+                sequence: h.sequence.wrapping_add(u32::from(part - h.part)),
+                part,
+                ..h
+            },
+            data,
+        )))
     }
 
     fn append(&mut self, part: u16, payload: &[u8]) -> Result<Option<Vec<u8>>> {

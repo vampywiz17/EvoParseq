@@ -11,7 +11,17 @@ pub trait Source {
     fn request_keyframe(&self) -> Result<()>;
     fn set_bitrate(&mut self, bitrate: u32) -> Result<()>;
 }
+#[derive(Default)]
+pub struct Meters {
+    pub slice_rows: u32,
+    pub desired: std::sync::atomic::AtomicU8,
+    pub active: std::sync::atomic::AtomicU8,
+    pub capture: AtomicU32,
+    pub encode: AtomicU32,
+}
 pub struct Worker {
+    pub permissions: crate::control::Permissions,
+    pub meters: Arc<Meters>,
     pub frames: tokio::sync::mpsc::Receiver<Result<Vec<u8>>>,
     pub force: Arc<AtomicBool>,
     pub bitrate: Arc<AtomicU32>,
@@ -53,6 +63,8 @@ impl Worker {
             }
         });
         Self {
+            permissions: Default::default(),
+            meters: Default::default(),
             frames,
             force,
             bitrate,

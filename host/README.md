@@ -6,16 +6,9 @@ account login. Parsec/Phaze support may be retired in future; that decision does
 not remove support from other branches. Earlier experimental builds need not
 remain compatible. See the [branch development direction](../AGENTS.md).
 
-The implementation described below is the current video-only bring-up. The
-[standalone native GUI](../client/README.md) is the client on this branch;
-its setup-time target still needs live validation.
-
-Initial, video-only host bring-up on `codex/experimental-windows-host`. This is
-not yet a complete replacement for Parsec/Phaze. The new client's host-key GUI
-presents H.264 using the existing decoder/renderer; a separate diagnostic
-receiver records it. Neither receiver forwards input or audio yet. Historical
-opt-in account-client commands below describe the retained adapter, not the
-new GUI executable.
+Use the matching [Windows client](../client/README.md) with the hardware
+H.264 host. The standalone recording receiver remains video-only. Historical
+account-client commands below describe a separate retained adapter.
 
 ## Runtime and graphics
 
@@ -111,8 +104,16 @@ frame that no longer fits after adaptive backoff is dropped and requests an IDR
 at the updated encoder rate, without ending the session. The adaptive-feedback capability is
 mandatory, so older receivers reject it instead of misreading the wire format.
 Recovery uses authenticated IDR requests and suppresses dependent frames until
-an IDR is accepted by the decoder. Selective video retransmission and FEC remain
-future work; the reliable-window primitive is not used by live video.
+an IDR is accepted by the decoder. The session-channel extension is mandatory. A selective ACK gap with two
+later packets can trigger one paced retry from the in-flight or preceding
+access unit if the remaining sender budget exceeds half the measured RTT
+plus 3 ms. This is a scheduling estimate. Absence of feedback is not proof
+of loss. RTX is opportunistic, with no waiting on expired data. Gaps and
+IDR requests enable XOR parity for two seconds. Each group of 2–10 original
+parts can recover one missing part when parity arrives after the others.
+Parity uses spare pacing credit. Audio and control use separate sequence
+spaces. The congestion controller tracks smoothed RTT variation in its
+queue threshold. The reliable-window primitive is not used by live video.
 No claim of outperforming lowlat/BUD/Phaze is made. Until live validation and
 end-to-end latency/quality comparisons are complete,
 live validation are complete, keep this prototype to controlled test networks.
@@ -348,18 +349,53 @@ Only that diagnostic receiver accepts temporary credentials through
 `EVOPARSEQ_CF_TURN_EXPIRES`. Never put real credentials/profiles in CI.
 Signaling v4 no longer carries TURN credentials. Matching new builds are required.
 
-## Host direction and optional driver backends
+## Optional host devices
 
-The intended host is a service controlled by the authenticated client's
-EvoParseq data channel, including resolution, FPS and virtual displays. This is
-a design direction; these controls and service lifecycle are not implemented.
-[alluno-vdd](https://github.com/alluno-io/alluno-vdd) and
-[alluno-input](https://github.com/alluno-io/alluno-input) are candidate Windows
-backends. Both root LICENSE files are MIT (Copyright 2026 Alluno): integration,
-modification and redistribution are permitted with the notices retained.
-No Alluno driver or source is bundled or installed by this change. Before actual
-integration, verify bundled dependency licenses, signed-driver distribution and
-documented APIs, plus service/interactive-session boundaries on the target OS.
+Install compatible signed AllunoVHID and AllunoVDD drivers independently if
+needed. The host links their pinned user-mode Rust APIs. It does not install
+drivers, change the primary display, move windows or remove other monitors.
+It still runs in the interactive desktop session. Windows service operation
+and remote changes to the stream FPS or encoded resolution remain future work.
+
+All permissions default to false. Merge the following top-level properties
+into host settings only for a trusted paired client, then restart the host.
+
+```json
+{
+  "permissions": { "input": true, "audio": true, "display": true },
+  "slice_rows": 0
+}
+```
+
+The client must also enable each device in the session panel. Leave individual
+permissions false to deny those operations. No input, PCM or display commands
+travel through Nostr. Settings and input snapshots use the authenticated DTLS
+session, sequence filtering and a bounded queue. Snapshots repeat every
+150 ms when idle. A lost transition may miss a very short tap. Focus loss
+clears held keys and buttons. A 750 ms input timeout drops the virtual seat.
+Only keyboard, three mouse buttons, vertical wheel and window-relative
+motion are supported. No global keyboard hooks or controller forwarding.
+
+Virtual profiles request one monitor up to 1280×720 at 60 Hz or the current
+stream dimensions and rate. The output must appear on the existing physical
+DXGI capture adapter with the exact GDI name resolved from the driver's LUID
+and target. The host recreates capture and the hardware encoder at the same
+encoded size. If unavailable, it attempts to restore physical capture and
+reports the active mode. This is not a headless startup path.
+
+Optional `slice_rows` sets the number of H.264 macroblock rows per slice.
+Zero keeps encoder defaults. For example, try 17 at 1080p. A failed
+ICodecAPI setup retries the hardware MFT with defaults. The packetizer
+aligns subsequent coded slices on datagram boundaries when present.
+The current MFT returns complete access units. Transmission before encoder
+completion, partial decode/presentation and HEVC are not established.
+
+The host reports its bitrate target, actual active modes, capture processing
+(acquired desktop to input submission), submission-to-encoded-output time
+in FIFO order, RTT, RTT variation and repair counters. Times are local CPU
+observations. They exclude monitor scanout and do not measure GPU execution
+or synchronized one-way latency. See the [client](../client/README.md).
+
 ## Validation and release boundary
 
 ### Opt-in connection and hardware-initialization diagnostics

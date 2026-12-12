@@ -10,6 +10,8 @@ use std::{
 #[tokio::test]
 async fn cancelled_receiver_never_opens_identity_or_network() {
     let settings = Settings {
+        slice_rows: 0,
+        permissions: Default::default(),
         identity: "missing-isolated-identity.dpapi".into(),
         peer: "00".repeat(32),
         relays: Some(vec!["wss://one.invalid".into(), "wss://two.invalid".into()]),
@@ -348,7 +350,7 @@ async fn authenticated_feedback_reaches_source_and_invalid_feedback_stops_sessio
         width: 0,
         ..Video::default()
     };
-    assert!(send_worker(&ac, invalid, 1100, capture(invalid))
+    assert!(send_worker(&ac, invalid, 1100, capture(invalid, 0))
         .await
         .is_err());
     let (worker, _, _) = fixture(vec![]);
@@ -366,4 +368,66 @@ async fn authenticated_feedback_reaches_source_and_invalid_feedback_stops_sessio
         assert_eq!(route(route_id(attempt)).unwrap(), attempt);
     }
     assert!(route(4).is_err());
+}
+
+#[tokio::test]
+async fn authenticated_session_repairs_one_missing_part_and_reports_denied_devices() {
+    use crate::{
+        control::{State, Stats},
+        services,
+    };
+    let (a, b, host, peer) = pair().await;
+    let mut bytes = vec![7; 3800];
+    bytes[..5].copy_from_slice(&[0, 0, 1, 0x65, 7]);
+    let (worker, _, _) = fixture(vec![bytes.clone()]);
+    let remote = async {
+        let mut packet = [0u8; 1100];
+        let mut ack = Ack::default();
+        let mut assembly = Assembly::new(100_000)?;
+        let mut original = None;
+        for n in 0..4 {
+            let len = peer.read(&mut packet, None).await?;
+            let (h, p) = Header::decode(&packet[..len])?;
+            assert_eq!(h.channel, Channel::Video);
+            if n == 0 {
+                original = Some(h);
+                continue;
+            }
+            ack.observe(h.sequence);
+            assert!(assembly.push(h, p, 1)?.is_none());
+        }
+        let feedback = Feedback {
+            ack,
+            delay_us: 0,
+            request_idr: false,
+        }
+        .encode()?;
+        services::send(&peer, Channel::Feedback, 1, &feedback).await?;
+        let n = peer.read(&mut packet, None).await?;
+        let (h, p) = Header::decode(&packet[..n])?;
+        assert_eq!(Some(h), original);
+        assert_eq!(assembly.push(h, p, 2)?.unwrap(), bytes);
+        let request = State {
+            display: 1,
+            input: 2,
+            audio: true,
+            ..Default::default()
+        };
+        services::send(&peer, Channel::Control, 2, &request.encode()).await?;
+        let n = peer.read(&mut packet, None).await?;
+        let (h, p) = Header::decode(&packet[..n])?;
+        assert_eq!(h.channel, Channel::Control);
+        let stats: Stats = serde_json::from_slice(p)?;
+        assert_eq!(stats.permissions, [false; 3]);
+        assert_eq!(stats.retries, 1);
+        assert!(stats.rtt_us.is_some());
+        Ok::<(), anyhow::Error>(())
+    };
+    tokio::time::timeout(Duration::from_secs(3),async{
+        tokio::select!{r=remote=>r.unwrap(),r=send_worker(&host,Video::default(),1100,worker)=>panic!("{r:?}")}
+    }).await.unwrap();
+    let _ = peer.close().await;
+    let _ = host.close().await;
+    a.close().await;
+    b.close().await;
 }
