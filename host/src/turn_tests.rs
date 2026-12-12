@@ -1,6 +1,7 @@
 //! Real one-sided TURN allocations on loopback. Synthetic TLS trust is confined
 //! to a child test process, using rustls-native-certs' supported SSL_CERT_FILE.
 use super::*;
+use anyhow::Context;
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
     path::Path,
@@ -9,7 +10,6 @@ use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::{TcpListener, UdpSocket},
 };
-
 #[test]
 fn one_sided_turn_carriers_run_in_an_isolated_certificate_process() {
     let directory = std::env::temp_dir().join(format!(
@@ -17,7 +17,8 @@ fn one_sided_turn_carriers_run_in_an_isolated_certificate_process() {
         crate::signaling::session_id().unwrap()
     ));
     std::fs::create_dir(&directory).unwrap();
-    let certificate = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let certificate =
+        rcgen::generate_simple_self_signed(vec!["localhost".into(), "127.0.0.1".into()]).unwrap();
     std::fs::write(directory.join("cert.pem"), certificate.cert.pem()).unwrap();
     std::fs::write(directory.join("cert.der"), certificate.cert.der()).unwrap();
     std::fs::write(
@@ -132,7 +133,7 @@ async fn stream_listener(
     });
     Ok((address, worker))
 }
-async fn exercise(directory: &Path) -> Result<()> {
+async fn exercise_carrier(directory: &Path, attempt: Attempt) -> Result<()> {
     let conn = Arc::new(UdpSocket::bind("127.0.0.1:0").await?);
     let address = conn.local_addr()?;
     let server = turn::server::Server::new(turn::server::config::ServerConfig {
@@ -163,59 +164,71 @@ async fn exercise(directory: &Path) -> Result<()> {
     );
     let (tcp, tcp_worker) = stream_listener(address, None).await?;
     let (tls, tls_worker) = stream_listener(address, Some(tls)).await?;
-    for (attempt, url) in [
-        (
-            Attempt::TurnUdp,
-            format!("turn:127.0.0.1:{}?transport=udp", address.port()),
-        ),
-        (
-            Attempt::TurnTcp,
-            format!("turn:localhost:{}?transport=tcp", tcp.port()),
-        ),
-        (
-            Attempt::TurnTls,
-            format!("turns:localhost:{}?transport=tcp", tls.port()),
-        ),
-    ] {
-        let mut url = Url::parse_url(&url)?;
-        url.username = "fixture-user".into();
-        url.password = "fixture-password".into();
-        let client = Endpoint::configured(vec![url], vec![CandidateType::Relay], true).await?;
-        let host = Endpoint::new(Attempt::Direct, None, true).await?;
-        let (cd, hd) = tokio::try_join!(client.description(), host.description())?;
-        let (cc, hc) = tokio::try_join!(client.establish(&hd, true), host.establish(&cd, false))?;
-        client.require_receiver_route(attempt)?;
-        ensure!(
-            client.selected_route() == Some("TURN"),
-            "fixture did not select a relay"
-        );
-        ensure!(
-            host.agent
-                .get_selected_candidate_pair()
-                .unwrap()
-                .local
-                .candidate_type()
-                != CandidateType::Relay,
-            "host unexpectedly allocated TURN"
-        );
-        let payload = b"\x00\x00\x00\x01\x65evoparseq-turn-fixture";
-        hc.write(payload, Some(Duration::from_secs(2))).await?;
-        let mut received = [0; 128];
-        let n = cc.read(&mut received, Some(Duration::from_secs(2))).await?;
-        ensure!(
-            &received[..n] == payload,
-            "TURN altered authenticated video fixture bytes"
-        );
-        assert!(client.require_receiver_route(Attempt::Direct).is_err());
-        assert!(host.require_receiver_route(attempt).is_err());
-        cc.close().await?;
-        hc.close().await?;
-        client.close().await;
-        host.close().await;
-    }
+    let url = match attempt {
+        Attempt::TurnUdp => format!("turn:127.0.0.1:{}?transport=udp", address.port()),
+        Attempt::TurnTcp => format!("turn:127.0.0.1:{}?transport=tcp", tcp.port()),
+        Attempt::TurnTls => format!("turns:127.0.0.1:{}?transport=tcp", tls.port()),
+        Attempt::Direct => unreachable!(),
+    };
+    let mut url = Url::parse_url(&url)?;
+    url.username = "fixture-user".into();
+    url.password = "fixture-password".into();
+    let client = Endpoint::configured(vec![url], vec![CandidateType::Relay], true).await?;
+    let host = Endpoint::new(Attempt::Direct, None, true).await?;
+    let (cd, hd) = tokio::try_join!(
+        async {
+            client
+                .description()
+                .await
+                .with_context(|| format!("{attempt:?} receiver candidates"))
+        },
+        async {
+            host.description()
+                .await
+                .with_context(|| format!("{attempt:?} host candidates"))
+        },
+    )?;
+    let (cc, hc) = tokio::try_join!(client.establish(&hd, true), host.establish(&cd, false))?;
+    client.require_receiver_route(attempt)?;
+    ensure!(
+        client.selected_route() == Some("TURN"),
+        "fixture did not select a relay"
+    );
+    ensure!(
+        host.agent
+            .get_selected_candidate_pair()
+            .unwrap()
+            .local
+            .candidate_type()
+            != CandidateType::Relay,
+        "host unexpectedly allocated TURN"
+    );
+    let payload = b"\x00\x00\x00\x01\x65evoparseq-turn-fixture";
+    hc.write(payload, Some(Duration::from_secs(2))).await?;
+    let mut received = [0; 128];
+    let n = cc.read(&mut received, Some(Duration::from_secs(2))).await?;
+    ensure!(
+        &received[..n] == payload,
+        "TURN altered authenticated video fixture bytes"
+    );
+    assert!(client.require_receiver_route(Attempt::Direct).is_err());
+    assert!(host.require_receiver_route(attempt).is_err());
+    cc.close().await?;
+    hc.close().await?;
+    client.close().await;
+    host.close().await;
     tcp_worker.abort();
     tls_worker.abort();
     server.close().await?;
+
+    Ok(())
+}
+async fn exercise(directory: &Path) -> Result<()> {
+    // Each carrier owns its server. On Windows, late ICMP port-unreachable
+    // responses from a closed prior bridge can terminate that UDP server.
+    for attempt in [Attempt::TurnUdp, Attempt::TurnTcp, Attempt::TurnTls] {
+        exercise_carrier(directory, attempt).await?;
+    }
     println!("authenticated_fixture_carriers=3");
     Ok(())
 }
