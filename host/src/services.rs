@@ -47,6 +47,7 @@ pub struct Host {
     last: Option<u32>,
     next_stats: u64,
     last_cursor: Option<u8>,
+    cursor: crate::cursor::Poll,
     #[cfg(feature = "devices")]
     input: Option<crate::devices::InputWorker>,
     audio: Option<sound::Task>,
@@ -87,7 +88,7 @@ impl Host {
         r: &Repair,
     ) -> Option<(u32, Stats)> {
         let seq = self.last?;
-        let cursor = crate::cursor::sample();
+        let cursor = self.cursor.read(now, crate::cursor::sample);
         if now < self.next_stats && cursor == self.last_cursor {
             return None;
         }
