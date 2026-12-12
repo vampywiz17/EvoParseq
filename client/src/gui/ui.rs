@@ -33,6 +33,13 @@ const KEY: i32 = 121;
 const SAVE: usize = 122;
 const BACK: usize = 123;
 const TAB: usize = 130;
+const ROUTE: usize = 150;
+const CF_ENABLED: usize = 151;
+const CF_KEY: usize = 152;
+const CF_TOKEN: usize = 153;
+const CF_TTL: usize = 154;
+const CF_CACHE: usize = 155;
+const CF_FORGET: usize = 156;
 pub(super) const DISCONNECT: usize = 100;
 const COMPLETE: u32 = WM_APP + 2;
 pub(super) const VIDEO_READY: u32 = WM_APP + 3;
@@ -86,6 +93,7 @@ struct Form {
     active: Option<Active>,
     quit_after: bool,
     connection: crate::model::Connection,
+    turn: crate::network::Service,
 }
 pub fn show_error(message: &str) {
     unsafe {
@@ -164,6 +172,7 @@ fn run_in(options: crate::model::Options, directory: PathBuf) -> Result<()> {
             active: None,
             quit_after: false,
             connection: Default::default(),
+            turn: Default::default(),
         });
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(form) as isize);
         build(hwnd);
@@ -319,9 +328,14 @@ unsafe fn refresh(hwnd: HWND) {
         );
     }
     let idle = f.active.is_none();
-    for id in [ADD, REMOVE, CONNECT, LIST] {
+    for id in [ADD, REMOVE, CONNECT, LIST, SETTINGS] {
         EnableWindow(GetDlgItem(hwnd, id as i32), i32::from(idle));
     }
+    EnableMenuItem(
+        GetMenu(hwnd),
+        200,
+        MF_BYCOMMAND | if idle { MF_ENABLED } else { MF_GRAYED },
+    );
 }
 unsafe fn connect(hwnd: HWND) -> Result<()> {
     let f = &mut *form(hwnd);
@@ -340,9 +354,12 @@ unsafe fn connect(hwnd: HWND) -> Result<()> {
         peer: host.public_key.clone(),
         relays: None,
         video: f.book.video,
-        route: "automatic".into(),
+        route: f.book.network.route.mode().into(),
     };
     settings.validate()?;
+    f.book.network.validate()?;
+    let network = f.book.network.clone();
+    let turn = f.turn.clone();
     let window = Window::create_native()?;
     window.set_status_target(hwnd);
     let video = window.clone();
@@ -353,7 +370,7 @@ unsafe fn connect(hwnd: HWND) -> Result<()> {
         .name("evoparseq-session".into())
         .spawn(move || {
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                crate::session::run(settings, video.clone())
+                crate::session::run(settings, network, turn, video.clone())
             }))
             .unwrap_or_else(|_| Err(anyhow::anyhow!("EvoParseq session worker failed")));
             *completion.lock().unwrap_or_else(|e| e.into_inner()) = Some(outcome);
@@ -403,7 +420,18 @@ unsafe fn command(hwnd: HWND, id: usize) -> Result<()> {
         COPY => clipboard(hwnd, &(*form(hwnd)).public)?,
         CONNECT => connect(hwnd)?,
         SETTINGS | 200 => {
-            Dialog::settings(hwnd);
+            let f = &mut *form(hwnd);
+            if f.active.is_none() {
+                if let Some(network) = Dialog::settings(hwnd, &f.book.network) {
+                    let mut next = f.book.clone();
+                    next.network = network;
+                    next.save(&f.path)?;
+                    if next.network.invalidates_cache(&f.book.network) {
+                        f.turn.clear();
+                    }
+                    f.book = next;
+                }
+            }
         }
         201 => {
             Dialog::stats(hwnd);
@@ -555,9 +583,20 @@ pub(super) struct Dialog {
     host: Option<Host>,
     done: bool,
     scroll: i32,
+    network: crate::network::Settings,
+    draft: crate::network::Draft,
+    saved_network: Option<crate::network::Settings>,
 }
 impl Dialog {
     unsafe fn open(parent: HWND, page: Page, title: &str) -> Self {
+        Self::open_with_network(parent, page, title, Default::default())
+    }
+    unsafe fn open_with_network(
+        parent: HWND,
+        page: Page,
+        title: &str,
+        network: crate::network::Settings,
+    ) -> Self {
         let palette = if matches!(page, Page::Settings(_)) {
             Palette::sized(
                 crate::app_style::settings::BODY,
@@ -575,6 +614,9 @@ impl Dialog {
             host: None,
             done: false,
             scroll: 0,
+            draft: crate::network::Draft::new(&network),
+            network,
+            saved_network: None,
         };
         let class = wide("EvoParseq.Dialog");
         register(&class, Some(dialog_proc));
@@ -659,8 +701,17 @@ impl Dialog {
     pub(super) unsafe fn add(parent: HWND) -> Result<Option<Host>> {
         Ok(Self::open(parent, Page::Add, copy::ADD_TITLE).host)
     }
-    pub(super) unsafe fn settings(parent: HWND) {
-        Self::open(parent, Page::Settings(0), copy::SETTINGS_TITLE);
+    pub(super) unsafe fn settings(
+        parent: HWND,
+        network: &crate::network::Settings,
+    ) -> Option<crate::network::Settings> {
+        Self::open_with_network(
+            parent,
+            Page::Settings(0),
+            copy::SETTINGS_TITLE,
+            network.clone(),
+        )
+        .saved_network
     }
     pub(super) unsafe fn stats(parent: HWND) {
         Self::open(parent, Page::Stats, copy::STATS_TITLE);
@@ -753,24 +804,28 @@ impl Dialog {
                         i != tab,
                     );
                 }
-                for (i, (label, value)) in copy::tab_rows(tab).into_iter().enumerate() {
-                    let y = 242 + i as i32 * 72;
-                    self.create(
-                        "STATIC",
-                        label,
-                        0,
-                        0,
-                        crate::app_style::settings::label(y),
-                        true,
-                    );
-                    self.create(
-                        "EDIT",
-                        value,
-                        0,
-                        WS_BORDER | ES_READONLY as u32,
-                        crate::app_style::settings::field(y, 32),
-                        false,
-                    );
+                if tab == 0 {
+                    self.build_network();
+                } else {
+                    for (i, (label, value)) in copy::tab_rows(tab).into_iter().enumerate() {
+                        let y = 242 + i as i32 * 72;
+                        self.create(
+                            "STATIC",
+                            label,
+                            0,
+                            0,
+                            crate::app_style::settings::label(y),
+                            true,
+                        );
+                        self.create(
+                            "EDIT",
+                            value,
+                            0,
+                            WS_BORDER | ES_READONLY as u32,
+                            crate::app_style::settings::field(y, 32),
+                            false,
+                        );
+                    }
                 }
                 self.create(
                     "BUTTON",
@@ -784,9 +839,9 @@ impl Dialog {
                     "BUTTON",
                     "Save",
                     SAVE,
-                    BS_OWNERDRAW as u32,
+                    BS_OWNERDRAW as u32 | WS_TABSTOP,
                     crate::app_style::settings::SAVE,
-                    false,
+                    tab == 0,
                 );
             }
             Page::Stats => {
@@ -821,15 +876,162 @@ impl Dialog {
                         DISCONNECT + i,
                         BS_OWNERDRAW as u32 | WS_TABSTOP,
                         *rect,
-                        matches!(i, 0 | 2 | 3),
+                        matches!(i, 2 | 3),
                     );
                 }
             }
         }
     }
+    unsafe fn build_network(&mut self) {
+        use crate::app_style::settings as s;
+        use crate::network as n;
+        self.create(
+            "STATIC",
+            n::PROTOCOL_LABEL,
+            0,
+            0,
+            s::label(n::ROW_Y[0]),
+            true,
+        );
+        self.create(
+            "EDIT",
+            n::PROTOCOL_NAME,
+            0,
+            WS_BORDER | ES_READONLY as u32,
+            s::field(n::ROW_Y[0], 32),
+            false,
+        );
+        self.create(
+            "STATIC",
+            crate::app_style::forms::CONNECTION_ROUTE.label,
+            0,
+            0,
+            s::label(n::ROW_Y[1]),
+            true,
+        );
+        let route = self.create(
+            "COMBOBOX",
+            "",
+            ROUTE,
+            CBS_DROPDOWNLIST as u32 | WS_VSCROLL | WS_TABSTOP,
+            s::field(n::ROW_Y[1], 200),
+            true,
+        );
+        for label in n::Route::LABELS {
+            SendMessageW(route, CB_ADDSTRING, 0, wide(label).as_ptr() as isize);
+        }
+        SendMessageW(route, CB_SETCURSEL, self.draft.route.index(), 0);
+        for (id, label, y, checked) in [
+            (CF_ENABLED, n::ENABLE_LABEL, n::ROW_Y[2], self.draft.enabled),
+            (CF_CACHE, n::CACHE_LABEL, n::ROW_Y[6], self.draft.cache),
+            (CF_FORGET, n::FORGET_LABEL, n::ROW_Y[7], self.draft.forget),
+        ] {
+            let control = self.create(
+                "BUTTON",
+                label,
+                id,
+                BS_AUTOCHECKBOX as u32 | WS_TABSTOP,
+                [0, y, 820, 32],
+                true,
+            );
+            SendMessageW(control, BM_SETCHECK, usize::from(checked), 0);
+        }
+        for (id, label, y, value, limit, password) in [
+            (
+                CF_KEY,
+                n::KEY_LABEL,
+                n::ROW_Y[3],
+                self.draft.key_id.clone(),
+                256,
+                false,
+            ),
+            (
+                CF_TOKEN,
+                n::TOKEN_LABEL,
+                n::ROW_Y[4],
+                String::new(),
+                4096,
+                true,
+            ),
+            (
+                CF_TTL,
+                n::TTL_LABEL,
+                n::ROW_Y[5],
+                self.draft.ttl.clone(),
+                10,
+                false,
+            ),
+        ] {
+            self.create("STATIC", label, 0, 0, s::label(y), true);
+            let field = self.create(
+                "EDIT",
+                &value,
+                id,
+                WS_BORDER
+                    | WS_TABSTOP
+                    | ES_AUTOHSCROLL as u32
+                    | if password { ES_PASSWORD as u32 } else { 0 },
+                s::field(y, 32),
+                true,
+            );
+            SendMessageW(field, EM_SETLIMITTEXT, limit, 0);
+            if password {
+                SetWindowTextW(field, wide(&self.draft.token).as_ptr());
+            }
+        }
+        self.create(
+            "STATIC",
+            n::TOKEN_HELP,
+            0,
+            0,
+            s::help(n::ROW_Y[4], 64),
+            true,
+        );
+        self.create("STATIC", "", STATUS as usize, 0, n::STATUS_RECT, true);
+        self.enable_network();
+    }
+    unsafe fn enable_network(&self) {
+        for id in [CF_KEY, CF_TOKEN, CF_TTL, CF_CACHE, CF_FORGET] {
+            EnableWindow(
+                GetDlgItem(self.hwnd, id as i32),
+                i32::from(self.draft.enabled),
+            );
+        }
+    }
+    unsafe fn capture_network(&mut self) -> Result<()> {
+        self.draft.route = crate::network::Route::from_index(SendMessageW(
+            GetDlgItem(self.hwnd, ROUTE as i32),
+            CB_GETCURSEL,
+            0,
+            0,
+        ) as usize)?;
+        self.draft.enabled =
+            SendMessageW(GetDlgItem(self.hwnd, CF_ENABLED as i32), BM_GETCHECK, 0, 0)
+                == BST_CHECKED as isize;
+        self.draft.key_id = controls::text(GetDlgItem(self.hwnd, CF_KEY as i32), 256);
+        self.draft.token =
+            zeroize::Zeroizing::new(controls::text(GetDlgItem(self.hwnd, CF_TOKEN as i32), 4096));
+        self.draft.ttl = controls::text(GetDlgItem(self.hwnd, CF_TTL as i32), 10);
+        self.draft.cache = SendMessageW(GetDlgItem(self.hwnd, CF_CACHE as i32), BM_GETCHECK, 0, 0)
+            == BST_CHECKED as isize;
+        self.draft.forget =
+            SendMessageW(GetDlgItem(self.hwnd, CF_FORGET as i32), BM_GETCHECK, 0, 0)
+                == BST_CHECKED as isize;
+        Ok(())
+    }
+    unsafe fn save_network(&mut self) -> Result<()> {
+        self.capture_network()?;
+        let draft = std::mem::replace(&mut self.draft, crate::network::Draft::new(&self.network));
+        let next = self.network.updated(draft, |raw| {
+            Ok(evoparseq_host::identity::protect_secret(raw)?.to_vec())
+        })?;
+        self.saved_network = Some(next);
+        Ok(())
+    }
     unsafe fn scroll_to(&mut self, hwnd: HWND, requested: i32) {
         let content = match self.page {
             Page::Session => 1000,
+            Page::Settings(0) => crate::network::CONTENT_HEIGHT,
             Page::Settings(_) => 720,
             _ => 460,
         };
@@ -911,6 +1113,41 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     return 0;
                 }
                 match &(*pointer).page {
+                    Page::Settings(0) if id == SAVE || id == IDOK as usize => {
+                        match (*pointer).save_network() {
+                            Ok(()) => {
+                                DestroyWindow(hwnd);
+                            }
+                            Err(error) => {
+                                SetWindowTextW(
+                                    GetDlgItem(hwnd, STATUS),
+                                    wide(&error.to_string()).as_ptr(),
+                                );
+                            }
+                        };
+                    }
+                    Page::Settings(0)
+                        if id == CF_ENABLED
+                            || (id == ROUTE && (wp >> 16) == CBN_SELCHANGE as usize) =>
+                    {
+                        if let Err(error) = (*pointer).capture_network() {
+                            SetWindowTextW(
+                                GetDlgItem(hwnd, STATUS),
+                                wide(&error.to_string()).as_ptr(),
+                            );
+                        }
+                        if id == ROUTE && (*pointer).draft.route != crate::network::Route::Automatic
+                        {
+                            (*pointer).draft.enabled = true;
+                            SendMessageW(
+                                GetDlgItem(hwnd, CF_ENABLED as i32),
+                                BM_SETCHECK,
+                                BST_CHECKED as usize,
+                                0,
+                            );
+                        }
+                        (*pointer).enable_network();
+                    }
                     Page::Add if id == SAVE || id == IDOK as usize => {
                         match Host::new(
                             &controls::text(GetDlgItem(hwnd, NAME), 64),
@@ -929,10 +1166,19 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                         }
                     }
                     Page::Settings(_) if (TAB..TAB + 4).contains(&id) => {
+                        if matches!((*pointer).page, Page::Settings(0)) {
+                            if let Err(error) = (*pointer).capture_network() {
+                                SetWindowTextW(
+                                    GetDlgItem(hwnd, STATUS),
+                                    wide(&error.to_string()).as_ptr(),
+                                );
+                                return 0;
+                            }
+                        }
                         (*pointer).page = Page::Settings(id - TAB);
                         (*pointer).build(hwnd);
                     }
-                    Page::Session if id == DISCONNECT => Dialog::settings(hwnd),
+                    Page::Session if id == DISCONNECT => {}
                     Page::Session if id == DISCONNECT + 2 => {
                         (*pointer).result = Some(DISCONNECT);
                         DestroyWindow(hwnd);
@@ -1033,6 +1279,71 @@ mod tests {
         }
     }
     #[test]
+    fn network_settings_save_masked_dpapi_credentials_and_preserve_drafts_across_tabs() {
+        unsafe {
+            hook(|hwnd| {
+                SendMessageW(GetDlgItem(hwnd, ROUTE as i32), CB_SETCURSEL, 3, 0);
+                SendMessageW(
+                    hwnd,
+                    WM_COMMAND,
+                    ROUTE | ((CBN_SELCHANGE as usize) << 16),
+                    0,
+                );
+                assert_ne!(IsWindowEnabled(GetDlgItem(hwnd, CF_TOKEN as i32)), 0);
+                assert_ne!(
+                    GetWindowLongW(GetDlgItem(hwnd, CF_TOKEN as i32), GWL_STYLE) & ES_PASSWORD,
+                    0
+                );
+                SetWindowTextW(
+                    GetDlgItem(hwnd, CF_KEY as i32),
+                    wide("fixture-key").as_ptr(),
+                );
+                SetWindowTextW(
+                    GetDlgItem(hwnd, CF_TOKEN as i32),
+                    wide("isolated-fixture-token").as_ptr(),
+                );
+                SetWindowTextW(GetDlgItem(hwnd, CF_TTL as i32), wide("60").as_ptr());
+                SendMessageW(hwnd, WM_COMMAND, SAVE, 0);
+                assert_ne!(IsWindow(hwnd), 0);
+                assert!(!controls::text(GetDlgItem(hwnd, STATUS), 256).is_empty());
+                SetWindowTextW(GetDlgItem(hwnd, CF_TTL as i32), wide("3600").as_ptr());
+                SendMessageW(hwnd, WM_COMMAND, TAB + 1, 0);
+                SendMessageW(hwnd, WM_COMMAND, TAB, 0);
+                assert_eq!(
+                    SendMessageW(GetDlgItem(hwnd, ROUTE as i32), CB_GETCURSEL, 0, 0),
+                    3
+                );
+                assert_eq!(
+                    controls::text(GetDlgItem(hwnd, CF_TOKEN as i32), 4096),
+                    "isolated-fixture-token"
+                );
+                PostMessageW(hwnd, WM_COMMAND, SAVE, 0);
+            });
+            let saved = Dialog::settings(null_mut(), &Default::default()).unwrap();
+            assert!(saved.enabled);
+            assert!(saved.route == crate::network::Route::TurnTls);
+            assert_eq!(saved.turn_key_id, "fixture-key");
+            assert_eq!(
+                &*evoparseq_host::identity::unprotect_secret(&saved.protected_api_token).unwrap(),
+                b"isolated-fixture-token"
+            );
+            assert!(!serde_json::to_string(&saved)
+                .unwrap()
+                .contains("isolated-fixture-token"));
+            hook(|hwnd| {
+                assert!(controls::text(GetDlgItem(hwnd, CF_TOKEN as i32), 4096).is_empty());
+                PostMessageW(hwnd, WM_COMMAND, SAVE, 0);
+            });
+            let preserved = Dialog::settings(null_mut(), &saved).unwrap();
+            assert!(preserved == saved);
+            hook(|hwnd| {
+                PostMessageW(hwnd, WM_CLOSE, 0, 0);
+            });
+            assert!(Dialog::settings(null_mut(), &saved).is_none());
+            pump();
+        }
+    }
+    #[test]
     fn native_settings_session_and_stats_keep_unwired_controls_disabled() {
         unsafe {
             hook(|hwnd| {
@@ -1040,14 +1351,17 @@ mod tests {
                     SendMessageW(hwnd, WM_COMMAND, TAB + tab, 0);
                     let state = &*(GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Dialog);
                     assert!(matches!(state.page,Page::Settings(t) if t==tab));
-                    assert_eq!(IsWindowEnabled(GetDlgItem(hwnd, SAVE as i32)), 0);
+                    assert_eq!(
+                        IsWindowEnabled(GetDlgItem(hwnd, SAVE as i32)),
+                        i32::from(tab == 0)
+                    );
                 }
                 SendMessageW(hwnd, WM_VSCROLL, SB_BOTTOM as usize, 0);
                 SendMessageW(hwnd, WM_VSCROLL, SB_TOP as usize, 0);
                 SendMessageW(hwnd, WM_MOUSEWHEEL, 120usize << 16, 0);
                 PostMessageW(hwnd, WM_COMMAND, BACK, 0);
             });
-            Dialog::settings(null_mut());
+            Dialog::settings(null_mut(), &Default::default());
             hook(|hwnd| {
                 let state = &*(GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Dialog);
                 assert!(state
@@ -1107,6 +1421,7 @@ mod tests {
                 active: None,
                 quit_after: false,
                 connection: Default::default(),
+                turn: Default::default(),
             });
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(state) as isize);
             build(hwnd);

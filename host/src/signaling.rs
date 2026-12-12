@@ -77,7 +77,6 @@ pub enum Body {
     },
     Offer {
         description: Description,
-        turn: Option<crate::transport::Turn>,
     },
     Answer {
         description: Description,
@@ -105,7 +104,7 @@ impl Signal {
     pub fn new(session: String, body: Body) -> Result<Self> {
         Ok(Self {
             protocol: "evoparseq".into(),
-            version: 3,
+            version: 4,
             session,
             expires: unix_seconds()?.saturating_add(60),
             body,
@@ -113,7 +112,7 @@ impl Signal {
     }
     pub fn validate(&self, now: u64) -> Result<()> {
         ensure!(
-            self.protocol == "evoparseq" && self.version == 3,
+            self.protocol == "evoparseq" && self.version == 4,
             "foreign signaling protocol"
         );
         ensure!(
@@ -134,11 +133,8 @@ impl Signal {
                 ensure!(*route <= 3, "unknown route");
                 video.validate()?;
             }
-            Body::Offer { description, turn } => {
+            Body::Offer { description } => {
                 description.validate()?;
-                if let Some(turn) = turn {
-                    turn.validate(now)?;
-                }
             }
             Body::Answer { description } => description.validate()?,
             Body::Reject | Body::Unavailable => {}
@@ -623,7 +619,7 @@ mod tests {
                 ..s.clone()
             },
             Signal {
-                version: 4,
+                version: 5,
                 ..s.clone()
             },
             Signal {

@@ -13,7 +13,7 @@ use crate::{
     recovery::{Ack, AckCadence, Pacer},
     route::{Attempt, Failure, Plan},
     signaling::{session_id, Body, Inbox, Signal},
-    transport::{Endpoint, Turn, Unreachable},
+    transport::{Endpoint, EnvironmentTurn, TurnProvider, Unreachable},
 };
 use anyhow::{anyhow, bail, ensure, Result};
 use dtls::conn::DTLSConn;
@@ -99,10 +99,18 @@ pub async fn receive_into(
     sink: &mut impl VideoSink,
     stop: impl std::future::Future<Output = Result<()>>,
 ) -> Result<()> {
+    receive_into_with_turn(settings, sink, stop, &mut EnvironmentTurn).await
+}
+pub async fn receive_into_with_turn(
+    settings: &Settings,
+    sink: &mut impl VideoSink,
+    stop: impl std::future::Future<Output = Result<()>>,
+    provider: &mut impl TurnProvider,
+) -> Result<()> {
     tokio::pin!(stop);
     let mut mailbox =
         tokio::select! {biased;result=&mut stop=>return result,result=mailbox(settings)=>result?};
-    let mut plan = Plan::new(settings.mode()?, true)?;
+    let mut plan = Plan::new(settings.mode()?, provider.available())?;
     while let Some(attempt) = plan.current() {
         let id = session_id()?;
         log::info!(target:crate::diagnostics::TARGET,"connect_request=started trace={}",crate::diagnostics::trace(&id));
@@ -115,14 +123,13 @@ pub async fn receive_into(
             plan.failed(Failure::Unreachable);
             continue;
         }
-        let Body::Offer { description, turn } = offer.body else {
+        let Body::Offer { description } = offer.body else {
             bail!("host rejected the connection attempt");
         };
-        let endpoint = step(
-            "ice_agent_create",
-            Endpoint::new(attempt, turn.as_ref(), false),
-        )
-        .await?;
+        let endpoint = tokio::select! { result=&mut stop=>return result, result=async {
+            let turn=if attempt==Attempt::Direct {None} else {Some(step("turn_credentials",provider.credentials(attempt)).await?)};
+            step("ice_agent_create",Endpoint::new(attempt,turn.as_ref(),false)).await
+        }=>result?};
         let mut active = None;
         let result = tokio::select! {result=&mut stop=>result,result=async {
             let mut gathering=endpoint.start_gathering()?;
@@ -135,10 +142,11 @@ pub async fn receive_into(
                 remote:crate::candidate_exchange::Remote::new(description.candidates.clone())?,session:&id};
             let control=driver.run();tokio::pin!(control);
             active=Some(tokio::select!{result=endpoint.establish_prepared(&description,true)=>result?,_=&mut control=>bail!("candidate driver stopped")});
+            endpoint.require_receiver_route(attempt)?;
             let datagram=crate::negotiation::Hello::implemented().negotiate(&crate::negotiation::Hello::decode(&description.hello)?,crate::negotiation::H264)?.max_datagram;
             plan.selected(attempt)?;
             println!("Authenticated EvoParseq H.264; route={}",endpoint.selected_route().unwrap_or("Unknown"));
-            log::info!(target:crate::diagnostics::TARGET,"authenticated_route={}",endpoint.selected_route().unwrap_or("Unknown"));
+            log::info!(target:crate::diagnostics::TARGET,"authenticated_route={} carrier={attempt:?}",endpoint.selected_route().unwrap_or("Unknown"));
             tokio::select! { result=step("video_receive",receive_frames(active.as_ref().unwrap(),sink,datagram))=>result,_=&mut control=>bail!("candidate driver stopped") }
         }=>result};
         if let Some(connection) = active {
@@ -182,7 +190,6 @@ pub(crate) async fn await_request(mailbox: &mut Inbox) -> Result<Signal> {
 }
 pub async fn serve(settings: &Settings) -> Result<()> {
     let mut mailbox = mailbox(settings).await?;
-    let mode = settings.mode()?;
     loop {
         let request = tokio::select! {result=await_request(&mut mailbox)=>result?,_=tokio::signal::ctrl_c()=>return Ok(())};
         let Body::Connect {
@@ -204,26 +211,9 @@ pub async fn serve(settings: &Settings) -> Result<()> {
                 .await?;
             continue;
         }
-        if !Plan::new(mode, true)?.allows(attempt) {
-            mailbox
-                .send(&Signal::new(request.session, Body::Reject)?)
-                .await?;
-            continue;
-        }
-        let turn = if attempt == Attempt::Direct {
-            None
-        } else {
-            match Turn::from_environment() {
-                Ok(turn) => Some(turn),
-                Err(_) => {
-                    mailbox
-                        .send(&Signal::new(request.session, Body::Reject)?)
-                        .await?;
-                    continue;
-                }
-            }
-        };
-        let endpoint = Endpoint::new(attempt, turn.as_ref(), false).await?;
+        // The receiver alone allocates TURN. This full ICE endpoint reaches the
+        // peer's advertised relay using ordinary UDP and needs no TURN secret.
+        let endpoint = Endpoint::new(Attempt::Direct, None, false).await?;
         let result=async {
             let mut gathering=endpoint.start_gathering()?;
             let description=match step("ice_initial_candidates",gathering.initial(&endpoint)).await {
@@ -235,7 +225,7 @@ pub async fn serve(settings: &Settings) -> Result<()> {
                 Err(error)=>return Err(error),
             };
             let local_candidates=description.candidates.clone();
-            step("nostr_offer_publish",mailbox.send(&Signal::new(request.session.clone(),Body::Offer {description,turn})?)).await?;
+            step("nostr_offer_publish",mailbox.send(&Signal::new(request.session.clone(),Body::Offer {description})?)).await?;
             let (description,pending)=step("nostr_answer_wait",candidates::answer(&mut mailbox,&request.session)).await?;
             endpoint.prepare_remote(&description)?;
             let mut remote=crate::candidate_exchange::Remote::new(description.candidates.clone())?;
@@ -245,7 +235,7 @@ pub async fn serve(settings: &Settings) -> Result<()> {
             let control=driver.run();tokio::pin!(control);
             let connection=tokio::select!{result=endpoint.establish_prepared(&description,false)=>result?,_=&mut control=>bail!("candidate driver stopped")};
             let datagram=crate::negotiation::Hello::implemented().negotiate(&crate::negotiation::Hello::decode(&description.hello)?,crate::negotiation::H264)?.max_datagram;
-            println!("Authenticated EvoParseq H.264; route={}; carrier={attempt:?}",endpoint.selected_route().unwrap_or("Unknown"));
+            println!("Authenticated EvoParseq H.264; route={}; requested_client_carrier={attempt:?}",crate::route::host_route_evidence(endpoint.selected_route(),attempt));
             let result=tokio::select! {result=send_video(&connection,video,datagram)=>result,_=&mut control=>bail!("candidate driver stopped"),result=tokio::signal::ctrl_c()=>result.map_err(Into::into)};
             let _=connection.close().await;result
         }.await;

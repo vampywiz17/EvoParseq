@@ -30,8 +30,15 @@ where
         (self.request)()
     }
 }
-pub fn run(settings: Settings, window: Arc<Window>) -> Result<()> {
+pub fn run(
+    settings: Settings,
+    network: crate::network::Settings,
+    service: crate::network::Service,
+    window: Arc<Window>,
+) -> Result<()> {
     settings.validate()?;
+    network.validate()?;
+    let mut provider = service.provider(network);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
@@ -51,7 +58,7 @@ pub fn run(settings: Settings, window: Arc<Window>) -> Result<()> {
                 if !reported && window.ready(){reported=true;log::info!(target:evoparseq_host::diagnostics::TARGET,"first_presentation_elapsed_ms={}",start.elapsed().as_millis());}
             }
         };
-        session::receive_into(&settings,&mut video,stop).await
+        session::receive_into_with_turn(&settings,&mut video,stop,&mut provider).await
     });
     pipeline.stop();
     // Keep the HWND alive until the existing graphics worker has dropped its
@@ -108,7 +115,13 @@ mod tests {
             video: Default::default(),
             route: "automatic".into(),
         };
-        run(settings, window.clone()).unwrap();
+        run(
+            settings,
+            Default::default(),
+            Default::default(),
+            window.clone(),
+        )
+        .unwrap();
         assert!(window.handle().is_null());
     }
 }

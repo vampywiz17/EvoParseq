@@ -122,7 +122,7 @@ or NIP-40 deletion is not trusted as an authorization control. Nostr does not
 offer signaling forward secrecy or conceal a client's IP from its relays.
 
 Automatic initial routing attempts direct ICE, then Cloudflare TURN over UDP,
-TCP and TLS. Each retry has fresh credentials/certificate/session ID. Only ICE
+TCP and TLS. Each retry has a fresh certificate/session ID; valid client credentials may be cached. Only ICE
 reachability failures permit a retry; authentication/protocol failures and an
 established-session failure do not silently select another route. Route output
 comes from the selected ICE pair, only after authenticated DTLS succeeds.
@@ -284,7 +284,7 @@ media buffers/threads. A bounded public cache beside the identity file
 (`identity.dpapi.evoparseq-relays.json`) retains candidate URLs and the signed
 peer list; it contains no secret keys or ICE/TURN credentials.
 
-Signaling v3 binds `Connect` to a random host instance ID generated on each
+Signaling v4 binds `Connect` to a random host instance ID generated on each
 mailbox/serve start. An application-specific `evoparseq-instance` tag in the
 signed NIP-65 list provides it on the automatic path, without an extra handshake
 round trip. This is EvoParseq metadata, not a standardized NIP-65 authentication
@@ -306,7 +306,7 @@ host/client setup logs be correlated without exposing the actual session ID.
 `relay_socket_open` separates DNS, TCP and TLS/WebSocket setup times without
 printing peer keys, relay URLs, credentials or message contents.
 
-The inbox list is public. ICE/TURN credentials and session messages remain
+The inbox list is public. ICE credentials and session messages remain
 NIP-44/NIP-59 encrypted; video remains on DTLS, outside Nostr. Relay operators
 can still observe network IPs, recipient tags and traffic timing. References:
 [NIP-65](https://github.com/nostr-protocol/nips/blob/master/65.md),
@@ -323,16 +323,29 @@ carrier without retrying another. The host can wait indefinitely while idle;
 an active signaling transaction has a 30-second response deadline. Unrelated
 relay traffic is processed in bounded batches without terminating the listener.
 
-For TURN tests, provision **short-lived Cloudflare TURN username/password** using
-Cloudflare's documented credential-generation API. Supply them only to the host
-process as `EVOPARSEQ_CF_TURN_USERNAME`, `EVOPARSEQ_CF_TURN_PASSWORD` and the Unix
-expiry `EVOPARSEQ_CF_TURN_EXPIRES`. These are environment inputs, not command-line
-arguments or configuration-file fields. Never use a persistent Cloudflare API
-token as a TURN password. The host sends temporary TURN credentials only inside
-the paired peer's encrypted signaling envelope. No long-term Cloudflare token,
-credential-generation backend or credential renewal is embedded in this stage.
-Do not put real identities, credentials, recordings or profiles into tests/CI.
+TURN is allocated only by the receiver. Configure Cloudflare and select UDP,
+TCP or TLS in the [native client Network settings](../client/README.md).
+The host uses normal full ICE with host/server-reflexive candidates and reaches
+the client's relay; it needs no Cloudflare token or TURN environment variables.
+`serve` ignores the configuration's `route` field; the client selects its mode.
+That field remains available for the isolated command-line receiver diagnostics.
+Only that diagnostic receiver accepts temporary credentials through
+`EVOPARSEQ_CF_TURN_USERNAME`, `EVOPARSEQ_CF_TURN_PASSWORD` and Unix expiry
+`EVOPARSEQ_CF_TURN_EXPIRES`. Never put real credentials/profiles in CI.
+Signaling v4 no longer carries TURN credentials. Matching new builds are required.
 
+## Host direction and optional driver backends
+
+The intended host is a service controlled by the authenticated client's
+EvoParseq data channel, including resolution, FPS and virtual displays. This is
+a design direction; these controls and service lifecycle are not implemented.
+[alluno-vdd](https://github.com/alluno-io/alluno-vdd) and
+[alluno-input](https://github.com/alluno-io/alluno-input) are candidate Windows
+backends. Both root LICENSE files are MIT (Copyright 2026 Alluno): integration,
+modification and redistribution are permitted with the notices retained.
+No Alluno driver or source is bundled or installed by this change. Before actual
+integration, verify bundled dependency licenses, signed-driver distribution and
+documented APIs, plus service/interactive-session boundaries on the target OS.
 ## Validation and release boundary
 
 ### Opt-in connection and hardware-initialization diagnostics
@@ -341,7 +354,7 @@ The experimental client entry point has its own opt-in log switch; the normal
 account UI's logging setting does not enable this separate entry point:
 
 ```powershell
-.\EvoParseq.exe --experimental-host .\client-settings.json --log .\client-connection.jsonl
+.\EvoParseq.exe --log .\client-connection.jsonl
 Get-Content .\client-connection.jsonl -Tail 40
 ```
 

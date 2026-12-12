@@ -17,6 +17,15 @@ pub enum Attempt {
     TurnTcp,
     TurnTls,
 }
+/// A remote peer-reflexive candidate can conceal the receiver's relay type.
+/// Its requested carrier alone is not proof of the active route.
+pub fn host_route_evidence(selected: Option<&'static str>, requested: Attempt) -> &'static str {
+    match (selected, requested) {
+        (Some("TURN"), _) => "TURN",
+        (Some("Direct"), Attempt::Direct) => "Direct",
+        _ => "Unknown",
+    }
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Failure {
     Unreachable,
@@ -83,6 +92,26 @@ impl Plan {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn host_does_not_infer_direct_from_a_requested_relay_or_missing_pair() {
+        for requested in [
+            Attempt::Direct,
+            Attempt::TurnUdp,
+            Attempt::TurnTcp,
+            Attempt::TurnTls,
+        ] {
+            assert_eq!(host_route_evidence(None, requested), "Unknown");
+            assert_eq!(host_route_evidence(Some("TURN"), requested), "TURN");
+            assert_eq!(
+                host_route_evidence(Some("Direct"), requested),
+                if requested == Attempt::Direct {
+                    "Direct"
+                } else {
+                    "Unknown"
+                }
+            );
+        }
+    }
     #[test]
     fn fallback_is_explicit_bounded_and_only_for_initial_reachability() {
         for (mode, attempt) in [

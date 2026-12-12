@@ -23,8 +23,8 @@ from another machine/user. To reuse an identity already created **on this client
 Select a saved host and **Connect**. One automatic connection policy covers LAN,
 VPN and Internet: direct ICE first, Cloudflare TURN fallback when required.
 Public Nostr relays carry authenticated, NIP-59 encrypted signaling, not video.
-Cloudflare short-lived TURN credentials stay configured on the host as described
-in [the host guide](../host/README.md). No manual relay list is required.
+Cloudflare is configured only on the client (see below). The host needs no
+Cloudflare key, credentials or allocation. No manual relay list is required.
 
 F11 toggles fullscreen. Esc exits fullscreen or disconnects. The draggable,
 translucent session icon opens the session panel. Closing the video window
@@ -58,7 +58,7 @@ Startup reuses the Nostr probe/inbox sockets for subscriptions, signed relay-lis
 lookups and primary publication ACKs. At most eight authenticated early messages
 are retained. Full Trickle ICE starts connectivity checks with initial candidates
 and continues gathering during connection/video; a slow STUN response no longer
-forces LAN setup to wait for complete gathering. Signaling v3 and the required
+forces LAN setup to wait for complete gathering. Signaling v4 and the required
 Trickle capability require a matching new host/client build. Older experimental
 builds are intentionally incompatible.
 
@@ -106,3 +106,28 @@ storage decisions, presentation copy, bounds and protocol policy. Win32 adapters
 own widgets and OS clipboard operations; existing documented media APIs own
 decoded surfaces. Protocol-specific legacy source remains outside this client's
 dependency graph for retained regression coverage and reusable platform backends.
+
+## Cloudflare and TURN video tests
+
+Before connecting, open **Settings → Network**. Leave **Automatic (direct
+preferred)** selected for normal use. To enable fallback, enable Cloudflare,
+enter the TURN Key ID and its TURN key secret in **API token**, and save.
+This is the TURN key secret, not an account-wide Cloudflare API token.
+Temporary credential TTL is 120–86400 seconds. The optional credential cache
+is memory-only; the persistent key secret is protected with CurrentUser DPAPI.
+Leaving the token field blank preserves the saved secret; Forget clears it.
+
+For a forced video test choose **TURN test: UDP**, **TURN test: TCP** or
+**TURN test: TLS**, save, then connect to the normal host. Each test permits
+only its selected relay carrier, with no silent direct or carrier fallback.
+The selected authenticated ICE connection must have a local relay candidate.
+UDP uses port 3478, TCP 3478 and TLS 443. Client and host must both be updated
+for signaling v4; restart the current one-session host before each test.
+No separate diagnostic receiver or host-side Cloudflare setup is needed.
+
+Credentials are requested lazily only for a TURN attempt. Direct connection
+never waits for the Cloudflare credential API. The API has a 20-second failure
+bound and can increase TURN startup time. Secrets are not sent through Nostr
+or to the host. Settings are editable before connecting, not during a session.
+Real Cloudflare routes and image presentation still need live user validation;
+isolated regression tests exercise authenticated UDP/TCP/TLS relay traffic.

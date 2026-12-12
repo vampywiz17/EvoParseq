@@ -47,3 +47,19 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
+
+## Native client Cloudflare HTTP dependencies
+
+The native client additionally uses the following MIT-licensed components
+(choosing MIT where dual/triple licensed). The MIT permission and disclaimer
+above apply with these retained copyright notices:
+
+- reqwest 0.12.28: Copyright (c) 2016-2025 Sean McArthur.
+- hyper 1.13.1: Copyright (c) 2014-2026 Sean McArthur.
+- hyper-util 0.1.22: Copyright (c) 2023-2025 Sean McArthur.
+- hyper-rustls 0.27.10: Copyright (c) 2016 Joseph Birr-Pixton <jpixton@gmail.com>.
+- http-body 1.1.0 and http-body-util 0.1.5: Copyright (c) 2019-2026 Sean McArthur & Hyper Contributors.
+- tower 0.5.3: Copyright (c) 2019 Tower Contributors.
+- tower-http 0.6.11: Copyright (c) 2019-2021 Tower Contributors.
+- tracing 0.1.44: Copyright (c) 2019 Tokio Contributors.
+- base64 0.23.1: Copyright (c) 2025 Alice Maz, Marshall Pierce.

@@ -763,7 +763,7 @@ async fn authenticated_trickle_drivers_exchange_end_of_candidates_and_preserve_d
     let mut bg = b.start_gathering().unwrap();
     let ad = ag.initial(&a).await.unwrap();
     let bd = bg.initial(&b).await.unwrap();
-    bm.send(&Signal::new(id.clone(),Body::Offer{description:bd.clone(),turn:None}).unwrap()).await.unwrap();
+    bm.send(&Signal::new(id.clone(),Body::Offer{description:bd.clone()}).unwrap()).await.unwrap();
     assert!(matches!(am.offer(&id,0,crate::config::Video::default()).await.unwrap().body,Body::Offer{..}));
     // Exercise candidate snapshots arriving before the Answer on real encrypted
     // NIP-59 messages, then the production driver and real ICE/DTLS below.

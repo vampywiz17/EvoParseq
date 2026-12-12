@@ -5,6 +5,8 @@ pub mod app_style;
 #[cfg(windows)]
 #[path = "../../src-native/src/branding.rs"]
 pub mod branding;
+#[path = "../../src-native/src/cloudflare_api.rs"]
+mod cloudflare_api;
 #[path = "../../src-native/src/codec_initialization.rs"]
 pub mod codec_initialization;
 #[path = "../../src-native/src/presentation_settings.rs"]
@@ -22,6 +24,7 @@ pub mod gui;
 #[path = "../../src-native/src/media_scheduling.rs"]
 pub mod media_scheduling;
 pub mod model;
+pub mod network;
 #[cfg(windows)]
 #[path = "../../src-native/src/nvidia_vsr.rs"]
 pub mod nvidia_vsr;

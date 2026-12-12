@@ -14,7 +14,11 @@ pub struct Settings {
     pub relays: Option<Vec<String>>,
     #[serde(default)]
     pub video: Video,
+    #[serde(default = "default_route")]
     pub route: String,
+}
+fn default_route() -> String {
+    "automatic".into()
 }
 impl Settings {
     pub fn read(path: &Path) -> Result<Self> {
@@ -124,6 +128,11 @@ mod tests {
         use nostr::prelude::*;
         let public = Keys::generate().public_key().to_hex();
         let mut data = serde_json::json!({"identity":"synthetic.dpapi","peer":public,"relays":["wss://one.example","wss://two.example"],"route":"automatic"});
+        let mut no_route = data.clone();
+        no_route.as_object_mut().unwrap().remove("route");
+        let defaulted: Settings = serde_json::from_value(no_route).unwrap();
+        assert_eq!(defaulted.route, "automatic");
+        defaulted.validate().unwrap();
         for route in [
             "automatic",
             "direct",

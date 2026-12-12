@@ -81,6 +81,8 @@ pub struct Book {
     pub version: u8,
     pub hosts: Vec<Host>,
     pub video: evoparseq_host::config::Video,
+    #[serde(default)]
+    pub network: crate::network::Settings,
 }
 impl Default for Book {
     fn default() -> Self {
@@ -88,6 +90,7 @@ impl Default for Book {
             version: 1,
             hosts: Vec::new(),
             video: Default::default(),
+            network: Default::default(),
         }
     }
 }
@@ -98,6 +101,7 @@ impl Book {
             "Unsupported or oversized host list"
         );
         self.video.validate()?;
+        self.network.validate()?;
         let mut keys = std::collections::BTreeSet::new();
         for host in &self.hosts {
             ensure!(

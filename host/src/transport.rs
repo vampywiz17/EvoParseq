@@ -19,6 +19,9 @@ use webrtc_ice::{
     url::Url,
 };
 use zeroize::ZeroizeOnDrop;
+#[cfg(test)]
+#[path = "turn_tests.rs"]
+mod turn_tests;
 
 #[derive(Clone, Serialize, Deserialize, ZeroizeOnDrop)]
 #[serde(deny_unknown_fields)]
@@ -50,6 +53,26 @@ impl Turn {
         };
         credentials.validate(crate::signaling::unix_seconds()?)?;
         Ok(credentials)
+    }
+}
+/// Credentials belong to the allocating receiver, never to the capture host.
+pub trait TurnProvider {
+    fn available(&self) -> bool;
+    fn credentials(&mut self, attempt: Attempt) -> impl std::future::Future<Output = Result<Turn>>;
+}
+pub struct EnvironmentTurn;
+impl TurnProvider for EnvironmentTurn {
+    fn available(&self) -> bool {
+        [
+            "EVOPARSEQ_CF_TURN_USERNAME",
+            "EVOPARSEQ_CF_TURN_PASSWORD",
+            "EVOPARSEQ_CF_TURN_EXPIRES",
+        ]
+        .iter()
+        .all(|key| std::env::var_os(key).is_some())
+    }
+    async fn credentials(&mut self, _: Attempt) -> Result<Turn> {
+        Turn::from_environment()
     }
 }
 pub struct Endpoint {
@@ -94,6 +117,22 @@ impl std::fmt::Display for Unreachable {
 }
 impl std::error::Error for Unreachable {}
 impl Endpoint {
+    pub fn require_receiver_route(&self, attempt: Attempt) -> Result<()> {
+        let pair = self
+            .agent
+            .get_selected_candidate_pair()
+            .ok_or_else(|| anyhow!("ICE route evidence is unavailable"))?;
+        ensure!(
+            if attempt == Attempt::Direct {
+                pair.local.candidate_type() != CandidateType::Relay
+                    && pair.remote.candidate_type() != CandidateType::Relay
+            } else {
+                pair.local.candidate_type() == CandidateType::Relay
+            },
+            "selected ICE route does not satisfy receiver policy"
+        );
+        Ok(())
+    }
     pub(crate) fn start_gathering(&self) -> Result<Gathering> {
         let (sender, updates) = watch::channel(crate::candidate_exchange::Snapshot::default());
         self.agent.on_candidate(Box::new(move |candidate| {
@@ -139,6 +178,13 @@ impl Endpoint {
             urls.push(url);
             vec![CandidateType::Relay]
         };
+        Self::configured(urls, candidate_types, loopback).await
+    }
+    async fn configured(
+        urls: Vec<Url>,
+        candidate_types: Vec<CandidateType>,
+        loopback: bool,
+    ) -> Result<Self> {
         let agent = Agent::new(AgentConfig {
             urls,
             candidate_types,

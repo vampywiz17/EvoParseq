@@ -67,6 +67,13 @@ pub fn create(path: &Path) -> Result<PublicKey> {
     file.sync_all()?;
     Ok(keys.public_key())
 }
+/// CurrentUser-protected local application secret; never a signaling payload.
+pub fn protect_secret(bytes: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+    unsafe { crypt(bytes, true) }
+}
+pub fn unprotect_secret(bytes: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+    unsafe { crypt(bytes, false) }
+}
 pub fn load(path: &Path) -> Result<Keys> {
     let mut bytes = Vec::new();
     std::fs::File::open(path)?

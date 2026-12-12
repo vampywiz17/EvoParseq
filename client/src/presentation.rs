@@ -19,19 +19,10 @@ pub const MENU: [&str; 5] = [
 pub const STATS:&str="NETWORK\r\nRoute: N/A\r\nRTT: N/A\r\nRX: N/A\r\n\r\nVIDEO\r\nCodec: N/A\r\nDecode: N/A\r\nPresentation: N/A\r\n\r\nAUDIO\r\nOutput: N/A";
 pub const SESSION_METRICS: &str =
     "Decode CPU N/A | Encode N/A\r\nRTT N/A | RX N/A | D/P N/A/N/A fps";
-/// Fixed implemented policy. Editing these settings is not integrated yet.
+/// Read-only rows for unwired settings. Network controls use the shared network model.
 pub fn tab_rows(tab: usize) -> Vec<(&'static str, &'static str)> {
     use crate::app_style::forms as f;
     match tab {
-        0 => vec![
-            ("Protocol", "EvoParseq"),
-            (
-                f::CONNECTION_ROUTE.label,
-                "Automatic (direct preferred; TURN fallback)",
-            ),
-            ("Signaling", "Automatic public relay discovery"),
-            (f::TURN_PROVIDER.label, "Cloudflare"),
-        ],
         1 => vec![
             (f::VIDEO_GPU.label, "Automatic"),
             (f::VIDEO_FORMAT.label, "H.264"),
@@ -57,7 +48,7 @@ mod tests {
     use super::*;
     #[test]
     fn product_descriptors_are_protocol_specific_and_unknown_metrics_stay_unknown() {
-        for tab in 0..4 {
+        for tab in 1..4 {
             let rows = tab_rows(tab);
             assert!(!rows.is_empty());
             for (label, value) in rows {
@@ -70,6 +61,7 @@ mod tests {
             }
         }
         assert!(tab_rows(4).is_empty());
+        assert!(tab_rows(0).is_empty());
         assert!(STATS.contains("N/A"));
         assert_eq!(HOST_ACTIONS[3], crate::app_style::desktop::ACTIONS[2]);
     }
