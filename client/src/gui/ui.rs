@@ -908,20 +908,39 @@ impl Dialog {
                     );
                     for (index, choice) in choices.iter().enumerate() {
                         if i == 0
-                            && index == usize::from(evoparseq_host::control::ABSOLUTE)
+                            && copy::input_mode(index) == Some(evoparseq_host::control::ABSOLUTE)
                             && !self.live.as_ref().is_some_and(|w| {
                                 w.panel.absolute.load(std::sync::atomic::Ordering::Relaxed)
                             })
                         {
                             continue;
                         }
-                        SendMessageW(combo, CB_ADDSTRING, 0, wide(choice).as_ptr() as isize);
+                        let item =
+                            SendMessageW(combo, CB_ADDSTRING, 0, wide(choice).as_ptr() as isize);
+                        if i == 0 && item >= 0 {
+                            SendMessageW(
+                                combo,
+                                CB_SETITEMDATA,
+                                item as usize,
+                                copy::input_mode(index).unwrap() as isize,
+                            );
+                        }
                     }
                     let selected = self.live.as_ref().map_or(0, |w| {
                         let state = w.panel.state();
                         [state.input, u8::from(state.audio), state.display][i]
                     });
-                    SendMessageW(combo, CB_SETCURSEL, selected as usize, 0);
+                    if i == 0 {
+                        for n in 0..SendMessageW(combo, CB_GETCOUNT, 0, 0) {
+                            if SendMessageW(combo, CB_GETITEMDATA, n as usize, 0)
+                                == selected as isize
+                            {
+                                SendMessageW(combo, CB_SETCURSEL, n as usize, 0);
+                            }
+                        }
+                    } else {
+                        SendMessageW(combo, CB_SETCURSEL, selected as usize, 0);
+                    }
                 }
                 if self.live.is_some() {
                     self.telemetry();
@@ -1281,7 +1300,13 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                                         s.release();
                                         s.x = 0;
                                         s.y = 0;
-                                        s.input = selected as u8;
+                                        s.input = SendDlgItemMessageW(
+                                            hwnd,
+                                            440,
+                                            CB_GETITEMDATA,
+                                            selected,
+                                            0,
+                                        ) as u8;
                                     }
                                     441 => s.audio = selected != 0,
                                     _ => s.display = selected as u8,
@@ -1523,7 +1548,7 @@ mod tests {
             });
             Dialog::session(w.handle(), Some(w.clone()));
             assert!(w.panel.state().audio);
-            assert_eq!(w.panel.state().input, 1);
+            assert_eq!(w.panel.state().input, evoparseq_host::control::ABSOLUTE);
             w.close();
             pump();
         }

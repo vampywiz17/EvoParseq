@@ -20,6 +20,7 @@ use windows_sys::Win32::{
 };
 
 const READY: u32 = WM_APP + 10;
+const CURSOR_CHANGED: u32 = WM_APP + 12;
 const DESTROY: u32 = WM_APP + 11;
 pub struct Window {
     pub panel: Arc<evoparseq_host::control::Panel>,
@@ -117,6 +118,29 @@ impl Window {
             layout(&window);
         }
         Ok(window)
+    }
+    pub fn refresh_cursor(&self) {
+        unsafe {
+            PostMessageW(self.handle(), CURSOR_CHANGED, 0, 0);
+        }
+    }
+    unsafe fn select_cursor(&self) {
+        let shape = self
+            .panel
+            .stats
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|s| s.cursor);
+        let id = if self.panel.state().input == 0 {
+            Some(32512)
+        } else {
+            evoparseq_host::cursor::resource(shape)
+        };
+        let cursor = id.map_or(null_mut(), |n| {
+            LoadCursorW(null_mut(), n as usize as *const u16)
+        });
+        SetCursor(cursor);
     }
     pub fn handle(&self) -> HWND {
         self.handle.load(Ordering::Acquire) as HWND
@@ -259,6 +283,20 @@ unsafe fn layout(window: &Window) {
         ShowWindow(badge, SW_SHOWNOACTIVATE);
     }
 }
+unsafe fn map_pointer_screen(window: &Window, hwnd: HWND, mut p: POINT) -> Option<(u16, u16)> {
+    if ScreenToClient(hwnd, &mut p) == 0 {
+        return None;
+    }
+    if p.x < i16::MIN as i32
+        || p.x > i16::MAX as i32
+        || p.y < i16::MIN as i32
+        || p.y > i16::MAX as i32
+    {
+        return None;
+    }
+    let lp = ((p.y as u16 as usize) << 16) | p.x as u16 as usize;
+    map_pointer(window, hwnd, WM_MOUSEMOVE, lp as isize, false)
+}
 unsafe fn map_pointer(
     window: &Window,
     hwnd: HWND,
@@ -290,6 +328,9 @@ unsafe fn map_pointer(
 }
 
 unsafe extern "system" fn surface_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if msg == WM_SETCURSOR {
+        return SendMessageW(GetParent(hwnd), msg, wp, lp);
+    }
     if matches!(
         msg,
         WM_MOUSEMOVE
@@ -309,6 +350,29 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
     if !pointer.is_null() {
         let window = &*pointer;
         match msg {
+            WM_SETCURSOR
+                if (lp as u32 & 0xffff) == HTCLIENT
+                    && (wp == hwnd as usize || wp == window.surface.load(Ordering::Acquire)) =>
+            {
+                let mut p = POINT::default();
+                if GetCursorPos(&mut p) != 0 && map_pointer_screen(window, hwnd, p).is_some() {
+                    window.select_cursor();
+                } else {
+                    SetCursor(LoadCursorW(null_mut(), IDC_ARROW));
+                }
+                return 1;
+            }
+            CURSOR_CHANGED => {
+                let mut p = POINT::default();
+                if GetForegroundWindow() == hwnd
+                    && GetCursorPos(&mut p) != 0
+                    && WindowFromPoint(p) == window.surface.load(Ordering::Acquire) as HWND
+                    && map_pointer_screen(window, hwnd, p).is_some()
+                {
+                    window.select_cursor();
+                }
+                return 0;
+            }
             WM_CLOSE => {
                 window.request_stop();
                 ShowWindow(hwnd, SW_HIDE);
@@ -466,6 +530,25 @@ mod tests {
                 map_pointer(&window, hwnd, WM_MOUSEMOVE, 0, true),
                 Some((1, 1))
             );
+            let saved_cursor = GetCursor();
+            window
+                .panel
+                .change(|s| s.input = evoparseq_host::control::ABSOLUTE);
+            for shape in [Some(0), Some(8), Some(9), None] {
+                *window.panel.stats.lock().unwrap() = Some(evoparseq_host::control::Stats {
+                    cursor: shape,
+                    ..Default::default()
+                });
+                window.select_cursor();
+                let expected = evoparseq_host::cursor::resource(shape).map_or(null_mut(), |n| {
+                    LoadCursorW(null_mut(), n as usize as *const u16)
+                });
+                assert_eq!(GetCursor(), expected);
+            }
+            window.panel.change(|s| s.input = 0);
+            window.select_cursor();
+            assert_eq!(GetCursor(), LoadCursorW(null_mut(), IDC_ARROW));
+            SetCursor(saved_cursor);
             window.panel.change(|s| s.input = 2);
             SendMessageW(hwnd, WM_KEYDOWN, 65, 30 << 16);
             assert!(window.panel.state().pressed(30));

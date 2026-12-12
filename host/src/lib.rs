@@ -3,6 +3,7 @@ pub mod candidate_exchange;
 pub mod config;
 pub mod congestion;
 pub mod control;
+pub mod cursor;
 #[cfg(all(windows, feature = "devices"))]
 mod devices;
 pub mod diagnostics;

@@ -98,6 +98,8 @@ impl State {
 #[derive(Default, Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Stats {
+    #[serde(default)]
+    pub cursor: Option<u8>,
     pub bitrate: u32,
     pub rtt_us: Option<u64>,
     pub jitter_us: Option<u64>,

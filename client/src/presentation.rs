@@ -43,14 +43,19 @@ pub fn tab_rows(tab: usize) -> Vec<(&'static str, &'static str)> {
         _ => Vec::new(),
     }
 }
+pub fn input_mode(index: usize) -> Option<u8> {
+    [0, evoparseq_host::control::ABSOLUTE, 2, 1]
+        .get(index)
+        .copied()
+}
 pub const DEVICES: [(&str, &[&str]); 3] = [
     (
         "Keyboard and mouse",
         &[
             "Off",
-            "Windows relative",
-            "Alluno VHID relative",
             "Windows absolute",
+            "Alluno VHID relative",
+            "Windows relative",
         ],
     ),
     ("Host audio", &["Off", "Stereo PCM 48 kHz"]),
@@ -126,6 +131,15 @@ pub fn absolute_pointer(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn desktop_choice_prioritizes_absolute_and_keeps_wire_values() {
+        assert_eq!(input_mode(1), Some(evoparseq_host::control::ABSOLUTE));
+        assert_eq!(
+            (0..4).map(input_mode).collect::<Vec<_>>(),
+            vec![Some(0), Some(3), Some(2), Some(1)]
+        );
+        assert_eq!(input_mode(4), None);
+    }
     #[test]
     fn desktop_pointer_excludes_bars_and_clamps_drags() {
         let v = crate::viewport::Viewport {

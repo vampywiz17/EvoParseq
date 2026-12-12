@@ -47,9 +47,12 @@ The controls remain disabled until the host grants the matching permission.
 Changes apply immediately to this session. The telemetry below the controls
 shows effective host state, which may differ from the requested state.
 
-* For desktop work select **Windows absolute**. This optional mode maps the
+* For desktop work select **Windows absolute** (the first Windows choice). This optional mode maps the
   displayed video to the captured monitor, including nonzero origins. Clicks
   in black bars are ignored. Drags clamp to the nearest video edge.
+  The host reports standard cursor identities, including resize, text, hand
+  and busy shapes. Custom cursor bitmaps remain unsupported and use the local
+  arrow. Visibility is reported separately from unknown shape.
 * Windows relative uses the Alluno user API. Alluno VHID relative requires
   a compatible signed bus driver. Relative motion uses window coordinates
   and stops at desktop edges. F11 and Escape stay local.

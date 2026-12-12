@@ -46,6 +46,7 @@ pub async fn controls(conn: &DTLSConn, panel: Option<Arc<Panel>>) -> Result<()> 
 pub struct Host {
     last: Option<u32>,
     next_stats: u64,
+    last_cursor: Option<u8>,
     #[cfg(feature = "devices")]
     input: Option<crate::devices::InputWorker>,
     audio: Option<sound::Task>,
@@ -86,9 +87,11 @@ impl Host {
         r: &Repair,
     ) -> Option<(u32, Stats)> {
         let seq = self.last?;
-        if now < self.next_stats {
+        let cursor = crate::cursor::sample();
+        if now < self.next_stats && cursor == self.last_cursor {
             return None;
         }
+        self.last_cursor = cursor;
         self.next_stats = now.saturating_add(500_000);
         let sample = |n: u32| (n > 0).then_some(u64::from(n));
         let p = worker.permissions;
@@ -102,6 +105,7 @@ impl Host {
         Some((
             seq,
             Stats {
+                cursor,
                 input,
                 display: worker.meters.active.load(Ordering::Relaxed),
                 audio: self

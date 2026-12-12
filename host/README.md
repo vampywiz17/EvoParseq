@@ -374,7 +374,11 @@ session, sequence filtering and a bounded queue. Snapshots repeat every
 150 ms when idle. At capacity the host keeps the latest complete state.
 A lost or superseded transition may miss a very short tap. Focus loss
 clears held keys and buttons. A 750 ms input timeout drops the virtual seat.
-The desktop mode negotiates optional feature 5 (Windows absolute). Each axis
+The desktop mode negotiates optional feature 5 (Windows absolute).
+Feature 6 is required for standard cursor telemetry. Update host and client
+together. The host samples the documented GetCursorInfo API. Standard system
+cursor identities and visibility are sent in the authenticated control report.
+Custom bitmap shapes remain unknown and use the local arrow fallback. Each axis
 uses 1–65535 across the captured output, with (0,0) reserved for no position.
 Keyboard, three mouse buttons, vertical wheel and relative motion remain
 available. Hardware pointer-only DXGI updates skip encoding when no initial
